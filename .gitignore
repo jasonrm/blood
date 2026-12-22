@@ -22,3 +22,5 @@ __pycache__/
 # Generated signature indexes (regenerate via: blood-dev gen-std-sig [std|pkg])
 skills/blood/std.sig
 skills/blood/pkg.sig
+/result
+/result-*
