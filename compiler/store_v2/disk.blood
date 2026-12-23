@@ -102,9 +102,23 @@ fn check_bounds(rows: [Locator], p: IndexPage) fails { DiskFault } {
     if rows[0].address != p.first || rows[rows.len() - 1].address != p.last { fail DiskFault.Corrupt }
 }
 
+fn indexed_row_in(rows: [Locator], h: blood_core.ContentDigest) -> Option<Locator> {
+    let lo = 0u64
+    let hi = rows.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        match digest_order(rows[mid].address, h) {
+            .Less => lo = mid + 1
+            .Greater => hi = mid
+            .Equal => return .Some(rows[mid])
+        }
+    }
+    .None
+}
+
 fn indexed_row(blocks: Map<blood_core.ContentDigest, Vec<Locator>>, index: Locator, h: blood_core.ContentDigest) -> Option<Locator> {
     if blocks.get_view(index.address) is .Some(rows) {
-        for row in rows.view_of() { if row.address == h { return .Some(row) } }
+        return indexed_row_in(rows.view_of(), h)
     }
     .None
 }
