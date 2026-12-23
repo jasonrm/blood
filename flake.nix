@@ -58,25 +58,33 @@
         );
       };
 
+      llvmToolsFor = pkgs: [
+        pkgs.llvmPackages.lld
+        pkgs.llvmPackages.llvm
+      ];
+
+      toolchainFor =
+        pkgs:
+        llvmToolsFor pkgs
+        ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+          pkgs.clangStdenv.cc.bintools
+        ];
+
       mkPackages =
-        system:
+        pkgs:
         let
-          pkgs = nixpkgs.legacyPackages.${system};
+          lib = pkgs.lib;
           stdenv = pkgs.clangStdenv;
-          llvmPackages = pkgs.llvmPackages;
-          platform = platformFor.${system};
+          system = stdenv.hostPlatform.system;
+          platform =
+            if stdenv.buildPlatform.system != system then
+              throw "blood: cross-compilation is not supported (${stdenv.buildPlatform.system} -> ${system})"
+            else
+              platformFor.${system}
+                or (throw "blood: unsupported system '${system}' (supported: ${lib.concatStringsSep ", " supportedSystems})");
 
-          llvmTools = [
-            llvmPackages.lld
-            llvmPackages.llvm
-          ];
-
-          runtimeTools =
-            [ stdenv.cc ]
-            ++ llvmTools
-            ++ lib.optionals stdenv.hostPlatform.isLinux [
-              stdenv.cc.bintools
-            ];
+          llvmTools = llvmToolsFor pkgs;
+          runtimeTools = [ stdenv.cc ] ++ toolchainFor pkgs;
 
           blood-seed = pkgs.stdenvNoCC.mkDerivation {
             pname = "blood-seed";
@@ -280,10 +288,35 @@
         };
     in
     {
-      packages = forAllSystems mkPackages;
+      overlays.default = final: _prev: {
+        inherit (mkPackages final) blood;
+      };
 
-      checks = forAllSystems (system: {
-        blood = self.packages.${system}.blood;
-      });
+      packages = forAllSystems (system: mkPackages nixpkgs.legacyPackages.${system});
+
+      checks = forAllSystems (
+        system:
+        let
+          pkgs = nixpkgs.legacyPackages.${system}.extend self.overlays.default;
+          blood = self.packages.${system}.blood;
+        in
+        {
+          blood = assert pkgs.blood.drvPath == blood.drvPath; blood;
+        }
+      );
+
+      devShells = forAllSystems (
+        system:
+        let
+          pkgs = nixpkgs.legacyPackages.${system};
+        in
+        {
+          # Uses the pinned bootstrap seed so `nix develop` opens immediately without
+          # triggering the 3-stage compiler build on checkout edits.
+          default = (pkgs.mkShell.override { stdenv = pkgs.clangStdenv; }) {
+            packages = [ self.packages.${system}.blood.seed ] ++ toolchainFor pkgs;
+          };
+        }
+      );
     };
 }
