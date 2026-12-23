@@ -1367,7 +1367,8 @@ priv fn inst_bir_op_nondet(op: compiler.BirOp) -> bool {
         // Ok/Err depends on allocator-defined capacity slack and host BLOOD_RT_GUARD settings.
         | compiler.BirOp.BufPushWithinCap
         // Fail-closed until k2_host_crypto_hw_mask folds the 4 AVX-512 bits (b257 PR 4).
-        | compiler.BirOp.InterruptTake | compiler.BirOp.CurrentTid | compiler.BirOp.CpuHas => true
+        | compiler.BirOp.InterruptTake | compiler.BirOp.CurrentTid | compiler.BirOp.CpuHas
+        | compiler.BirOp.MmioRead | compiler.BirOp.MmioWrite | compiler.BirOp.ArmSysOp => true
 
         compiler.BirOp.Const | compiler.BirOp.LoadConstDef | compiler.BirOp.QuoteDef
         | compiler.BirOp.Copy | compiler.BirOp.Unary | compiler.BirOp.Binary

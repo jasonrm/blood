@@ -59,6 +59,9 @@ priv fn home_push_operands(op: BirOp, mut defs: Vec<u32>, mut reads: Vec<u32>, m
         BirOp.RtLoadU8 { dst, base, off, .. } | BirOp.RtLoadU64 { dst, base, off, .. } | BirOp.RtAtomicLoadU64 { dst, base, off, .. } => { defs.push(dst); reads.push(base); reads.push(off) }
         BirOp.TestCheck { site, ok, .. } => { reads.push(site); reads.push(ok) }
         BirOp.RtStateSet { slot, val, .. } => { reads.push(slot); reads.push(val) }
+        BirOp.MmioRead { dst, addr, .. } => { defs.push(dst); reads.push(addr) }
+        BirOp.MmioWrite { addr, val, .. } => { reads.push(addr); reads.push(val) }
+        BirOp.ArmSysOp { dst, arg, .. } => { if dst is Option.Some(d) { defs.push(d) }; if arg is Option.Some(a) { reads.push(a) } }
         BirOp.RtTrap { kind, site, .. } => { reads.push(kind); reads.push(site) }
         BirOp.CellStore { addr, val, .. } => { reads.push(addr); reads.push(val) }
         BirOp.StrSlice { dst, src, start, end, .. } | BirOp.SliceSub { dst, src, start, end, .. } => { defs.push(dst); reads.push(src); reads.push(start); reads.push(end) }

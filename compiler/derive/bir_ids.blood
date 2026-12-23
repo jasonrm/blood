@@ -224,6 +224,7 @@ priv fn bi_is_known_derived_path(path: str) -> bool {
         | "compiler.CRet"
         | "compiler.CSignature"
         | "compiler.OwnershipOp"
+        | "compiler.ArmSysKind"
         | "compiler.AtomRmwOp"
         | "compiler.AtomWidth"
         | "compiler.BirBinOp"

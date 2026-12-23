@@ -313,7 +313,9 @@ pub fn unit_local_cones(f: compiler.BirFunction, types: Vec<compiler.BirTypeNode
                 | compiler.BirOp.RtAtomicLoadU64 { .. } | compiler.BirOp.RtAtomicStoreU64 { .. }
                 | compiler.BirOp.RtAtomicAddI64 { .. } | compiler.BirOp.ConstructRec { .. }
                 | compiler.BirOp.TakeRec { .. } | compiler.BirOp.StoreLe { .. }
-                | compiler.BirOp.QuoteDef { .. } | compiler.BirOp.TestCheck { .. } => frame = true
+                | compiler.BirOp.QuoteDef { .. } | compiler.BirOp.TestCheck { .. }
+                | compiler.BirOp.MmioRead { .. } | compiler.BirOp.MmioWrite { .. }
+                | compiler.BirOp.ArmSysOp { .. } => frame = true
                 compiler.BirOp.RtCellAddr { cell, .. } => match cell {
                     compiler.RtCell.Tls => frame = true
                     compiler.RtCell.Root => ()

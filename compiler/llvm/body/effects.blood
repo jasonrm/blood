@@ -724,6 +724,8 @@ pub fn op_memory_class(m: BirModule, mut memo: EmitMemo, f: BirFunction, abi: Fn
         }
         // CpuHas writes the atomic cache global on first call and blocks speculative hoisting of guarded SIMD.
         BirOp.CpuHas { .. } => FnMemory.Impure
+        // Volatile MMIO and Cortex-M system ops are side-effecting hardware accesses (never pure or hoistable).
+        BirOp.MmioRead { .. } | BirOp.MmioWrite { .. } | BirOp.ArmSysOp { .. } => FnMemory.Impure
         _ => FnMemory.Impure
     }
 }

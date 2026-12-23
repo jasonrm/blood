@@ -919,6 +919,37 @@ priv fn verify_op_types(m: compiler.BirModule, f: compiler.BirFunction, inst: co
         compiler.BirOp.ContractBegin | compiler.BirOp.ContractEnd | compiler.BirOp.TraceFail { .. } => ()
         // `HostIo` is retired surface: no producer emits it and the VM refuses it, so a module that
         // carries one is malformed wire rather than merely unemitted code.
+        compiler.BirOp.MmioRead { dst, addr, scalar } => {
+            let dt = regs[dst.to_u64()].to_u64(); let at = regs[addr.to_u64()].to_u64()
+            let sc_ok = scalar is compiler.BirScalar.U8 | compiler.BirScalar.U16 | compiler.BirScalar.U32
+            req_rule(sc_ok && dt < nt && at < nt && compiler.node_has_scalar(types[dt], scalar) && compiler.node_has_scalar(types[at], compiler.BirScalar.U32), compiler.VerifyRule.Target)?
+        }
+        compiler.BirOp.MmioWrite { addr, val, scalar } => {
+            let at = regs[addr.to_u64()].to_u64(); let vt = regs[val.to_u64()].to_u64()
+            let sc_ok = scalar is compiler.BirScalar.U8 | compiler.BirScalar.U16 | compiler.BirScalar.U32
+            req_rule(sc_ok && at < nt && vt < nt && compiler.node_has_scalar(types[at], compiler.BirScalar.U32) && compiler.node_has_scalar(types[vt], scalar), compiler.VerifyRule.Target)?
+        }
+        compiler.BirOp.ArmSysOp { dst, op, arg } => {
+            let dst_ok = match (op, dst) {
+                (compiler.ArmSysKind.PrimaskDisable, Option.Some(d)) => {
+                    let dt = regs[d.to_u64()].to_u64()
+                    dt < nt && compiler.node_has_scalar(types[dt], compiler.BirScalar.U32)
+                }
+                (compiler.ArmSysKind.PrimaskDisable, Option.None) => false
+                (_, Option.None) => true
+                (_, Option.Some(_)) => false
+            }
+            let arg_ok = match (op, arg) {
+                (compiler.ArmSysKind.PrimaskRestore, Option.Some(a)) => {
+                    let at = regs[a.to_u64()].to_u64()
+                    at < nt && compiler.node_has_scalar(types[at], compiler.BirScalar.U32)
+                }
+                (compiler.ArmSysKind.PrimaskRestore, Option.None) => false
+                (_, Option.None) => true
+                (_, Option.Some(_)) => false
+            }
+            req_rule(dst_ok && arg_ok, compiler.VerifyRule.Target)?
+        }
         compiler.BirOp.HostIo { .. } => fail compiler.InvalidBir { rule: compiler.VerifyRule.Target }
     }
 }

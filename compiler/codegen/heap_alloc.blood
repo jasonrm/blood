@@ -675,7 +675,8 @@ priv fn ha_op_alloc_kind(
         | BirOp.RtStateGet { .. } | BirOp.RtStateSet { .. } | BirOp.RtTrap { .. } | BirOp.RtStrParts { .. } | BirOp.RtStrFromParts { .. } | BirOp.RtSliceFromParts { .. } | BirOp.RtBindBorrow { .. }
         | BirOp.RtJobParts { .. } | BirOp.RtBufFromParts { .. } | BirOp.AtomicLoad { .. } | BirOp.AtomicStore { .. } | BirOp.AtomicRmw { .. } | BirOp.AtomicCmpXchg { .. }
         | BirOp.AtomicFence { .. } | BirOp.AtomicAddr { .. } | BirOp.CellLoad { .. } | BirOp.CellStore { .. }
-        | BirOp.Park { .. } | BirOp.SwapPlaces { .. } | BirOp.LendPlace { .. } => (AllocKind.Never, AllocReason.Op)
+        | BirOp.Park { .. } | BirOp.SwapPlaces { .. } | BirOp.LendPlace { .. }
+        | BirOp.MmioRead { .. } | BirOp.MmioWrite { .. } | BirOp.ArmSysOp { .. } => (AllocKind.Never, AllocReason.Op)
     }
 }
 

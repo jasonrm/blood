@@ -491,6 +491,52 @@ pub fn push_runtime_op(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, 
                 }
             }
         }
+        BirOp.MmioRead { dst, addr, scalar } => {
+            let (ity, al) = match scalar {
+                BirScalar.U8 => ("i8", 1u64)
+                BirScalar.U16 => ("i16", 2u64)
+                BirScalar.U32 => ("i32", 4u64)
+                _ => fail BodyGap { reason: "mmio read supports only u8, u16, u32" }
+            }
+            let n = fresh_tmp(mut fe)
+            emit_ir1(mut out, fe, "  %mmp_~n = inttoptr i32 ~0 to ptr\n", n, reg_ssa(fe, addr))
+            emit_ir3(mut out, fe, "  ~0 = load volatile ~1, ptr %mmp_~n, align ~2\n", n, reg_ssa(fe, dst), ity, ir_id("", al))
+        }
+        BirOp.MmioWrite { addr, val, scalar } => {
+            let (ity, al) = match scalar {
+                BirScalar.U8 => ("i8", 1u64)
+                BirScalar.U16 => ("i16", 2u64)
+                BirScalar.U32 => ("i32", 4u64)
+                _ => fail BodyGap { reason: "mmio write supports only u8, u16, u32" }
+            }
+            let n = fresh_tmp(mut fe)
+            emit_ir1(mut out, fe, "  %mmp_~n = inttoptr i32 ~0 to ptr\n", n, reg_ssa(fe, addr))
+            emit_ir3(mut out, fe, "  store volatile ~0 ~1, ptr %mmp_~n, align ~2\n", n, ity, reg_ssa(fe, val), ir_id("", al))
+        }
+        BirOp.ArmSysOp { dst, op: sys_op, arg } => {
+            if !target_is_bare_metal(c.target) {
+                fail BodyGap { reason: "arm system op requires a bare-metal ARM target" }
+            }
+            match sys_op {
+                ArmSysKind.Wfe => inst_push(mut out, fe, "  call void asm sideeffect \"wfe\", \"~{memory}\"()")
+                ArmSysKind.Wfi => inst_push(mut out, fe, "  call void asm sideeffect \"wfi\", \"~{memory}\"()")
+                ArmSysKind.Sev => inst_push(mut out, fe, "  call void asm sideeffect \"sev\", \"~{memory}\"()")
+                ArmSysKind.Dmb => inst_push(mut out, fe, "  call void asm sideeffect \"dmb sy\", \"~{memory}\"()")
+                ArmSysKind.Dsb => inst_push(mut out, fe, "  call void asm sideeffect \"dsb sy\", \"~{memory}\"()")
+                ArmSysKind.Isb => inst_push(mut out, fe, "  call void asm sideeffect \"isb sy\", \"~{memory}\"()")
+                ArmSysKind.Bkpt => inst_push(mut out, fe, "  call void asm sideeffect \"bkpt #0\", \"\"()")
+                ArmSysKind.PrimaskDisable => {
+                    let d = dst ?? fail BodyGap { reason: "arm_primask_disable missing dst" }
+                    emit_ir1(mut out, fe, "  ~0 = call i32 asm sideeffect \"mrs $0, primask\\0Acpsid i\", \"=r,~~{memory}\"()\n", 0, reg_ssa(fe, d))
+                }
+                ArmSysKind.PrimaskRestore => {
+                    let a = arg ?? fail BodyGap { reason: "arm_primask_restore missing arg" }
+                    emit_ir1(mut out, fe, "  call void asm sideeffect \"msr primask, $0\", \"r,~~{memory}\"(i32 ~0)\n", 0, reg_ssa(fe, a))
+                }
+                ArmSysKind.Cpsie => inst_push(mut out, fe, "  call void asm sideeffect \"cpsie i\", \"~{memory}\"()")
+                ArmSysKind.Cpsid => inst_push(mut out, fe, "  call void asm sideeffect \"cpsid i\", \"~{memory}\"()")
+            }
+        }
         _ => fail BodyGap { reason: "runtime primitive emitter received a foreign op" }
     }
 }

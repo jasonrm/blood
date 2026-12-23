@@ -531,7 +531,7 @@ priv fn vb_compute_slot_elem_cand_with_cfg(m: compiler.BirModule, f: compiler.Bi
                 | compiler.BirOp.RtTrap | compiler.BirOp.AtomicFence
                 | compiler.BirOp.BufIntoStr
                 | compiler.BirOp.TypeSize | compiler.BirOp.CurrentTid | compiler.BirOp.TargetOs | compiler.BirOp.Crc32Ieee
-                | compiler.BirOp.CarryArith => ()
+                | compiler.BirOp.CarryArith | compiler.BirOp.MmioRead | compiler.BirOp.MmioWrite | compiler.BirOp.ArmSysOp => ()
                 // Reachable only for ops already returned above by vb_op_bails_slot_isolation (or a future non-bail op omitted here); fail closed.
                 _ => return []
             }

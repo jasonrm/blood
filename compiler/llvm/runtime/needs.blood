@@ -334,7 +334,8 @@ priv fn op_places_need_bounds(op: BirOp) -> bool {
         | BirOp.RtFree { .. } | BirOp.RtAtomicLoadU64 { .. } | BirOp.RtAtomicStoreU64 { .. } | BirOp.RtAtomicAddI64 { .. } | BirOp.RtStateGet { .. } | BirOp.RtStateSet { .. }
         | BirOp.RtTrap { .. } | BirOp.RtStrParts { .. } | BirOp.RtStrFromParts { .. } | BirOp.AtomicFence { .. } | BirOp.CellLoad { .. } | BirOp.CellStore { .. }
         | BirOp.Park { .. } | BirOp.BufIntoStr { .. } | BirOp.RtJobParts { .. } | BirOp.RtBufFromParts { .. } | BirOp.TypeSize { .. } | BirOp.RtCellAddr { .. }
-        | BirOp.CurrentTid { .. } | BirOp.TargetOs { .. } | BirOp.RtSlicePtr { .. } | BirOp.Crc32Ieee { .. } | BirOp.RtFreeGuarded { .. } | BirOp.CpuHas { .. } => false
+        | BirOp.CurrentTid { .. } | BirOp.TargetOs { .. } | BirOp.RtSlicePtr { .. } | BirOp.Crc32Ieee { .. } | BirOp.RtFreeGuarded { .. } | BirOp.CpuHas { .. }
+        | BirOp.MmioRead { .. } | BirOp.MmioWrite { .. } | BirOp.ArmSysOp { .. } => false
     }
 }
 
@@ -552,7 +553,8 @@ priv fn scan_unit_rt_needs(f: BirFunction, steps: StepCount, policy: BoundsPolic
                 | BirOp.CurrentTid { .. } | BirOp.RtSlicePtr { .. } | BirOp.Crc32Ieee { .. }
                 | BirOp.RtFreeGuarded { .. } | BirOp.RtBindBorrow { .. } | BirOp.CarryArith { .. }
                 | BirOp.InterruptTake { .. } | BirOp.CpuHas { .. } | BirOp.PerfCounter { counter: PerfCounter.NowNs, .. }
-                | BirOp.PerfCounter { counter: PerfCounter.Steps, .. } => ()
+                | BirOp.PerfCounter { counter: PerfCounter.Steps, .. }
+                | BirOp.MmioRead { .. } | BirOp.MmioWrite { .. } | BirOp.ArmSysOp { .. } => ()
             }
         }
     }

@@ -84,7 +84,13 @@ priv fn intr_family(row: blood.intrinsics.IntrinsicId) -> IntrFamily {
         | blood.intrinsics.IntrinsicId.WakeAllU32 | blood.intrinsics.IntrinsicId.WakeOneU32
         | blood.intrinsics.IntrinsicId.RtSliceFromParts | blood.intrinsics.IntrinsicId.RtJobParts
         | blood.intrinsics.IntrinsicId.RtBufFromParts
-        | blood.intrinsics.IntrinsicId.RtSlicePtr | blood.intrinsics.IntrinsicId.RtSliceMutAt | blood.intrinsics.IntrinsicId.RtBindBorrow => IntrFamily.Rt
+        | blood.intrinsics.IntrinsicId.RtSlicePtr | blood.intrinsics.IntrinsicId.RtSliceMutAt | blood.intrinsics.IntrinsicId.RtBindBorrow
+        | blood.intrinsics.IntrinsicId.MmioReadU8 | blood.intrinsics.IntrinsicId.MmioReadU16 | blood.intrinsics.IntrinsicId.MmioReadU32
+        | blood.intrinsics.IntrinsicId.MmioWriteU8 | blood.intrinsics.IntrinsicId.MmioWriteU16 | blood.intrinsics.IntrinsicId.MmioWriteU32
+        | blood.intrinsics.IntrinsicId.ArmWfe | blood.intrinsics.IntrinsicId.ArmWfi | blood.intrinsics.IntrinsicId.ArmSev
+        | blood.intrinsics.IntrinsicId.ArmDmb | blood.intrinsics.IntrinsicId.ArmDsb | blood.intrinsics.IntrinsicId.ArmIsb
+        | blood.intrinsics.IntrinsicId.ArmBkpt | blood.intrinsics.IntrinsicId.ArmPrimaskDisable | blood.intrinsics.IntrinsicId.ArmPrimaskRestore
+        | blood.intrinsics.IntrinsicId.ArmCpsie | blood.intrinsics.IntrinsicId.ArmCpsid => IntrFamily.Rt
         blood.intrinsics.IntrinsicId.AtomicAddr | blood.intrinsics.IntrinsicId.AtomicCompareExchange
         | blood.intrinsics.IntrinsicId.AtomicCompareExchangeAt
         | blood.intrinsics.IntrinsicId.AtomicFence | blood.intrinsics.IntrinsicId.AtomicFetchAdd
@@ -708,6 +714,23 @@ priv fn write_rt_intrinsic(ctx: IntrinsicCtx, row: blood.intrinsics.IntrinsicId,
         blood.intrinsics.IntrinsicId.ParkU32 => { write_unit_after(compiler.BirOp.Park { op: compiler.ParkOp.Wait, addr: write_arg(ctx.args[0])?, expected: Option.Some(write_arg(ctx.args[1])?) }, dst, origin, mut out); return }
         blood.intrinsics.IntrinsicId.WakeOneU32 => { write_unit_after(compiler.BirOp.Park { op: compiler.ParkOp.WakeOne, addr: write_arg(ctx.args[0])?, expected: Option.None }, dst, origin, mut out); return }
         blood.intrinsics.IntrinsicId.WakeAllU32 => { write_unit_after(compiler.BirOp.Park { op: compiler.ParkOp.WakeAll, addr: write_arg(ctx.args[0])?, expected: Option.None }, dst, origin, mut out); return }
+        blood.intrinsics.IntrinsicId.MmioReadU8 => { compiler.BirOp.MmioRead { dst, addr: write_arg(ctx.args[0])?, scalar: compiler.BirScalar.U8 } }
+        blood.intrinsics.IntrinsicId.MmioReadU16 => { compiler.BirOp.MmioRead { dst, addr: write_arg(ctx.args[0])?, scalar: compiler.BirScalar.U16 } }
+        blood.intrinsics.IntrinsicId.MmioReadU32 => { compiler.BirOp.MmioRead { dst, addr: write_arg(ctx.args[0])?, scalar: compiler.BirScalar.U32 } }
+        blood.intrinsics.IntrinsicId.MmioWriteU8 => { write_unit_after(compiler.BirOp.MmioWrite { addr: write_arg(ctx.args[0])?, val: write_arg(ctx.args[1])?, scalar: compiler.BirScalar.U8 }, dst, origin, mut out); return }
+        blood.intrinsics.IntrinsicId.MmioWriteU16 => { write_unit_after(compiler.BirOp.MmioWrite { addr: write_arg(ctx.args[0])?, val: write_arg(ctx.args[1])?, scalar: compiler.BirScalar.U16 }, dst, origin, mut out); return }
+        blood.intrinsics.IntrinsicId.MmioWriteU32 => { write_unit_after(compiler.BirOp.MmioWrite { addr: write_arg(ctx.args[0])?, val: write_arg(ctx.args[1])?, scalar: compiler.BirScalar.U32 }, dst, origin, mut out); return }
+        blood.intrinsics.IntrinsicId.ArmWfe => { write_unit_after(compiler.BirOp.ArmSysOp { dst: Option.None, op: compiler.ArmSysKind.Wfe, arg: Option.None }, dst, origin, mut out); return }
+        blood.intrinsics.IntrinsicId.ArmWfi => { write_unit_after(compiler.BirOp.ArmSysOp { dst: Option.None, op: compiler.ArmSysKind.Wfi, arg: Option.None }, dst, origin, mut out); return }
+        blood.intrinsics.IntrinsicId.ArmSev => { write_unit_after(compiler.BirOp.ArmSysOp { dst: Option.None, op: compiler.ArmSysKind.Sev, arg: Option.None }, dst, origin, mut out); return }
+        blood.intrinsics.IntrinsicId.ArmDmb => { write_unit_after(compiler.BirOp.ArmSysOp { dst: Option.None, op: compiler.ArmSysKind.Dmb, arg: Option.None }, dst, origin, mut out); return }
+        blood.intrinsics.IntrinsicId.ArmDsb => { write_unit_after(compiler.BirOp.ArmSysOp { dst: Option.None, op: compiler.ArmSysKind.Dsb, arg: Option.None }, dst, origin, mut out); return }
+        blood.intrinsics.IntrinsicId.ArmIsb => { write_unit_after(compiler.BirOp.ArmSysOp { dst: Option.None, op: compiler.ArmSysKind.Isb, arg: Option.None }, dst, origin, mut out); return }
+        blood.intrinsics.IntrinsicId.ArmBkpt => { write_unit_after(compiler.BirOp.ArmSysOp { dst: Option.None, op: compiler.ArmSysKind.Bkpt, arg: Option.None }, dst, origin, mut out); return }
+        blood.intrinsics.IntrinsicId.ArmPrimaskDisable => { compiler.BirOp.ArmSysOp { dst: Option.Some(dst), op: compiler.ArmSysKind.PrimaskDisable, arg: Option.None } }
+        blood.intrinsics.IntrinsicId.ArmPrimaskRestore => { write_unit_after(compiler.BirOp.ArmSysOp { dst: Option.None, op: compiler.ArmSysKind.PrimaskRestore, arg: Option.Some(write_arg(ctx.args[0])?) }, dst, origin, mut out); return }
+        blood.intrinsics.IntrinsicId.ArmCpsie => { write_unit_after(compiler.BirOp.ArmSysOp { dst: Option.None, op: compiler.ArmSysKind.Cpsie, arg: Option.None }, dst, origin, mut out); return }
+        blood.intrinsics.IntrinsicId.ArmCpsid => { write_unit_after(compiler.BirOp.ArmSysOp { dst: Option.None, op: compiler.ArmSysKind.Cpsid, arg: Option.None }, dst, origin, mut out); return }
         _ => fail WriteGap.Shape
     }
     out.push(write_inst(move one, Option.None, origin))

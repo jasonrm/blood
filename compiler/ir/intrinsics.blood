@@ -254,6 +254,25 @@ pub enum IntrinsicId {
     /// trapping `bounds_check` when `mid > xs.len`). Appended after `BufPushWithinCap` so existing
     /// `IntrinsicId` wire ordinals stay unchanged.
     SliceSplitAtMut,
+    /// Volatile MMIO reads/writes at a raw 32-bit physical address (bare-metal hardware access).
+    MmioReadU8,
+    MmioReadU16,
+    MmioReadU32,
+    MmioWriteU8,
+    MmioWriteU16,
+    MmioWriteU32,
+    /// ARM Cortex-M system instructions, barriers, and PRIMASK interrupt controls.
+    ArmWfe,
+    ArmWfi,
+    ArmSev,
+    ArmDmb,
+    ArmDsb,
+    ArmIsb,
+    ArmBkpt,
+    ArmPrimaskDisable,
+    ArmPrimaskRestore,
+    ArmCpsie,
+    ArmCpsid,
 }
 
 pub struct Row {
@@ -483,8 +502,25 @@ priv const ROW_INTERRUPT_TAKE: Row = Row { id: IntrinsicId.InterruptTake, total:
 // Ok/Err depends on allocator-defined capacity slack and host BLOOD_RT_GUARD settings.
 priv const ROW_BUF_PUSH_WITHIN_CAP: Row = Row { id: IntrinsicId.BufPushWithinCap, total: true, deterministic: false, result: Slot.Absent, args: [Slot.BufWrite, Slot.Elem], types: [Want.Buf, Want.Elem], ret: Want.ResultUnitT }
 priv const ROW_SLICE_SPLIT_AT_MUT: Row = Row { id: IntrinsicId.SliceSplitAtMut, total: false, deterministic: true, result: Slot.Absent, args: [Slot.AnyMut, Slot.AnyView], views_first: true, types: [Want.Slice, Want.Index], ret: Want.SlicePair }
+priv const ROW_MMIO_READ_U8: Row = Row { id: IntrinsicId.MmioReadU8, total: true, deterministic: false, result: Slot.Absent, args: [Slot.AnyView], caps: blood.Cap.Unsafe.bit(), types: [Want.Word { bits: 32 }], ret: Want.Word { bits: 8 } }
+priv const ROW_MMIO_READ_U16: Row = Row { id: IntrinsicId.MmioReadU16, total: true, deterministic: false, result: Slot.Absent, args: [Slot.AnyView], caps: blood.Cap.Unsafe.bit(), types: [Want.Word { bits: 32 }], ret: Want.Word { bits: 16 } }
+priv const ROW_MMIO_READ_U32: Row = Row { id: IntrinsicId.MmioReadU32, total: true, deterministic: false, result: Slot.Absent, args: [Slot.AnyView], caps: blood.Cap.Unsafe.bit(), types: [Want.Word { bits: 32 }], ret: Want.Word { bits: 32 } }
+priv const ROW_MMIO_WRITE_U8: Row = Row { id: IntrinsicId.MmioWriteU8, total: true, deterministic: false, result: Slot.Absent, args: [Slot.AnyView, Slot.AnyView], caps: blood.Cap.Unsafe.bit(), types: [Want.Word { bits: 32 }, Want.Word { bits: 8 }], ret: Want.Unit }
+priv const ROW_MMIO_WRITE_U16: Row = Row { id: IntrinsicId.MmioWriteU16, total: true, deterministic: false, result: Slot.Absent, args: [Slot.AnyView, Slot.AnyView], caps: blood.Cap.Unsafe.bit(), types: [Want.Word { bits: 32 }, Want.Word { bits: 16 }], ret: Want.Unit }
+priv const ROW_MMIO_WRITE_U32: Row = Row { id: IntrinsicId.MmioWriteU32, total: true, deterministic: false, result: Slot.Absent, args: [Slot.AnyView, Slot.AnyView], caps: blood.Cap.Unsafe.bit(), types: [Want.Word { bits: 32 }, Want.Word { bits: 32 }], ret: Want.Unit }
+priv const ROW_ARM_WFE: Row = Row { id: IntrinsicId.ArmWfe, total: true, deterministic: false, result: Slot.Absent, args: [], caps: blood.Cap.Unsafe.bit(), types: [], ret: Want.Unit }
+priv const ROW_ARM_WFI: Row = Row { id: IntrinsicId.ArmWfi, total: true, deterministic: false, result: Slot.Absent, args: [], caps: blood.Cap.Unsafe.bit(), types: [], ret: Want.Unit }
+priv const ROW_ARM_SEV: Row = Row { id: IntrinsicId.ArmSev, total: true, deterministic: false, result: Slot.Absent, args: [], caps: blood.Cap.Unsafe.bit(), types: [], ret: Want.Unit }
+priv const ROW_ARM_DMB: Row = Row { id: IntrinsicId.ArmDmb, total: true, deterministic: false, result: Slot.Absent, args: [], caps: blood.Cap.Unsafe.bit(), types: [], ret: Want.Unit }
+priv const ROW_ARM_DSB: Row = Row { id: IntrinsicId.ArmDsb, total: true, deterministic: false, result: Slot.Absent, args: [], caps: blood.Cap.Unsafe.bit(), types: [], ret: Want.Unit }
+priv const ROW_ARM_ISB: Row = Row { id: IntrinsicId.ArmIsb, total: true, deterministic: false, result: Slot.Absent, args: [], caps: blood.Cap.Unsafe.bit(), types: [], ret: Want.Unit }
+priv const ROW_ARM_BKPT: Row = Row { id: IntrinsicId.ArmBkpt, total: true, deterministic: false, result: Slot.Absent, args: [], caps: blood.Cap.Unsafe.bit(), types: [], ret: Want.Unit }
+priv const ROW_ARM_PRIMASK_DISABLE: Row = Row { id: IntrinsicId.ArmPrimaskDisable, total: true, deterministic: false, result: Slot.Absent, args: [], caps: blood.Cap.Unsafe.bit(), types: [], ret: Want.Word { bits: 32 } }
+priv const ROW_ARM_PRIMASK_RESTORE: Row = Row { id: IntrinsicId.ArmPrimaskRestore, total: true, deterministic: false, result: Slot.Absent, args: [Slot.AnyView], caps: blood.Cap.Unsafe.bit(), types: [Want.Word { bits: 32 }], ret: Want.Unit }
+priv const ROW_ARM_CPSIE: Row = Row { id: IntrinsicId.ArmCpsie, total: true, deterministic: false, result: Slot.Absent, args: [], caps: blood.Cap.Unsafe.bit(), types: [], ret: Want.Unit }
+priv const ROW_ARM_CPSID: Row = Row { id: IntrinsicId.ArmCpsid, total: true, deterministic: false, result: Slot.Absent, args: [], caps: blood.Cap.Unsafe.bit(), types: [], ret: Want.Unit }
 
-pub const ROWS: [Row; 169] = [
+pub const ROWS: [Row; 186] = [
     ROW_SIZE_OF, ROW_ALIGN_OF, ROW_ATOMIC_ADDR, ROW_ATOMIC_COMPARE_EXCHANGE, ROW_ATOMIC_COMPARE_EXCHANGE_AT, ROW_ATOMIC_FENCE,
     ROW_ATOMIC_FETCH_ADD, ROW_ATOMIC_FETCH_ADD_AT, ROW_ATOMIC_FETCH_AND, ROW_ATOMIC_FETCH_AND_AT, ROW_ATOMIC_FETCH_OR, ROW_ATOMIC_FETCH_OR_AT,
     ROW_ATOMIC_FETCH_SUB, ROW_ATOMIC_FETCH_SUB_AT, ROW_ATOMIC_INTO_INNER, ROW_ATOMIC_LOAD, ROW_ATOMIC_LOAD_AT, ROW_ATOMIC_STORE,
@@ -516,6 +552,10 @@ pub const ROWS: [Row; 169] = [
     ROW_UNWIND_BEGIN, ROW_UNWIND_END,
     ROW_CPU_HAS, ROW_INTERRUPT_TAKE,
     ROW_BUF_PUSH_WITHIN_CAP, ROW_SLICE_SPLIT_AT_MUT,
+    ROW_MMIO_READ_U8, ROW_MMIO_READ_U16, ROW_MMIO_READ_U32,
+    ROW_MMIO_WRITE_U8, ROW_MMIO_WRITE_U16, ROW_MMIO_WRITE_U32,
+    ROW_ARM_WFE, ROW_ARM_WFI, ROW_ARM_SEV, ROW_ARM_DMB, ROW_ARM_DSB, ROW_ARM_ISB, ROW_ARM_BKPT,
+    ROW_ARM_PRIMASK_DISABLE, ROW_ARM_PRIMASK_RESTORE, ROW_ARM_CPSIE, ROW_ARM_CPSID,
 ]
 
 /// Packed copy metadata word per intrinsic row, derived at compile time from `ROWS` so
@@ -533,11 +573,11 @@ priv const META_TOTAL: u64 = 1 << 8
 priv const META_DETERMINISTIC: u64 = 1 << 9
 priv const META_TARGET_ABI: u64 = 1 << 10
 
-priv const ROW_META: [u64; 169] = {
-    let out = [0u64; 169]
+priv const ROW_META: [u64; 186] = {
+    let out = [0u64; 186]
     let rows = ROWS
     let _ = out[if rows.len == out.len { 0 } else { out.len }]
-    for k in 0..169 {
+    for k in 0..186 {
         let r = rows[k]
         let argc = r.args.len()
         let _ = out[if argc <= 10 { 0 } else { out.len }]
@@ -567,8 +607,8 @@ priv const ROW_META: [u64; 169] = {
 
 /// Pure copy 1-byte ordinal-to-id table derived at compile time from `ROWS`, so `from_ordinal`
 /// reads `.rodata` directly without copying or retaining the non-copy `ROWS` array.
-const ROW_IDS: [IntrinsicId; 169] = {
-    let out = [IntrinsicId.SizeOf; 169]
+const ROW_IDS: [IntrinsicId; 186] = {
+    let out = [IntrinsicId.SizeOf; 186]
     let rows = ROWS
     let _ = out[if rows.len == out.len { 0 } else { out.len }]
     for k in 0..out.len {
@@ -657,6 +697,23 @@ pub fn row_at(id: IntrinsicId) -> Row {
         IntrinsicId.CpuHas => ROW_CPU_HAS, IntrinsicId.InterruptTake => ROW_INTERRUPT_TAKE,
         IntrinsicId.BufPushWithinCap => ROW_BUF_PUSH_WITHIN_CAP,
         IntrinsicId.SliceSplitAtMut => ROW_SLICE_SPLIT_AT_MUT,
+        IntrinsicId.MmioReadU8 => ROW_MMIO_READ_U8,
+        IntrinsicId.MmioReadU16 => ROW_MMIO_READ_U16,
+        IntrinsicId.MmioReadU32 => ROW_MMIO_READ_U32,
+        IntrinsicId.MmioWriteU8 => ROW_MMIO_WRITE_U8,
+        IntrinsicId.MmioWriteU16 => ROW_MMIO_WRITE_U16,
+        IntrinsicId.MmioWriteU32 => ROW_MMIO_WRITE_U32,
+        IntrinsicId.ArmWfe => ROW_ARM_WFE,
+        IntrinsicId.ArmWfi => ROW_ARM_WFI,
+        IntrinsicId.ArmSev => ROW_ARM_SEV,
+        IntrinsicId.ArmDmb => ROW_ARM_DMB,
+        IntrinsicId.ArmDsb => ROW_ARM_DSB,
+        IntrinsicId.ArmIsb => ROW_ARM_ISB,
+        IntrinsicId.ArmBkpt => ROW_ARM_BKPT,
+        IntrinsicId.ArmPrimaskDisable => ROW_ARM_PRIMASK_DISABLE,
+        IntrinsicId.ArmPrimaskRestore => ROW_ARM_PRIMASK_RESTORE,
+        IntrinsicId.ArmCpsie => ROW_ARM_CPSIE,
+        IntrinsicId.ArmCpsid => ROW_ARM_CPSID,
     }
 }
 
@@ -716,6 +773,9 @@ pub fn id_of(text: str) -> Option<IntrinsicId> {
             "f64_abs" => Option.Some(IntrinsicId.F64Abs), "rt_free" => Option.Some(IntrinsicId.RtFree),
             "rt_trap" => Option.Some(IntrinsicId.RtTrap), "str_len" => Option.Some(IntrinsicId.StrLen),
             "wall_ns" => Option.Some(IntrinsicId.WallNs), "cpu_has" => Option.Some(IntrinsicId.CpuHas),
+            "arm_wfe" => Option.Some(IntrinsicId.ArmWfe), "arm_wfi" => Option.Some(IntrinsicId.ArmWfi),
+            "arm_sev" => Option.Some(IntrinsicId.ArmSev), "arm_dmb" => Option.Some(IntrinsicId.ArmDmb),
+            "arm_dsb" => Option.Some(IntrinsicId.ArmDsb), "arm_isb" => Option.Some(IntrinsicId.ArmIsb),
             _ => Option.None
         },
         8 => match text {
@@ -725,6 +785,7 @@ pub fn id_of(text: str) -> Option<IntrinsicId> {
             "f64_ceil" => Option.Some(IntrinsicId.F64Ceil), "park_u32" => Option.Some(IntrinsicId.ParkU32),
             "popcount" => Option.Some(IntrinsicId.Popcount), "rt_alloc" => Option.Some(IntrinsicId.RtAlloc),
             "simd_fma" => Option.Some(IntrinsicId.SimdFma), "str_byte" => Option.Some(IntrinsicId.StrByte), "str_push" => Option.Some(IntrinsicId.StrPush),
+            "arm_bkpt" => Option.Some(IntrinsicId.ArmBkpt),
             _ => Option.None
         },
         9 => match text {
@@ -738,6 +799,7 @@ pub fn id_of(text: str) -> Option<IntrinsicId> {
             "target_os" => Option.Some(IntrinsicId.TargetOs),
             "slice_sub" => Option.Some(IntrinsicId.SliceSub), "str_slice" => Option.Some(IntrinsicId.StrSlice),
             "site_here" => Option.Some(IntrinsicId.SiteHere),
+            "arm_cpsie" => Option.Some(IntrinsicId.ArmCpsie), "arm_cpsid" => Option.Some(IntrinsicId.ArmCpsid),
             _ => Option.None
         },
         10 => match text {
@@ -770,6 +832,7 @@ pub fn id_of(text: str) -> Option<IntrinsicId> {
             "state_abi_hi" => Option.Some(IntrinsicId.StateAbiHi), "rt_slice_ptr" => Option.Some(IntrinsicId.RtSlicePtr),
             "wake_one_u32" => Option.Some(IntrinsicId.WakeOneU32), "wrapping_add" => Option.Some(IntrinsicId.WrappingAdd),
             "simd_sat_add" => Option.Some(IntrinsicId.SimdSatAdd), "simd_sat_sub" => Option.Some(IntrinsicId.SimdSatSub), "simd_swizzle" => Option.Some(IntrinsicId.SimdSwizzle), "wrapping_mul" => Option.Some(IntrinsicId.WrappingMul), "wrapping_sub" => Option.Some(IntrinsicId.WrappingSub),
+            "mmio_read_u8" => Option.Some(IntrinsicId.MmioReadU8),
             _ => Option.None
         },
         13 => match text {
@@ -777,12 +840,15 @@ pub fn id_of(text: str) -> Option<IntrinsicId> {
             "leading_zeros" => Option.Some(IntrinsicId.LeadingZeros), "simd_movemask" => Option.Some(IntrinsicId.SimdMovemask), "simd_popcount" => Option.Some(IntrinsicId.SimdPopcount), "simd_to_array" => Option.Some(IntrinsicId.SimdToArray),
             "simd_compress" => Option.Some(IntrinsicId.SimdCompress), "simd_widen_u8" => Option.Some(IntrinsicId.SimdWidenU8), "simd_widen_i8" => Option.Some(IntrinsicId.SimdWidenI8),
             "str_from_char" => Option.Some(IntrinsicId.StrFromChar),
+            "mmio_read_u16" => Option.Some(IntrinsicId.MmioReadU16), "mmio_read_u32" => Option.Some(IntrinsicId.MmioReadU32),
+            "mmio_write_u8" => Option.Some(IntrinsicId.MmioWriteU8),
             _ => Option.None
         },
         14 => match text {
             "atomic_load_at" => Option.Some(IntrinsicId.AtomicLoadAt), "atomic_swap_at" => Option.Some(IntrinsicId.AtomicSwapAt),
             "buf_copy_bytes" => Option.Some(IntrinsicId.BufCopyBytes), "rt_bind_borrow" => Option.Some(IntrinsicId.RtBindBorrow), "str_slice_copy" => Option.Some(IntrinsicId.StrSliceCopy),
             "target_os_enum" => Option.Some(IntrinsicId.TargetOsEnum), "trailing_zeros" => Option.Some(IntrinsicId.TrailingZeros),
+            "mmio_write_u16" => Option.Some(IntrinsicId.MmioWriteU16), "mmio_write_u32" => Option.Some(IntrinsicId.MmioWriteU32),
             _ => Option.None
         },
         15 => match text {
@@ -812,6 +878,8 @@ pub fn id_of(text: str) -> Option<IntrinsicId> {
             "atomic_fetch_sub_at" => Option.Some(IntrinsicId.AtomicFetchSubAt), "rt_atomic_store_u64" => Option.Some(IntrinsicId.RtAtomicStoreU64),
             "rt_slice_from_parts" => Option.Some(IntrinsicId.RtSliceFromParts), "volatile_zero_bytes" => Option.Some(IntrinsicId.VolatileZeroBytes), "volatile_zero_slice" => Option.Some(IntrinsicId.VolatileZeroSlice),
             "buf_push_within_cap" => Option.Some(IntrinsicId.BufPushWithinCap),
+            "arm_primask_disable" => Option.Some(IntrinsicId.ArmPrimaskDisable),
+            "arm_primask_restore" => Option.Some(IntrinsicId.ArmPrimaskRestore),
             _ => Option.None
         },
         20 => match text {

@@ -484,7 +484,9 @@ priv fn fl_op_writes_raw_mem(op: BirOp) -> bool {
         | BirOp.RtMemcpy
         | BirOp.RtMemmove
         | BirOp.CellStore
-        | BirOp.RtStateSet => true,
+        | BirOp.RtStateSet
+        | BirOp.MmioWrite
+        | BirOp.ArmSysOp => true,
         BirOp.AtomicStore { target, .. }
         | BirOp.AtomicRmw { target, .. }
         | BirOp.AtomicCmpXchg { target, .. } => target is AtomTarget.Addr,

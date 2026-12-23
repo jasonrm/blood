@@ -82,6 +82,9 @@ priv fn export_op_is_scope_free(op: BirOp) -> bool {
         | BirOp.RtStrParts { .. }
         | BirOp.RtSliceFromParts { .. }
         | BirOp.RtBindBorrow { .. }
+        | BirOp.MmioRead { .. }
+        | BirOp.MmioWrite { .. }
+        | BirOp.ArmSysOp { .. }
         | BirOp.ContractBegin
         | BirOp.ContractEnd => true
         _ => false

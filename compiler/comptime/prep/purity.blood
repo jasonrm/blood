@@ -176,6 +176,9 @@ priv fn prep_op_disallowed(m: compiler.BirModule, memo: compiler.AbiMemo, f: com
         .BufPushWithinCap { .. } | .CpuHas { .. } => prep_nondet_const_op(op),
         .TestCheck { .. } => Option.Some("op TestCheck: test assertions are not supported in native comptime yet"),
         .InterruptTake { .. } => Option.Some("op InterruptTake: interruption is not allowed at comptime"),
+        .MmioRead { .. } => Option.Some("op MmioRead: hardware MMIO is not allowed at comptime"),
+        .MmioWrite { .. } => Option.Some("op MmioWrite: hardware MMIO is not allowed at comptime"),
+        .ArmSysOp { .. } => Option.Some("op ArmSysOp: Cortex-M system instructions are not allowed at comptime"),
         // Only trusted runtime bodies trap. Their site word is a folded VM integer, which a
         // comptime library's `__blood_rt_trap` never reads (`RtInput.ignore_site`).
         .RtTrap { .. } => if !is_trusted_rt { Option.Some("op RtTrap: runtime traps are not allowed outside trusted runtime") }

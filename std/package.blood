@@ -21,6 +21,7 @@ Package {
             ]
         }
         Batch { name: "ws", include: ["std/ws/*.blood"], exclude: ["std/ws/*_tests.blood"] }
+        Batch { name: "hw", include: ["std/hw/*.blood"], exclude: ["std/hw/*_tests.blood"] }
         Batch {
             name: "testing"
             include: [
