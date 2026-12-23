@@ -264,6 +264,8 @@ pub struct FnHeader {
     holes: u32 = 0
     group: Option<blood.GroupMember> = Option<blood.GroupMember>.None
     export_name: Option<str> = Option<str>.None
+    /// `DefFn.link_section`: `@link_section(".sec")` placement, if specified.
+    link_section: Option<str> = Option<str>.None
     /// `DefFn.target_mask`: the OSes an `@export`/`@c_fn` body exists on (`255` is every OS).
     target_mask: u8 = 255
     /// `DefFn.signal_safe`: the C entry is a bare call (`@c_fn("sym", signal_safe: true)`).

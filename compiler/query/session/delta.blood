@@ -310,7 +310,7 @@ priv fn close_try_delta_snapshot_body(mut owner: blood.store_v2.Session, mut cac
     for cw in move tail.consts {
         let FinalConstWire { id, row, baked, symbol, slice } = move cw
         if row >= sig_len || const_by_id.contains(id) { saw_corrupt = true; return .None }
-        let b = blood.Baked { def: baked.def, ty: move baked.ty, refs: move baked.refs, nodes: move baked.nodes, root: baked.root, symbol: move symbol }
+        let b = blood.Baked { def: baked.def, ty: move baked.ty, refs: move baked.refs, nodes: move baked.nodes, root: baked.root, symbol: move symbol, link_section: move baked.link_section }
         const_by_id.insert(id, consts.len())
         consts.push(FinalConst { id, row, baked: move b, slice: move slice })
     }

@@ -1103,7 +1103,7 @@ priv fn cdl_tail_wire(program: ClosedBundle, dispatch_idx: Option<u64>) -> Optio
     for fc in program.consts {
         consts_wire.push(FinalConstWire {
             id: fc.id, row: fc.row
-            baked: BakedWire { def: fc.baked.def, ty: fc.baked.ty.clone(), refs: fc.baked.refs.clone(), nodes: fc.baked.nodes.clone(), root: fc.baked.root }
+            baked: BakedWire { def: fc.baked.def, ty: fc.baked.ty.clone(), refs: fc.baked.refs.clone(), nodes: fc.baked.nodes.clone(), root: fc.baked.root, link_section: fc.baked.link_section.clone() }
             symbol: fc.baked.symbol.clone(), slice: fc.slice.clone()
         })
     }

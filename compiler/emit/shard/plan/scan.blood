@@ -698,9 +698,13 @@ priv fn emit_const_shard_prep(c: blood.query.FinalConst, prog: blood.query.Close
         else if cin.types[cin.ty.to_u64()] is compiler.BirTypeNode.Array { len } { compiler.ConstBacking.BakedArray { len } }
         else if compiler.const_unit_is_baked_struct(cin) { compiler.ConstBacking.BakedStruct }
         else { compiler.ConstBacking.Unknown }
-    let key = compiler.const_input_key(cin, emitter)
+    let base_key = compiler.const_input_key(cin, emitter)
+    let key = match c.baked.link_section {
+        Option.Some(sec) => compiler.unit_blob_key("b2.const-section.v1", emitter, "${base_key.a}:${base_key.b}:${base_key.c}:${base_key.d}:$sec")
+        Option.None => base_key
+    }
     let b = compiler.shard_index(cname, EMIT_CONST_SHARD_COUNT)
-    (ConstShardRow { name: cname, input: cin, key, id: Option.Some(c.id) }, FrozenConstEntry { id: c.id, slice }, b)
+    (ConstShardRow { name: cname, input: cin, key, id: Option.Some(c.id), link_section: c.baked.link_section.clone() }, FrozenConstEntry { id: c.id, slice }, b)
 }
 
 /// `emit_const_shard_prep` over `prog.consts[span]` in order, stopping at the span's first fault.
@@ -786,7 +790,9 @@ priv fn emit_render_const_shard_mode(bucket: u8, rows: Vec<ConstShardRow>, targe
     for r in rows {
         let nm = r.name.clone()
         let shard_rows = try {
-            if weak { compiler.unit_const_rows_weak(r.input, nm)? } else { compiler.unit_const_rows(r.input, nm)? }
+            if weak { compiler.unit_const_rows_weak(r.input, nm)? }
+            else if r.link_section is Option.Some { compiler.unit_const_rows_section(r.input, nm, r.link_section)? }
+            else { compiler.unit_const_rows(r.input, nm)? }
         } catch { compiler.BodyGap { reason } => fail EmitFault.BodyGap { item: nm.clone(), reason } }
         for row in shard_rows { try { compiler.shard_add_row(mut assembly, row)? } catch { compiler.BodyGap { reason } => fail EmitFault.BodyGap { item: nm.clone(), reason } } }
     }

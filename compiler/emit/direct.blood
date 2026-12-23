@@ -115,7 +115,7 @@ priv const EMIT_GLUE_SORT_PAR_MIN: u64 = 64u64
 
 /// One constant in a `ConstShard` bucket: its file name, its emit input, that input's key,
 /// and the link unit it was built for when known (so release shards can mirror it).
-pub struct ConstShardRow { name: str, input: compiler.ConstUnitInput, key: compiler.DefHash, id: Option<blood.link.UnitId> = Option.None }
+pub struct ConstShardRow { name: str, input: compiler.ConstUnitInput, key: compiler.DefHash, id: Option<blood.link.UnitId> = Option.None, link_section: Option<str> = Option.None }
 
 /// `RtShard` and `ConstShard` inputs `emit_closed_shards` renders to IR only when a receipt misses.
 pub struct PendingShards {

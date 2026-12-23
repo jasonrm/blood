@@ -437,6 +437,7 @@ priv fn il_apply_wave(
         call_caps: before.call_caps.clone(),
         call_muts: before.call_muts.clone(),
         export_name: before.export_name.clone(),
+        link_section: before.link_section.clone(),
         target_mask: before.target_mask,
         signal_safe: before.signal_safe,
         target_features: before.target_features,

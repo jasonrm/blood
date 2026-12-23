@@ -57,12 +57,12 @@ priv fn const_unit_rows(input: ConstUnitInput, owner: str) -> Vec<EmitRow> fails
     const_unit_rows_linkage(input, owner, "hidden")?
 }
 
-priv fn const_unit_rows_linkage(input: ConstUnitInput, owner: str, linkage: str) -> Vec<EmitRow> fails { BodyGap } {
+priv fn const_unit_rows_linkage(input: ConstUnitInput, owner: str, linkage: str, link_section: Option<str> = Option.None) -> Vec<EmitRow> fails { BodyGap } {
     check_const_parts(input, input.types.len())?
     let target = target_from_triple(input.target) ?? fail BodyGap { reason: "unknown const unit target: ${input.target}" }
     let m = nominal_unit_module(input.types, input.structs, input.enums, 1)
     let memo = unit_emit_memo_for(m, target, const_emit_syms(m, compute_nominal_layouts(layout_env_from_module(m))))
-    const_rows_in_linkage(input, m, mut memo, owner, linkage, Option.Some(target))?
+    const_rows_in_linkage(input, m, mut memo, owner, linkage, Option.Some(target), link_section)?
 }
 
 /// A const unit's symbol table: none of a function's, only `m`'s nominal `layouts`.
@@ -79,7 +79,7 @@ priv fn const_rows_in(input: ConstUnitInput, m: BirModule, mut memo: EmitMemo, o
     const_rows_in_linkage(input, m, mut memo, owner, "hidden", Option.None)?
 }
 
-priv fn const_rows_in_linkage(input: ConstUnitInput, m: BirModule, mut memo: EmitMemo, owner: str, linkage: str, known_target: Option<LlvmTarget>) -> Vec<EmitRow> fails { BodyGap } {
+priv fn const_rows_in_linkage(input: ConstUnitInput, m: BirModule, mut memo: EmitMemo, owner: str, linkage: str, known_target: Option<LlvmTarget>, link_section: Option<str> = Option.None) -> Vec<EmitRow> fails { BodyGap } {
     let names: Map<str, str> = Map.new()
     let scoped = owner.len() > 0u64 && (input.strings.len() > 0u64 || input.side.len() > 0u64)
     if scoped {
@@ -109,16 +109,19 @@ priv fn const_rows_in_linkage(input: ConstUnitInput, m: BirModule, mut memo: Emi
     }
     let line = if input.zeroed {
         let zty: str = mem_ty(m, mut memo, input.ty)
-        const_global_def_line(ConstGlobalDef { sym: input.sym.raw, linkage, ty: zty, init: "zeroinitializer" }, input.align)
+        const_global_def_line(ConstGlobalDef { sym: input.sym.raw, linkage, ty: zty, init: "zeroinitializer" }, input.align, link_section)
     } else {
         let target = match known_target {
             Option.Some(t) => t
             Option.None => target_from_triple(input.target) ?? fail BodyGap { reason: "unknown const unit target: ${input.target}" }
         }
         let (ty, init): (str, str) = render_const_payload(input.bytes, input.ptrs, names, memo.abi.ptr, input.ty, m.types, target)
-        const_global_def_line(ConstGlobalDef { sym: input.sym.raw, linkage, ty, init }, input.align)
+        const_global_def_line(ConstGlobalDef { sym: input.sym.raw, linkage, ty, init }, input.align, link_section)
     }
     rows.push(global_row(input.sym.raw, line, false))
+    if link_section is Option.Some {
+        rows.push(used_row(input.sym.raw))
+    }
     rows
 }
 
@@ -182,15 +185,22 @@ priv fn render_const_payload(bytes: Vec<u8>, ptrs: Vec<ConstPtr>, names: Map<str
 priv struct ConstGlobalDef { priv sym: view str, priv linkage: view str, priv ty: view str, priv init: view str }
 
 /// Shared formatter for canonical (`hidden`) and mirrored (`available_externally hidden`) baked
-/// constant global definitions so both stay byte-identical aside from linkage.
-priv fn const_global_def_line(d: ConstGlobalDef, align: u64) -> str {
-    let line: str = str_cap_seed(d.sym.len() + d.linkage.len() + d.ty.len() + d.init.len() + 32u64, d.sym)
+/// constant global definitions so both stay byte-identical aside from linkage. When `link_section`
+/// is `Some(sec)`, emits `, section "$sec"` before `, align $align`.
+priv fn const_global_def_line(d: ConstGlobalDef, align: u64, link_section: Option<str> = Option.None) -> str {
+    let sec_len: u64 = match link_section { Option.Some(sec) => 13u64 + sec.len(), Option.None => 0u64 }
+    let line: str = str_cap_seed(d.sym.len() + d.linkage.len() + d.ty.len() + d.init.len() + sec_len + 32u64, d.sym)
     line.push(" = ")
     line.push(d.linkage)
     line.push(" constant ")
     line.push(d.ty)
     line.push(" ")
     line.push(d.init)
+    if link_section is Option.Some(sec) {
+        line.push(", section \"")
+        line.push(sec)
+        line.push("\"")
+    }
     line.push(", align ")
     line.push_u64(align)
     line.push("\n")
@@ -221,6 +231,12 @@ pub fn unit_const_rows(input: ConstUnitInput, owner: str) -> Vec<EmitRow> fails 
 /// A content-identified const unit's file name (the driver's `UnitId.Content`); a module's own
 /// consts are named by symbol (`symbol_const_file_name`).
 pub fn unit_const_file_name(def: DefHash) -> str { "const_${hash_hex(def, 64)}" }
+
+/// Like [[unit_const_rows]], placing the constant in `link_section` and anchoring it in
+/// `@llvm.used` so GlobalDCE/ThinLTO retain `.isr_vector` and similar linker-discovered tables.
+pub fn unit_const_rows_section(input: ConstUnitInput, owner: str, link_section: Option<str>) -> Vec<EmitRow> fails { BodyGap } {
+    const_unit_rows_linkage(input, owner, "hidden", link_section)?
+}
 
 /// Like [[unit_const_rows]], emitting the top-level constant with `weak_odr hidden` linkage so
 /// strong `hidden` definitions in a linking program's `ConstShard` override an archived `std` copy.

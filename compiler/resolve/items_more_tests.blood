@@ -1,5 +1,18 @@
 namespace blood.resolve;
 
+test "link_section survives function and constant codec round trips" {
+    for src in ["namespace t; @link_section(\".vectors\") fn reset() -> u32 { 1u32 }", "namespace t; @link_section(\".vectors\") const IRQ: u32 = 7u32;"] {
+        let d = spec_resolve(src, spec_names([]))?.def
+        let bytes = blood.codec.encode(d)?
+        let back = blood.codec.decode(bytes.view_of())?
+        match back.kind {
+            blood.DefKind.Fn { func } => assert func.link_section == Option.Some(".vectors")
+            blood.DefKind.Const { link_section, .. } => assert link_section == Option.Some(".vectors")
+            _ => assert false
+        }
+    }
+}
+
 /// Pinned compiler exports: two distinct C symbols, including a private variadic operation. The
 /// retired `suspends` bit stays on the wire as a reserved zero byte.
 test "an extern service retains symbol and variadic boundary in canonical bytes" {

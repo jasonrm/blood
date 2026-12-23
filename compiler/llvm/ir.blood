@@ -58,6 +58,7 @@ pub struct IrFnDef {
     cold: bool = false
     decl_attrs: str = ""
     attr_group: u16 = 0u16
+    link_section: Option<str> = Option.None
 }
 
 /// How a shard places a definition: ordinary `-O3` code, or the `cold minsize` budget a
@@ -85,6 +86,9 @@ priv fn push_ir_fn_def(mut out: str, d: IrFnDef, placed: bool, placement: FnPlac
         if d.looped && !d.cold { out.push("align 64 ") }
     }
     if d.attr_group == 0u16 { out.push("#0") } else { out.push("#"); out.push_u64(d.attr_group.to_u64()) }
+    if d.link_section is Option.Some(sec) {
+        out.push(" section \""); out.push(sec); out.push("\"")
+    }
     out.push(d.dbg); out.push(" {\n")
     out.push(ENTRY_ANCHOR)
     push_ir_allocas(mut out, d.allocas)
@@ -369,7 +373,8 @@ pub fn compiler_used_row(sym: str) -> EmitRow {
 
 /// `rows` as one standalone module writes them, in order.
 priv fn ir_fn_size_est(d: IrFnDef) -> u64 {
-    64u64 + d.ret.len() + d.sym.len() + d.params.len() + d.attrs.len() + d.dbg.len() + d.allocas.len() * 44u64 + d.body.len()
+    let sec_len: u64 = match d.link_section { Option.Some(s) => 12u64 + s.len(), Option.None => 0u64 }
+    64u64 + d.ret.len() + d.sym.len() + d.params.len() + d.attrs.len() + d.dbg.len() + sec_len + d.allocas.len() * 44u64 + d.body.len()
 }
 
 priv fn ir_glue_size_est(d: IrGlueDef) -> u64 {

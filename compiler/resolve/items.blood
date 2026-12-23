@@ -61,8 +61,8 @@ priv fn item_kind_after(mut c: Ctx, copy_at: Option<blood.TextSpan>, move schema
         }
         blood.SurfaceItemKind.Const { ty: t, value } => {
             let origin = item_origin(it, c.ns, it.name, c.path)
-            let (budget, export_name) = item_const_attrs(c, it.attrs)?
-            blood.DefKind.Const { origin, ty: ty(mut c, t)?, value: expr(mut c, Scope {}, value)?, budget, export_name }
+            let (budget, export_name, link_section) = item_const_attrs(c, it.attrs)?
+            blood.DefKind.Const { origin, ty: ty(mut c, t)?, value: expr(mut c, Scope {}, value)?, budget, export_name, link_section }
         }
         blood.SurfaceItemKind.Test { params, body, is_prop, guard } => {
             if !is_prop && guard is Option.Some { value: g } {
@@ -1849,13 +1849,16 @@ pub fn item_fn_with(mut c: Ctx, it: blood.SurfaceItem, move sig: FnSigParts, bod
 /// A const accepts one attribute, a @budget, and refuses every other the way every other
 /// attribute-free item does (refuse_attrs): its limits govern the initializer's evaluation
 /// like a function's govern its calls.
-/// A const's `@budget` and its `@export("NAME")`, the C macro name a `--emit-header` header
-/// publishes its value under. `@c_fn` names a callback and stays refused on a const.
-pub fn item_const_attrs(c: Ctx, attrs: Vec<blood.SurfaceAttr>) -> (Option<blood.DefBudget>, Option<str>) fails { blood.Rejected, blood.Unsupported } {
+/// A const's `@budget`, its `@export("NAME")` (the C macro name a `--emit-header` header
+/// publishes its value under), and its `@link_section("...")`. `@c_fn` names a callback and stays
+/// refused on a const.
+pub fn item_const_attrs(c: Ctx, attrs: Vec<blood.SurfaceAttr>) -> (Option<blood.DefBudget>, Option<str>, Option<str>) fails { blood.Rejected, blood.Unsupported } {
     let budget: Option<blood.DefBudget> = Option.None
     let budget_span: Option<blood.TextSpan> = Option.None
     let export_name: Option<str> = Option.None
     let export_span: Option<blood.TextSpan> = Option.None
+    let link_section: Option<str> = Option.None
+    let link_section_span: Option<blood.TextSpan> = Option.None
     for a: blood.SurfaceAttr in attrs {
         if a.path == "budget" {
             if budget_span is Option.Some { value: prev } { fail dup_reject_at(a.span, prev, "duplicate @budget attribute; an item states its limits once") }
@@ -1872,9 +1875,12 @@ pub fn item_const_attrs(c: Ctx, attrs: Vec<blood.SurfaceAttr>) -> (Option<blood.
         } else if a.path == "export" {
             export_name = Option.Some { value: item_export(c, a, export_name, export_span, ExportPolicy.Allowed)? }
             export_span = Option.Some { value: a.span }
+        } else if a.path == "link_section" {
+            link_section = Option.Some { value: item_link_section(c, a, link_section, link_section_span, ExportPolicy.Allowed, false)? }
+            link_section_span = Option.Some { value: a.span }
         } else { refuse_attrs([a.clone()])? }
     }
-    (budget, export_name)
+    (budget, export_name, link_section)
 }
 
 /// One decimal `u64` literal argument with optional `_` separators, shared by `@timeout`,

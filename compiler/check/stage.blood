@@ -314,6 +314,7 @@ priv fn check_pending_with_sig(move d: blood.Draft, move env: blood.Sigs, move o
             s.b.g.header.inline_never = func.inline_never
             s.b.g.header.target_features = func.target_features
             s.b.g.header.export_name = func.export_name.clone()
+            s.b.g.header.link_section = func.link_section.clone()
             s.b.g.header.target_mask = func.target_mask
             s.b.g.header.signal_safe = func.signal_safe
             s.b.g.header.budget = func.budget

@@ -30,6 +30,7 @@ pub struct BakedWire {
     refs: Vec<blood.UnitRef>
     nodes: Vec<compiler.BirConstNode>
     root: u32
+    link_section: Option<str> = Option.None
 }
 
 /// A digest and a hash are one 128-bit word in two spellings, never a rehash.
@@ -269,8 +270,17 @@ fn bake_run<R: blood_core.Reads + FrontReads>(mut ctx: R, row: FrontSigRow, ty: 
     } else {
         results.swap_remove(0) ?? fail blood_core.ReadFault.Inconsistent
     }
-    let out = BakedWire { def: value.def, ty: value.ty, refs: value.refs, nodes: value.nodes, root: value.root }
+    let out = BakedWire { def: value.def, ty: value.ty, refs: value.refs, nodes: value.nodes, root: value.root, link_section: bake_const_link_section(mut ctx, row.def_hash, as_id(row.lin))? }
     [blood_core.Output { facet: .BakedValue, answer: .Ready(blood_core.packed(out)) }]
+}
+
+priv fn bake_const_link_section<R: blood_core.Reads>(mut ctx: R, def_hash: blood.Hash, id: blood_core.DefId) -> Option<str> fails { blood_core.ReadFault } {
+    let world = eval_world("")
+    reflect_member(mut ctx, mut world, id)?
+    match world.defs.get_view(def_hash) {
+        .Some(d) => match d.kind { blood.DefKind.Const { link_section: sec, .. } => sec.clone(), _ => .None }
+        .None => .None
+    }
 }
 
 /// The const's cone over `target`, walked and run in one step.
@@ -706,7 +716,12 @@ fn bake_direct_at<R: blood_core.Reads + FrontReads>(mut ctx: R, id: blood_core.D
         reflect_member(mut ctx, mut world, id)?
     }
     if world.defs.get_view(row.def_hash) is .Some(d) && blood.eval.const_declared_budget(d) is .Some(_) { return Option<BakedWire>.None }
-    bake_direct(row.def_hash, tree, world, env, ref_rows, move body)
+    let link_section: Option<str> = match world.defs.get_view(row.def_hash) {
+        .Some(d) => match d.kind { blood.DefKind.Const { link_section: sec, .. } => sec.clone(), _ => .None }
+        .None => .None
+    }
+    let .Some(out) = bake_direct(row.def_hash, tree, world, env, ref_rows, move body) else { return .None }
+    .Some(BakedWire { link_section, ..out })
 }
 
 pub fn stage_bake<R: blood_core.Reads + FrontReads>(mut ctx: R, product: blood_core.Product) -> Vec<blood_core.Output> from {} fails { blood_core.ReadFault } {

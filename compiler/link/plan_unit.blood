@@ -355,7 +355,7 @@ priv fn plan_start(g: blood.cfg.Cfg, env: blood.Sigs) -> PlanStart fails { blood
     }
     let header = compiler.BirFunction {
         def: 0, always_inline: g.header.always_inline, inline_hint: g.header.inline_hint, cold: g.header.cold, inline_never: g.header.inline_never, budget: plan_bir_budget(g.header.budget),
-        export_name: g.header.export_name.clone(), target_mask: g.header.target_mask, signal_safe: g.header.signal_safe, target_features: g.header.target_features, overflow: plan_bir_overflow(g.header.overflow),
+        export_name: g.header.export_name.clone(), link_section: g.header.link_section.clone(), target_mask: g.header.target_mask, signal_safe: g.header.signal_safe, target_features: g.header.target_features, overflow: plan_bir_overflow(g.header.overflow),
         params: [], return_type: ret_ty, slots: [], reg_types: [], blocks: [],
         uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [],
     }

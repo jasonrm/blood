@@ -711,6 +711,8 @@ pub struct BirFunction {
     signal_safe: bool = false,
     /// `DefFn.target_features`: CPU feature bits (`TARGET_FEATURE_WORDS`, `0` when absent).
     target_features: u16 = 0u16,
+    /// `@link_section("...")` section name for bare-metal placement, if specified.
+    link_section: Option<str> = Option<str>.None,
 }
 
 pub struct BirFunctionEntry { def: u32, function: BirFunction }
@@ -720,7 +722,7 @@ pub struct BirConstTrap { kind: BirTrapKind, def: u32, expr_id: Option<u32> }
 pub enum BirConstValue { Value { value: u32 }, Trap { trap: BirConstTrap }, Failed { message: str } }
 @derive(bind.Pack)
 /// Keep `def`, `ty`, `init_fn` leading: `unpack_wire_envelope_with_cap` peeks `init_fn.counted` before decoding.
-pub struct BirConstDef { def: u32, ty: u32, init_fn: BirFunction, value: Option<u32>, blob: Option<DefHash>, baked: Option<BirConstValue> }
+pub struct BirConstDef { def: u32, ty: u32, init_fn: BirFunction, value: Option<u32>, blob: Option<DefHash>, baked: Option<BirConstValue>, link_section: Option<str> = Option<str>.None }
 
 @derive(bind.Pack)
 pub struct BirName { def: u32, name: str }

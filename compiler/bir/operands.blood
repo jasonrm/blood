@@ -618,7 +618,7 @@ pub fn remap_unit_function(maps: BirIdMap, f: BirFunction) -> BirFunction {
         return_type: mapped_id(maps.types, f.return_type), slots, reg_types: mapped_ids(maps.types, f.reg_types),
         blocks, uses_arena: f.uses_arena, fails: fails_opt,
         wired: Vec.new(), needs: Vec.new(), call_caps: Vec.new(),
-        export_name: f.export_name.clone(), target_mask: f.target_mask, signal_safe: f.signal_safe, target_features: f.target_features,
+        export_name: f.export_name.clone(), link_section: f.link_section.clone(), target_mask: f.target_mask, signal_safe: f.signal_safe, target_features: f.target_features,
     }
 }
 

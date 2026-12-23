@@ -97,6 +97,46 @@ priv fn item_export(c: Ctx, a: blood.SurfaceAttr, prev: Option<str>, prev_span: 
     name
 }
 
+/// Whether `name` is a valid `@link_section` name: 1..=128 ASCII bytes from `[A-Za-z0-9._-]`.
+priv fn link_section_name_ok(name: str) -> bool {
+    if name.len == 0u64 || name.len > 128u64 { return false }
+    for i in 0..name.len {
+        let b = name.byte(i)
+        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+            || b == '.' || b == '_' || b == '-'
+        if !ok { break false }
+    } else { true }
+}
+
+/// Parse and validate `@link_section("...")` on a top-level `fn` or `const`.
+pub fn item_link_section(c: Ctx, a: blood.SurfaceAttr, prev: Option<str>, prev_span: Option<blood.TextSpan>, policy: ExportPolicy, is_intrinsic: bool) -> str fails { blood.Rejected, blood.Unsupported } {
+    if policy is ExportPolicy.Forbidden {
+        fail word_reject(blood.Code.ExternSignature, a.span, "@link_section is only allowed on top-level functions and constants")
+    }
+    if is_intrinsic {
+        fail word_reject(blood.Code.InvalidIntrinsicSignature, a.span, "@link_section cannot be placed on an @intrinsic function")
+    }
+    if prev is Option.Some(first) {
+        let msg = "duplicate @link_section attribute (already set to `$first`)"
+        match prev_span {
+            Option.Some(ps) => fail dup_reject_at(a.span, ps, msg),
+            Option.None => fail word_reject(blood.Code.DuplicateDefinition, a.span, msg),
+        }
+    }
+    if a.args.len() != 1 || a.args[0].key != "" {
+        fail word_reject(blood.Code.ExternSignature, a.span, "@link_section requires a single string literal section name, e.g. @link_section(\".isr_vector\")")
+    }
+    if a.args[0].value.index() >= c.s.exprs.len() { fail gap(a.span, blood.Feature.Construct { what: blood.Construct.Malformed }) }
+    let name: str = match c.s.exprs[a.args[0].value.index()].kind {
+        blood.SurfaceExprKind.Lit { spelling } => attr_text(spelling, a.span)?
+        _ => fail word_reject(blood.Code.ExternSignature, a.span, "@link_section section name must be a string literal")
+    }
+    if !link_section_name_ok(name) {
+        fail word_reject(blood.Code.ExternSignature, a.span, "invalid @link_section name `$name`: must be 1..=128 ASCII bytes from [A-Za-z0-9._-]")
+    }
+    name
+}
+
 /// `@inline` (or `@inline(always)`) splices a body into its callers and `@cold` keeps it out of
 /// line, so one function names at most one of them.
 priv const INLINE_COLD_CONTRADICT: str = "@inline and @cold contradict; a function is either inlined into its callers or kept out of line as a cold path"
@@ -150,6 +190,8 @@ priv fn item_fn_head_owned(mut c: Ctx, it: blood.SurfaceItem, move sig: FnSigPar
     let todo_span: Option<blood.TextSpan> = Option.None
     let export_name: Option<str> = Option.None
     let export_span: Option<blood.TextSpan> = Option.None
+    let link_section: Option<str> = Option.None
+    let link_section_span: Option<blood.TextSpan> = Option.None
     let target_mask: u8 = 255u8
     let target_span: Option<blood.TextSpan> = Option.None
     let target_features: u16 = 0u16
@@ -217,6 +259,10 @@ priv fn item_fn_head_owned(mut c: Ctx, it: blood.SurfaceItem, move sig: FnSigPar
             export_span = Option.Some(a.span)
             signal_safe = item_export_signal_safe(c, a)?
         }
+        "link_section" => {
+            link_section = Option.Some(item_link_section(c, a, link_section, link_section_span, policy, it.intrinsic is Option.Some)?)
+            link_section_span = Option.Some(a.span)
+        }
         "target" => {
             if target_span is Option.Some(prev) { fail dup_reject_at(a.span, prev, "duplicate @target attribute; list every OS in one @target") }
             let (mask, _) = item_target_mask(c, [a.clone()])?
@@ -271,7 +317,7 @@ priv fn item_fn_head_owned(mut c: Ctx, it: blood.SurfaceItem, move sig: FnSigPar
             fail word_reject(blood.Code.UnsupportedType, at, "@target_feature cannot be placed on an @export or @c_fn function; C callers do not run Blood's runtime feature check")
         }
     }
-    FnHead { func: blood.DefFn { type_params: move sig.generics, budget, todo, params, ret: rt, from_clause, errors, services, pre, post, body: std.meta.Expr { id: c.d.exprs.len() }, overflow, always_inline: inline_always, inline_hint, cold: cold_fn, inline_never, export_name, target_mask, signal_safe, interpolator, target_features }, scope }
+    FnHead { func: blood.DefFn { type_params: move sig.generics, budget, todo, params, ret: rt, from_clause, errors, services, pre, post, body: std.meta.Expr { id: c.d.exprs.len() }, overflow, always_inline: inline_always, inline_hint, cold: cold_fn, inline_never, export_name, link_section, target_mask, signal_safe, interpolator, target_features }, scope }
 }
 
 /// The expression holding one `@target` argument's OS string: `os = "linux"` (`Assign`) or

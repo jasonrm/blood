@@ -81,6 +81,8 @@ pub struct DefFn {
     interpolator: bool = false
     /// `@target_feature(x86: "...")`: optional CPU feature bits (`compiler.TARGET_FEATURE_WORDS`, `0` when absent). Realm-gated to std/compiler; omitted from interface projection.
     target_features: u16 = 0u16
+    /// `@link_section(".sec")`: explicit linker section name for the emitted symbol, or `None` when absent.
+    link_section: Option<str> = Option<str>.None
 }
 
 /// One `@target(os = ..)` word and the bit it sets in `DefOpSig.target_mask`, keyed by `std.os.Os`.
@@ -551,7 +553,7 @@ pub enum DefKind {
     /// interface stem does not. Bytes: a trailing row, present only when written.
     /// `export_name` is the written `@export("NAME")`: the macro a `--emit-header` C header
     /// publishes the const's folded value under. Like the budget it is full-stem only.
-    Const { origin: [u8; 16], ty: std.meta.Ty, value: std.meta.Expr, budget: Option<DefBudget> = Option<DefBudget>.None, export_name: Option<str> = Option<str>.None }
+    Const { origin: [u8; 16], ty: std.meta.Ty, value: std.meta.Expr, budget: Option<DefBudget> = Option<DefBudget>.None, export_name: Option<str> = Option<str>.None, link_section: Option<str> = Option<str>.None }
     Test { params: Vec<Param>, body: std.meta.Expr, meta: Option<TestMeta> = Option<TestMeta>.None, guard: Option<std.meta.Expr> = Option<std.meta.Expr>.None, hooks: Option<PropHooks> = Option<PropHooks>.None }
     /// `default_layer` is the layer a root builds for this service when none is provided,
     /// written `service Fs default SystemFs`; `None` when the service declares none.

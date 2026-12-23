@@ -170,7 +170,7 @@ priv fn unit_fn_head(f: BirFunction) -> BirFunction {
         budget: Option.None, overflow: f.overflow, params: Vec.new(), return_type: f.return_type,
         slots: Vec.new(), reg_types: Vec.new(), blocks: Vec.new(), uses_arena: f.uses_arena,
         fails: f.fails.clone(), wired: Vec.new(), needs: Vec.new(), call_caps: Vec.new(),
-        export_name: f.export_name.clone(), target_mask: f.target_mask, signal_safe: f.signal_safe, target_features: f.target_features,
+        export_name: f.export_name.clone(), link_section: f.link_section.clone(), target_mask: f.target_mask, signal_safe: f.signal_safe, target_features: f.target_features,
     }
 }
 
@@ -358,6 +358,7 @@ priv fn emit_unit_body_in(
         .None => emit_function(mut e, mut run, m)?
     }
     if eff_mask != 0 { body_def.attr_group = 16 + eff_mask }
+    body_def.link_section = run.ctx.f.link_section.clone()
     let ret_sig = render_ret_signature(m, run.ctx.f.return_type, run.ctx.abi.ret)
     let bodies: Vec<EmitRow> = []
     let clmul_attr = push_clmul_unit_bodies(

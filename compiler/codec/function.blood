@@ -19,6 +19,7 @@ pub const TAIL_TARGET: u8 = 128;
 pub const EXPORT_SIGNAL_SAFE: u8 = 128;
 /// Optional trailer byte for top-level `@interpolator` functions (distinct from `LANG_TRAILER` = 76).
 pub const INTERPOLATOR_TRAILER: u8 = 73u8;
+pub const LINK_SECTION_TRAILER: u8 = 83u8;
 /// When `(tail & TAIL_MODE) == TAIL_MODE` (`3`, unused by `OverflowMode`), one extension byte
 /// immediately follows `tail`: low 2 bits hold the real `OverflowMode` (`0..=2`), bit 2 holds
 /// `@inline(never)`, and bit 3 flags a trailing 2-byte LE `target_features` mask. Both are
@@ -128,6 +129,13 @@ pub fn read_fn_at(bs: [u8], mut r: Reader, mut d: blood.Def, mut iface: Vec<u8>,
         if (tail & TAIL_INTRINSIC) != 0 { fail Malformed { at: r.at } }
         r.at = r.at + 1
     }
+    let link_section: Option<str> = if site is FnSite.Item && r.at < bs.len && bs[r.at] == LINK_SECTION_TRAILER {
+        if (tail & TAIL_INTRINSIC) != 0 { fail Malformed { at: r.at } }
+        r.at = r.at + 1
+        let sec = item_text(bs, mut r)?
+        if sec.len() == 0 || sec.len() > 128 { fail Malformed { at: r.at } }
+        Option<str>.Some { value: sec }
+    } else { Option<str>.None }
     let iface_start = match site { FnSite.Member { start } => start, FnSite.Item => 0 }
     if end > iface_start { iface.reserve((end - iface_start) + 6) }
     project_span(bs, r.projected, r.uses, iface_start, end, mut iface)?
@@ -135,9 +143,10 @@ pub fn read_fn_at(bs: [u8], mut r: Reader, mut d: blood.Def, mut iface: Vec<u8>,
     put_intrinsic_suffix(intrinsic, mut iface)
     if export_name is Option.Some { value } { put_str(mut iface, value) }
     if interpolator { iface.push(INTERPOLATOR_TRAILER) }
+    if link_section is Option.Some { value: sec } { iface.push(LINK_SECTION_TRAILER); put_str(mut iface, sec) }
     r.locals = base; r.in_iface = true
     if site is FnSite.Member { r.type_params = ty_base }
-    blood.DefFn { type_params, budget, todo, params, ret, from_clause, errors, services, pre, post, body, overflow: mode, always_inline: inline_always, inline_hint: inline_marked && !inline_always, cold, inline_never, export_name, intrinsic, target_mask, signal_safe, interpolator, target_features }
+    blood.DefFn { type_params, budget, todo, params, ret, from_clause, errors, services, pre, post, body, overflow: mode, always_inline: inline_always, inline_hint: inline_marked && !inline_always, cold, inline_never, export_name, link_section, intrinsic, target_mask, signal_safe, interpolator, target_features }
 }
 
 @inline
@@ -200,6 +209,10 @@ pub fn put_fn_at(d: blood.Def, f: blood.DefFn, mut out: Vec<u8>, base: u64) fail
     if f.interpolator {
         if !(d.kind is blood.DefKind.Fn) || f.intrinsic is Option.Some { fail Malformed { at: out.len() } }
         out.push(INTERPOLATOR_TRAILER)
+    }
+    if f.link_section is Option.Some { value: sec } {
+        if !(d.kind is blood.DefKind.Fn) || f.intrinsic is Option.Some || sec.len() == 0 || sec.len() > 128 { fail Malformed { at: out.len() } }
+        out.push(LINK_SECTION_TRAILER); put_item_text(sec, mut out)?
     }
 }
 
