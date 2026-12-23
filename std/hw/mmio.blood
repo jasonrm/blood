@@ -1,0 +1,94 @@
+/// Bare-metal volatile MMIO access (`std.hw.Mmio`, `std.hw.LiveMmio`) and typed 32-bit register
+/// handle (`std.hw.Reg32`). Operations perform zero heap allocation and route through the `Mmio`
+/// service so host tests can substitute a fake register map.
+namespace std;
+
+/// Volatile memory-mapped I/O operations at raw 32-bit physical addresses.
+pub shareable service std.hw.Mmio {
+    fn read_byte(addr: u32) -> u8;
+    fn read_halfword(addr: u32) -> u16;
+    fn read_word(addr: u32) -> u32;
+    fn write_byte(addr: u32, val: u8);
+    fn write_halfword(addr: u32, val: u16);
+    fn write_word(addr: u32, val: u32);
+}
+
+@inline
+priv fn raw_mmio_read_byte(addr: u64) -> u8 = @intrinsic("volatile_load_at");
+@inline
+priv fn raw_mmio_read_halfword(addr: u64) -> u16 = @intrinsic("volatile_load_at");
+@inline
+priv fn raw_mmio_read_word(addr: u64) -> u32 = @intrinsic("volatile_load_at");
+@inline
+priv fn raw_mmio_write_byte(addr: u64, val: u8) = @intrinsic("volatile_store_at");
+@inline
+priv fn raw_mmio_write_halfword(addr: u64, val: u16) = @intrinsic("volatile_store_at");
+@inline
+priv fn raw_mmio_write_word(addr: u64, val: u32) = @intrinsic("volatile_store_at");
+
+/// Live hardware MMIO layer backed by volatile load/store intrinsics.
+pub layer std.hw.LiveMmio: std.hw.Mmio {
+    @inline
+    fn read_byte(addr: u32) -> u8 { raw_mmio_read_byte(addr.to_u64()) }
+    @inline
+    fn read_halfword(addr: u32) -> u16 { raw_mmio_read_halfword(addr.to_u64()) }
+    @inline
+    fn read_word(addr: u32) -> u32 { raw_mmio_read_word(addr.to_u64()) }
+    @inline
+    fn write_byte(addr: u32, val: u8) { raw_mmio_write_byte(addr.to_u64(), val) }
+    @inline
+    fn write_halfword(addr: u32, val: u16) { raw_mmio_write_halfword(addr.to_u64(), val) }
+    @inline
+    fn write_word(addr: u32, val: u32) { raw_mmio_write_word(addr.to_u64(), val) }
+}
+
+/// Typed handle to a 32-bit memory-mapped hardware register.
+@derive(Copy)
+pub struct std.hw.Reg32 {
+    priv addr: u32,
+}
+
+/// Construct a `Reg32` handle targeting physical address `addr`.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn std.hw.Reg32.new(addr: u32) -> std.hw.Reg32 {
+    std.hw.Reg32 { addr }
+}
+
+/// Perform a volatile 32-bit read from `r`.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn std.hw.Reg32.read(r: std.hw.Reg32) -> u32 needs { std.hw.Mmio } {
+    std.hw.Mmio.read_word(r.addr)
+}
+
+/// Perform a volatile 32-bit write of `val` to `r`.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn std.hw.Reg32.write(r: std.hw.Reg32, val: u32) needs { std.hw.Mmio } {
+    std.hw.Mmio.write_word(r.addr, val)
+}
+
+/// Read `r`, transform the value with `f`, and write the result back.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn std.hw.Reg32.modify(r: std.hw.Reg32, f: |u32| -> u32) needs { std.hw.Mmio } {
+    let cur = std.hw.Mmio.read_word(r.addr)
+    std.hw.Mmio.write_word(r.addr, f(cur))
+}
+
+/// Set every bit present in `mask` in register `r`.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn std.hw.Reg32.set_bits(r: std.hw.Reg32, mask: u32) needs { std.hw.Mmio } {
+    let cur = std.hw.Mmio.read_word(r.addr)
+    std.hw.Mmio.write_word(r.addr, cur | mask)
+}
+
+/// Clear every bit present in `mask` in register `r`.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn std.hw.Reg32.clear_bits(r: std.hw.Reg32, mask: u32) needs { std.hw.Mmio } {
+    let cur = std.hw.Mmio.read_word(r.addr)
+    std.hw.Mmio.write_word(r.addr, cur & ~mask)
+}

@@ -292,22 +292,27 @@ pub fn emit_ir_export(mut disk: blood.drive_core.Disk, move prog: blood.query.Cl
         fail EmitFault.BodyGap { item: "--trap", reason: "--emit-ir exports plain bootstrap IR and cannot combine with --trap brief" }
     }
     let _ = emit_ir_prepare_native(mut disk, link)?
+    let tgt = compiler.target_from_triple(prog.target)
+        ?? fail EmitFault.InvalidTarget { target: prog.target.clone() }
+    let frame_pointer = compiler.resolve_frame_pointer(.None, tgt, .Off)
     let cc_path = blood.drive_core.cc_program()
     let purpose = blood.drive_core.EmitPurpose.Release
     let cc = cc_identity_from_digest(emit_cc_digest_portable(cc_path, prog.target, purpose)?)
-    let eff_emitter = compiler.unit_emitter_id_trap(emitter, trap)
+    let eff_emitter = compiler.unit_emitter_id_frame_pointer(
+        compiler.unit_emitter_id_trap(emitter, trap), frame_pointer,
+    )
     let cfg = EmitConfig { purpose, emitter: eff_emitter.clone(), cc: cc.clone(), cc_path: cc_path.clone(), host_cache: Option<str>.None }
     let sid: Option<EmittedUnit> = if prog.entry_abi is compiler.EntryAbi.Library {
         .None
     } else if stage_compiler_roots(prog)? is .Some(roots) {
-        .Some(stage_ids_unit(prog, roots, cfg))
+        .Some(stage_ids_unit(prog, roots, cfg, frame_pointer))
     } else {
         .None
     }
     let (plan, inp, _) = emit_build_direct_input_scanned_labeled_for(
         move prog, purpose, cc_path, cc, "", eff_emitter, emit_width(),
         Option<str>.None, false, Map.new<blood.link.LayoutId, str>(), false, false,
-        RowStampRetention.Drop, EmitUnitModes { trap },
+        RowStampRetention.Drop, EmitUnitModes { trap, frame_pointer },
     )?
     let rendered = emit_direct_cold_shards(plan, mut inp, false)?
     let cflags = std.text.join(cc.flags, " ")

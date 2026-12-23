@@ -1,8 +1,7 @@
 # Build targets
 
-Pass a short name or an LLVM triple to `--target` on `blood build`, `blood run` or `blood profile`.
-Targets come from `TARGET_PROFILES` in
-[`compiler/codegen/target_profile.blood`](../compiler/codegen/target_profile.blood).
+`blood build`, `run` and `profile` accept `--target` names or triples from
+[`TARGET_PROFILES`](../compiler/codegen/target_profile.blood).
 
 ## Supported targets
 
@@ -18,6 +17,7 @@ Targets come from `TARGET_PROFILES` in
 | `windows-arm64` | `aarch64-pc-windows-msvc` | `exe`, `cdylib`, `dylib`, `ir` | Experimental, cross-compile only (ABI checks only) |
 | `wasm32-unknown` | `wasm32-unknown-unknown` | `exe`, `cdylib`, `ir` | Tested in CI (`ui-preview`); needs `wasm-ld` |
 | `wasm32-wasi` | `wasm32-wasip1` | `exe`, `cdylib`, `ir` | Cross-compile (no syscalls linked); needs `wasm-ld` |
+| `thumbv7em-none-eabihf` | `thumbv7em-unknown-none-eabihf` | `exe`, `staticlib`, `ir` | Bare-metal M4F/M7F; needs `ld.lld` and linker script |
 | `ios-arm64` | `arm64-apple-ios17.4` | `staticlib`, `ir` | Cross-compile on macOS (Xcode SDK) |
 | `ios-sim-arm64` | `arm64-apple-ios17.4-simulator` | `staticlib`, `ir` | Cross-compile on macOS (Xcode SDK) |
 | `maccatalyst-arm64` | `arm64-apple-ios17.4-macabi` | `staticlib`, `ir` | Cross-compile on macOS (Xcode SDK) |
@@ -38,10 +38,9 @@ Targets come from `TARGET_PROFILES` in
 
 ## Notes
 
-- `staticlib` works for arm64 Apple and Linux/Android ELF targets (glibc, musl, Bionic).
+- `staticlib` works for arm64 Apple, Linux/Android ELF (glibc, musl, Bionic) and bare-metal Thumb.
 - Linux glibc cross-builds: if Clang lacks a sysroot, set `BLOOD_CC` to a wrapper named `clang` or `<triple>-clang` (no `.sh` suffix) passing `--target=<triple> --sysroot=<dir>` (optional `-B<gcc-dir>`).
 - Linux musl isolates `c_sources` via `-nostdlibinc -isystem` (`musl-dev`, native musl, or `BLOOD_MUSL_SYSROOT`); `--emit ir` is host-free.
-- Apple app targets (iOS, Mac Catalyst, tvOS, visionOS, watchOS) emit only `staticlib` and `ir`.
 - `dylib` (`--emit dylib`) is a hot-reload image paired with a native `--export-rt` host built by the same Blood version.
 - WebAssembly links (`exe`, `cdylib`; not `ir`) need `wasm32` Clang and `wasm-ld` (macOS: `brew install llvm lld`; Windows: `winget install LLVM.LLVM` or `scoop install llvm`), or set `BLOOD_CC`/`BLOOD_WASM_LD`.
 - See [`guide/ffi.md`](guide/ffi.md) (C, Apple SDK, WebAssembly) and [`windows-bootstrap.md`](windows-bootstrap.md) (Windows).

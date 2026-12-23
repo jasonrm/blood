@@ -735,7 +735,7 @@ pub fn op_memory_class(m: BirModule, mut memo: EmitMemo, f: BirFunction, abi: Fn
         // A device read is a side effect. `memory(read)` on its body would let LLVM fold two calls into
         // one, so both volatile ops stay `Impure` (omitting `memory(...)`, `nofree`, `nosync`,
         // `willreturn`, and `mustprogress`).
-        .VolatileLoad | .VolatileStore => .Impure
+        .VolatileLoad | .VolatileStore | .ArmSysOp => .Impure
         _ => FnMemory.Impure
     }
 }

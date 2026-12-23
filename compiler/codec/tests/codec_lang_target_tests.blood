@@ -130,12 +130,12 @@ priv fn masked_def() -> blood.Def {
 }
 
 /// A `@target` mask has one bit per `std.os.Os` row in `blood.TARGET_OS_WORDS` (Linux, macOS,
-/// Windows, WASM): every named mask `1..=15` round-trips as 2-byte LE on the wire,
+/// Windows, WASM, bare metal): every named mask `1..=31` round-trips as 2-byte LE on the wire,
 /// `blood.TARGET_OS_ALL` stays the all-OS sentinel with no mask bytes, and invalid masks are
 /// refused both ways.
-test "a foreign op's @target mask is 1..=15 on the wire" {
+test "a foreign op's @target mask is 1..=31 on the wire" {
     let d = masked_def()
-    for n: u64 in 1..16u64 {
+    for n: u64 in 1..32u64 {
         let mask = n.to_u16()
         let out: Vec<u8> = []
         put_sigs(d, [masked_op(mask)], mut out, SigKind.Service)?
@@ -156,7 +156,7 @@ test "a foreign op's @target mask is 1..=15 on the wire" {
     assert ra.at == all.len()
     for n: u64 in 0..256u64 {
         let mask = n.to_u16()
-        if mask == 0u16 || mask > 15u16 {
+        if mask == 0u16 || mask > 31u16 {
             let out: Vec<u8> = []
             assert try {
                 put_sigs(d, [masked_op(mask)], mut out, SigKind.Service)?
@@ -178,7 +178,7 @@ test "a foreign op's @target mask is 1..=15 on the wire" {
         }
     }
     let ok: Vec<u8> = []
-    put_sigs(d, [masked_op(15u16)], mut ok, SigKind.Service)?
+    put_sigs(d, [masked_op(31u16)], mut ok, SigKind.Service)?
     // The mask is the record's last 2 LE bytes: overwrite in place to probe valid and bad values.
     let lo_at = ok.len() - 2
     let hi_at = ok.len() - 1
@@ -187,7 +187,7 @@ test "a foreign op's @target mask is 1..=15 on the wire" {
         ok[lo_at] = n.to_u8()
         ok[hi_at] = 0u8
         let r = Reader {}
-        let want = mask >= 1u16 && mask <= 15u16
+        let want = mask >= 1u16 && mask <= 31u16
         let got = try {
             let back = read_sigs(ok.view_of(), mut r, mut d, SigKind.Service)?
             back.len() == 1 && back[0].target_mask == mask && r.at == ok.len()

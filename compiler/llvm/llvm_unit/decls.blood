@@ -282,9 +282,11 @@ pub fn base_unit_c_decls_for(target: LlvmTarget) -> Vec<EmitRow> {
         BASE_DECL_MALLOC_B64
     }
     out.push(EmitRow { kind: row_kind, key: "@malloc", text: malloc_decl })
-    out.push(EmitRow {
-        kind: row_kind, key: "@llvm.threadlocal.address.p0", text: BASE_DECL_TLS_ADDR,
-    })
+    if target_has_tls(target) {
+        out.push(EmitRow {
+            kind: row_kind, key: "@llvm.threadlocal.address.p0", text: BASE_DECL_TLS_ADDR,
+        })
+    }
     out.push(EmitRow {
         kind: row_kind, key: "@_exit",
         text: if nonlazy { BASE_DECL_EXIT_NONLAZY } else { BASE_DECL_EXIT },

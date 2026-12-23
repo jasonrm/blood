@@ -1090,7 +1090,7 @@ test "cc_identity_flags pins Darwin and passes --target= for ELF cross-targets a
 
 /// Compilation-dir flags apply to every resolved target; UCRT is Windows' own and the zeroed
 /// timestamp flag follows COFF.
-test "cc_identity_flags gives compilation-dir flags to all targets, UCRT to Windows, timestamp flag to COFF and -fPIC to ELF" {
+test "cc_identity_flags gives compilation-dir flags to all targets, UCRT to Windows, timestamp flag to COFF and -fPIC to hosted ELF" {
     for p in compiler.TARGET_PROFILES {
         let purposes: [blood.drive_core.EmitPurpose; 3] = [.Dev, .Test, .Release]
         for purpose in purposes {
@@ -1098,7 +1098,7 @@ test "cc_identity_flags gives compilation-dir flags to all targets, UCRT to Wind
             assert flags.contains(WINDOWS_UCRT_FLAG) == p.is_windows()
             for rf in REPRO_COMP_DIR_FLAGS { assert flags.contains(rf) }
             assert flags.contains(COFF_ZERO_TIMESTAMP_FLAG) == p.is_coff()
-            assert flags.contains("-fPIC") == (p.obj_format is .Elf)
+            assert flags.contains("-fPIC") == (p.obj_format is .Elf && !p.is_bare_metal())
             if p.is_windows() {
                 let want = target_forward_flags(p)
                 let n = flags.len()
@@ -2657,7 +2657,7 @@ test "Windows COFF flag keys compiler identity, keeps backing eligible, and zero
             match blood.drive_core.physical_host_target().arch() {
                 .X86_64 => ("x86_64-pc-windows-msvc", 0x64, 0x86)
                 .Aarch64 => ("aarch64-pc-windows-msvc", 0x64, 0xaa)
-                .Wasm32 => return
+                .Wasm32 | .Thumbv7em => return
             }
         let cc_path = blood.drive_core.cc_program()
         if !blood.drive_core.link_cc_is_clang(cc_path) { return }
@@ -9675,4 +9675,35 @@ test "emit_cc_clang_identity_with rejects explicit LTO/PGO on non-Clang driver b
         let ok_pgo = emit_cc_clang_identity_with(clang_named, target, rel, exe, blood.drive_core.BuildKnobs { pgo: .Some(.Generate { dir: "" }) })?
         assert ok_pgo.flags.contains("-fprofile-generate")
     }
+}
+
+test "thumbv7em emit_llvm_options preserves baseline arch and FPU features across CPU overrides" {
+    let want_base = compiler.target_profile(compiler.LlvmTarget.Thumbv7emNoneEabihf).baseline_features()
+    let want_cpu = compiler.target_profile(compiler.LlvmTarget.Thumbv7emNoneEabihf).default_cpu() ?? ""
+    assert want_cpu == "cortex-m4"
+    assert want_base == "+armv7e-m,+dsp,+hwdiv,+thumb-mode,+fp16,+vfp2sp,+vfp3d16sp,+vfp4d16sp,-fp64"
+
+    let def_o = emit_llvm_options(CcIdentity {
+        version: "clang",
+        target: "thumbv7em-unknown-none-eabihf",
+        flags: ["-O3"],
+    })
+    assert def_o.cpu == want_cpu
+    assert def_o.features == want_base
+
+    let m7_o = emit_llvm_options(CcIdentity {
+        version: "clang",
+        target: "thumbv7em-unknown-none-eabihf",
+        flags: ["-O3", "-mcpu=cortex-m7"],
+    })
+    assert m7_o.cpu == "cortex-m7"
+    assert m7_o.features == want_base
+
+    let ov_o = emit_llvm_options(CcIdentity {
+        version: "clang",
+        target: "thumbv7em-unknown-none-eabihf",
+        flags: ["-O3", "-mcpu=cortex-m7", "-Xclang", "-target-feature", "-Xclang", "-fp16"],
+    })
+    assert ov_o.cpu == "cortex-m7"
+    assert ov_o.features == "$want_base,-fp16"
 }

@@ -396,9 +396,12 @@ priv fn write_unit_runtime(rt: RtInput, image: CrashImage) -> str fails { BodyGa
     if !(rt.frame_pointer is FramePointer.NonLeaf) && frame_pointer_target_error(target, rt.frame_pointer) is .Some(reason) {
         fail BodyGap { reason }
     }
+    // Freestanding emitters own their trap recorder and minimal export frames.
+    // The hosted trap guard and lease unwinder below require TLS, including on WASI.
     if target_is_freestanding(target) {
         return match target {
             LlvmTarget.Wasm32Unknown => rt.emit_wasm_rt_ir()?
+            LlvmTarget.Thumbv7emNoneEabihf => rt.emit_thumb_rt_ir()?
             _ => fail BodyGap { reason: "no freestanding page source for target ${rt.target}" }
         }
     }
@@ -530,7 +533,7 @@ priv fn write_unit_runtime(rt: RtInput, image: CrashImage) -> str fails { BodyGa
     if firewall {
         write_cdylib_run_job(mut out, link, target, pal, rt.apple_objc)
     } else {
-        out.push("define ${link}void @blood_rt_run_job(i64 %code, i64 %env) #0 {\nentry:\n  %fp = inttoptr i64 %code to ptr\n  %ep = inttoptr i64 %env to ptr\n  %wmp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)\n  %wm = load i64, ptr %wmp, align 8\n  %r = call fastcc i8 %fp(ptr %ep)\n  %dp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_drops)\n  %dh = load ptr, ptr %dp, align $pal\n  %has = icmp ne ptr %dh, null\n  br i1 %has, label %restore, label %fast\nrestore:\n  call void @__blood_arena_restore(i64 %wm)\n  ret void\nfast:\n  store i64 %wm, ptr %wmp, align 8\n  ret void\n}\n\n")
+        out.push("define ${link}void @blood_rt_run_job(i64 %code, i64 %env) #0 {\nentry:\n  %fp = inttoptr i64 %code to ptr\n  %ep = inttoptr i64 %env to ptr\n${tls_addr_ir("%wmp", "@__blood_arena_wm", target)}  %wm = load i64, ptr %wmp, align 8\n  %r = call fastcc i8 %fp(ptr %ep)\n${tls_addr_ir("%dp", "@__blood_arena_drops", target)}  %dh = load ptr, ptr %dp, align $pal\n  %has = icmp ne ptr %dh, null\n  br i1 %has, label %restore, label %fast\nrestore:\n  call void @__blood_arena_restore(i64 %wm)\n  ret void\nfast:\n  store i64 %wm, ptr %wmp, align 8\n  ret void\n}\n\n")
     }
     push_crash_unwind_runtime(mut out, link, target, native_lib, mode, image, rt.frame_pointer)
     if target is LlvmTarget.Wasm32Wasi {
@@ -724,6 +727,7 @@ pub fn begin_tracking(mut memo: EmitMemo, target: LlvmTarget) {
 
 /// Whether `memo` targets Windows while tracking is on; `tracking.target` is meaningful only while `tracking.on` holds.
 priv fn memo_is_windows(memo: EmitMemo) -> bool { memo.tracking.on && target_is_windows(memo.tracking.target) }
+priv fn memo_has_tls(memo: EmitMemo) -> bool { !memo.tracking.on || target_has_tls(memo.tracking.target) }
 
 /// Whether `rows` already holds this symbol's digest, so a repeated definition is recorded once.
 pub fn has_shared_row(rows: Vec<UnitSharedSym>, sym: str, body: str) -> bool {

@@ -384,6 +384,10 @@ priv fn lower_intrinsic_unit(row: blood.intrinsics.IntrinsicId) -> bool {
         | blood.intrinsics.IntrinsicId.AtomicStore | blood.intrinsics.IntrinsicId.AtomicStoreAt | blood.intrinsics.IntrinsicId.AtomicFence
         | blood.intrinsics.IntrinsicId.CellStoreAt | .VolatileStoreAt | blood.intrinsics.IntrinsicId.ParkU32 | blood.intrinsics.IntrinsicId.WakeOneU32 | blood.intrinsics.IntrinsicId.WakeAllU32
         | blood.intrinsics.IntrinsicId.TestCheck | blood.intrinsics.IntrinsicId.UnwindEnd
+        | .ArmWfe | .ArmWfi | .ArmSev
+        | .ArmDmb | .ArmDsb | .ArmIsb
+        | .ArmBkpt | .ArmPrimaskRestore
+        | .ArmCpsie | .ArmCpsid
         | .ForkPublish | .ForkDropBox => true
         _ => false
     }

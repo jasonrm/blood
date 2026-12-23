@@ -243,6 +243,8 @@ pub enum BirOp {
     VolatileStore { @compiler.BirIds(role: "reg", access: "read") addr: u32, @compiler.BirIds(role: "reg", access: "read") val: u32, width: AtomWidth },
     /// Structured fork outcome-box protocol step (verified in `blood.prove`).
     Fork { step: BirForkOp },
+    /// ARM Cortex-M privileged/system instruction or barrier (side-effecting, bare-metal only).
+    ArmSysOp { @compiler.BirIds(role: "reg", access: "def") dst: Option<u32>, op: ArmSysKind, @compiler.BirIds(role: "reg", access: "read") arg: Option<u32> },
 }
 
 @derive(bind.Pack, compiler.BirIds, Copy)
@@ -313,6 +315,10 @@ pub fn ForkRole.with_payload(r: ForkRole, payload_ty: u32) -> ForkRole {
     }
 }
 
+/// ARM Cortex-M system instruction / barrier kinds emitted by `BirOp.ArmSysOp`.
+@derive(Eq, bind.Pack, Copy)
+pub enum ArmSysKind { Wfe, Wfi, Sev, Dmb, Dsb, Isb, Bkpt, PrimaskDisable, PrimaskRestore, Cpsie, Cpsid }
+
 /// The two zeroed runtime singletons: one per process, one per thread.
 @derive(Eq, Hash, bind.Pack, Copy)
 pub enum RtCell { Root, Tls }
@@ -378,7 +384,7 @@ pub fn bir_op_family(op: BirOp) -> BirOpFamily {
         | BirOp.TestCheck | BirOp.TargetLinux | BirOp.SiteHere | BirOp.Call | BirOp.MakeFn | BirOp.MakeStackFn | BirOp.CallFn
         | BirOp.CCall | BirOp.AtomicLoad | BirOp.AtomicStore | BirOp.AtomicRmw | BirOp.AtomicCmpXchg
         | BirOp.AtomicFence | BirOp.AtomicAddr | BirOp.CellLoad | BirOp.CellStore | BirOp.Park
-        | BirOp.Fork
+        | BirOp.Fork | BirOp.ArmSysOp
         | BirOp.RtAlloc | BirOp.RtFree | BirOp.RtFreeGuarded | BirOp.RtBufFromParts | BirOp.TypeSize | BirOp.RtCellAddr | BirOp.CurrentTid | BirOp.TargetOs => BirOpFamily.Inst,
         BirOp.LaneGet | BirOp.MonotonicNs | BirOp.WallNs | BirOp.PerfCounter | BirOp.HostIo
         | BirOp.RtLoadU8 | BirOp.RtLoadU64 | BirOp.RtStoreU8 | BirOp.RtStoreU64

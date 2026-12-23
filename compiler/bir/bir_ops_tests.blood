@@ -261,6 +261,29 @@ test "VolatileLoad and VolatileStore append after BufPushWithinCap on the same w
     assert map_ids(store, maps) is .VolatileStore { addr: 11, val: 12, width: .U16 }
 }
 
+test "ArmSysOp has Inst family, tag 128, optional operands, no place, and remaps only present registers" {
+    let disable = BirOp.ArmSysOp { dst: .Some(1), op: .PrimaskDisable, arg: .None }
+    let restore = BirOp.ArmSysOp { dst: .None, op: .PrimaskRestore, arg: .Some(2) }
+    let wfi = BirOp.ArmSysOp { dst: .None, op: .Wfi, arg: .None }
+    for op in [disable.clone(), restore.clone(), wfi.clone()] {
+        assert bir_op_tag(op) == 128
+        assert bir_op_family(op) is .Inst
+        assert bir_op_name(op) == "ArmSysOp"
+        assert !any_op_place(op, { _p, _a => true })
+        assert !any_op_bare_slot(op, { _s => true })
+    }
+    let d_ids = local_operands(disable)
+    assert d_ids.defs == [1] && d_ids.reads.len() == 0 && d_ids.writes.len() == 0 && d_ids.slots.len() == 0 && d_ids.places.len() == 0
+    let r_ids = local_operands(restore)
+    assert r_ids.defs.len() == 0 && r_ids.reads == [2] && r_ids.writes.len() == 0 && r_ids.slots.len() == 0 && r_ids.places.len() == 0
+    let w_ids = local_operands(wfi)
+    assert w_ids.defs.len() == 0 && w_ids.reads.len() == 0 && w_ids.writes.len() == 0 && w_ids.slots.len() == 0 && w_ids.places.len() == 0
+    let maps = BirIdMap { regs: [10, 11, 12], defs: [], slots: [], types: [] }
+    assert map_ids(disable, maps) is .ArmSysOp { dst: .Some(11), arg: .None, .. }
+    assert map_ids(restore, maps) is .ArmSysOp { dst: .None, arg: .Some(12), .. }
+    assert map_ids(wfi, maps) is .ArmSysOp { dst: .None, op: .Wfi, arg: .None }
+}
+
 test "LayoutQuery.FieldOffset preserves Size/Align wire bytes, round-trips, and leaves field index unremapped" {
     assert WIRE_VERSION == 36
     let sz_b = std.buf.new<u8>()

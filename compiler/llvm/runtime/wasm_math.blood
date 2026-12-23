@@ -644,7 +644,7 @@ priv fn push_windows_i128_div_libcalls(mut out: str, target: LlvmTarget) {
     let abi = match target_profile(target).arch {
         .X86_64 => I128DivLibcallAbi.CoffWin64Comdat
         .Aarch64 => I128DivLibcallAbi.CoffAarch64Comdat
-        .Wasm32 => return
+        .Wasm32 | .Thumbv7em => return
     }
     ensure_rt_decl(mut out, "@llvm.trap", DECL_TRAP)
     push_i128_divmod(mut out, "", abi)

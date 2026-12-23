@@ -143,6 +143,7 @@ priv fn dr_ops() -> Vec<compiler.BirOp> {
         .VolatileLoad { dst: 0, addr: 0, width: .U32 },
         .VolatileStore { addr: 0, val: 0, width: .U32 },
         .Fork { step: .ReadToken { dst: 0, cell: 0 } },
+        .ArmSysOp { dst: .None, op: .Wfi, arg: .None },
     ]
 }
 

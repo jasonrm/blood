@@ -270,7 +270,7 @@ priv fn target_elf_machine(t: Target) -> Option<u16> {
     match t.arch() {
         .X86_64 => .Some(binfmt.EM_X86_64)
         .Aarch64 => .Some(binfmt.EM_AARCH64)
-        .Wasm32 => .None
+        .Wasm32 | .Thumbv7em => .None
     }
 }
 

@@ -166,7 +166,7 @@ priv fn hdr_wrap_rule(p: compiler.TargetProfile) -> abi.c.WrapRule {
     let (win64, aapcs64) = match p.c_abi {
         .Win64 => (true, false)
         .Aapcs64 => (false, true)
-        .SysV64 | .Wasm32 => (false, false)
+        .Aapcs32Vfp | .SysV64 | .Wasm32 => (false, false)
     }
     let narrow_int_ext = match p.c_narrow_int_ext {
         .SignZeroExt => true

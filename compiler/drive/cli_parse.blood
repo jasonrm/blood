@@ -1701,7 +1701,7 @@ priv fn verb_help_notes(word: str) -> Vec<str> {
                 tn
             },
             {
-                let fp_note = "--frame-pointer none|non-leaf|all (release-only, default non-leaf; "
+                let fp_note = "--frame-pointer none|non-leaf|all (release-only, default non-leaf, or none on bare metal without --symbols; "
                 fp_note.push("refuses --dev, --emit ir, and wasm32) sets the LLVM frame-pointer ")
                 fp_note.push("attribute; none is also refused on Apple ARM64 and skips POSIX ")
                 fp_note.push("frame-pointer chain walks in crash traces and backtraces; --asan/--tsan ")

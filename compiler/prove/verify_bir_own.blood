@@ -260,7 +260,7 @@ priv fn own_push_inst_places(inst: compiler.BirInst, caps: VbCapMap, made: Vec<b
         | compiler.BirOp.RtAtomicLoadU64 | compiler.BirOp.RtAtomicStoreU64 | compiler.BirOp.RtAtomicAddI64 | compiler.BirOp.RtStateGet | compiler.BirOp.RtStateSet
         | compiler.BirOp.RtTrap | compiler.BirOp.RtStrParts | compiler.BirOp.RtStrFromParts | compiler.BirOp.RtJobParts | compiler.BirOp.RtBufFromParts | compiler.BirOp.AtomicFence | compiler.BirOp.CellLoad
         | .Fork
-        | compiler.BirOp.CellStore | .VolatileLoad | .VolatileStore | compiler.BirOp.Park | compiler.BirOp.BufIntoStr | compiler.BirOp.LaneOp => ()
+        | compiler.BirOp.CellStore | .VolatileLoad | .VolatileStore | .ArmSysOp | compiler.BirOp.Park | compiler.BirOp.BufIntoStr | compiler.BirOp.LaneOp => ()
         compiler.BirOp.StrConst => { op_tag = OwnOpTag.StrConst }
         compiler.BirOp.StrSlice => { op_tag = OwnOpTag.StrSlice }
     }
@@ -2935,7 +2935,7 @@ fn own_transfers_cell(op: compiler.BirOp, reg: u32) -> bool {
         | compiler.BirOp.SwapPlaces | compiler.BirOp.LendPlace | compiler.BirOp.BufIntoStr | compiler.BirOp.VolatileZero | compiler.BirOp.RtSliceFromParts | compiler.BirOp.RtBindBorrow
         | compiler.BirOp.LaneOp | compiler.BirOp.CryptoSha256Blocks | compiler.BirOp.CryptoAesCtrXor | compiler.BirOp.CryptoGhashBlocks | compiler.BirOp.CryptoSha512Blocks | compiler.BirOp.CryptoSha1Blocks | compiler.BirOp.RtJobParts | compiler.BirOp.RtBufFromParts | compiler.BirOp.TypeSize
         | compiler.BirOp.RtCellAddr | compiler.BirOp.CurrentTid | compiler.BirOp.TargetOs | compiler.BirOp.RtSlicePtr | compiler.BirOp.Crc32Ieee | compiler.BirOp.CarryArith
-        | .VolatileLoad | .VolatileStore => false
+        | .VolatileLoad | .VolatileStore | .ArmSysOp => false
         .Fork { step } => fork_consumed_reg(step) is .Some(r) && r == reg
     }
 }

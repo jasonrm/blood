@@ -1,0 +1,74 @@
+/// ARM Cortex-M system instructions, memory barriers, and PRIMASK interrupt controls
+/// (`std.hw.CortexM`, `std.hw.LiveCortexM`, and `std.hw.critical_section`).
+namespace std;
+
+/// ARM Cortex-M system instructions, memory barriers, and interrupt masking.
+pub shareable service std.hw.CortexM {
+    fn wfe();
+    fn wfi();
+    fn sev();
+    fn dmb();
+    fn dsb();
+    fn isb();
+    fn bkpt();
+    fn primask_disable() -> u32;
+    fn primask_restore(prev: u32);
+    fn cpsie();
+    fn cpsid();
+}
+
+@inline
+priv fn raw_arm_wfe() = @intrinsic("arm_wfe");
+@inline
+priv fn raw_arm_wfi() = @intrinsic("arm_wfi");
+@inline
+priv fn raw_arm_sev() = @intrinsic("arm_sev");
+@inline
+priv fn raw_arm_dmb() = @intrinsic("arm_dmb");
+@inline
+priv fn raw_arm_dsb() = @intrinsic("arm_dsb");
+@inline
+priv fn raw_arm_isb() = @intrinsic("arm_isb");
+@inline
+priv fn raw_arm_bkpt() = @intrinsic("arm_bkpt");
+@inline
+priv fn raw_arm_primask_disable() -> u32 = @intrinsic("arm_primask_disable");
+@inline
+priv fn raw_arm_primask_restore(prev: u32) = @intrinsic("arm_primask_restore");
+@inline
+priv fn raw_arm_cpsie() = @intrinsic("arm_cpsie");
+@inline
+priv fn raw_arm_cpsid() = @intrinsic("arm_cpsid");
+
+/// Live Cortex-M layer backed by Thumb-2 inline-assembly intrinsics.
+pub layer std.hw.LiveCortexM: std.hw.CortexM {
+    @inline
+    fn wfe() { raw_arm_wfe() }
+    @inline
+    fn wfi() { raw_arm_wfi() }
+    @inline
+    fn sev() { raw_arm_sev() }
+    @inline
+    fn dmb() { raw_arm_dmb() }
+    @inline
+    fn dsb() { raw_arm_dsb() }
+    @inline
+    fn isb() { raw_arm_isb() }
+    @inline
+    fn bkpt() { raw_arm_bkpt() }
+    @inline
+    fn primask_disable() -> u32 { raw_arm_primask_disable() }
+    @inline
+    fn primask_restore(prev: u32) { raw_arm_primask_restore(prev) }
+    @inline
+    fn cpsie() { raw_arm_cpsie() }
+    @inline
+    fn cpsid() { raw_arm_cpsid() }
+}
+
+/// Run `body` with interrupts masked via PRIMASK, restoring the prior mask on return.
+pub fn std.hw.critical_section<T>(body: || -> T) -> T needs { std.hw.CortexM } {
+    let prev = std.hw.CortexM.primask_disable()
+    defer std.hw.CortexM.primask_restore(prev)
+    body()
+}

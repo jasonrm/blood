@@ -987,7 +987,15 @@ priv fn emit_build_direct_input_prepared(move prog: blood.query.ClosedBundle, or
     emit_resolve_and_stamp_twin_fail_owners(prog, orig_n, const_by_hash, mut cache)?
     let all_refs: Vec<Vec<Option<blood.link.DefRef>>> = Vec.with_capacity(prog.units.len())
     for cu in prog.units { all_refs.push(emit_unit_refs_with(cu.unit, prog, const_by_hash)) }
-    emit_finish_direct_input(move prog, const_by_hash, move all_refs, flags, leaf_cands, rel_hints, target, purpose, cc_path, cc, objs_dir, emitter, workers, host_cache, nominal_labels, mut cache)?
+    let frame_pointer = compiler.resolve_frame_pointer(.None, target, .Off)
+    let eff_emitter = compiler.unit_emitter_id_frame_pointer(emitter, frame_pointer)
+    let (plan, inp, shared_rt, fn_rows, _, _) = emit_finish_direct_input_with(
+        move prog, const_by_hash, move all_refs, flags, move leaf_cands, move rel_hints, target,
+        purpose, cc_path, cc, objs_dir, eff_emitter, workers, host_cache, nominal_labels,
+        false, true, .None, .None, false, mut cache, false, .Drop, [],
+        EmitUnitModes { frame_pointer },
+    )?
+    (plan, inp, shared_rt, fn_rows)
 }
 
 /// Resolve any uncached callees (including signature-backed and target-dead bases skipped by
@@ -1034,7 +1042,12 @@ pub fn emit_build_direct_input_scanned(move prog: blood.query.ClosedBundle, purp
 }
 
 priv fn emit_build_direct_input_scanned_labeled_with(move prog: blood.query.ClosedBundle, purpose: blood.drive_core.EmitPurpose, cc_path: str, cc: CcIdentity, objs_dir: str, emitter: compiler.UnitEmitterId, workers: u64, host_cache: Option<str>, cached: bool, nominal_labels: Map<blood.link.LayoutId, str>, allow_create_key: bool) -> (ShardPlan, DirectEmitInput, EmitScanStats) needs { std.os.Libc } fails { EmitFault } {
-    emit_build_direct_input_scanned_labeled_for(move prog, purpose, cc_path, cc, objs_dir, emitter, workers, host_cache, cached, nominal_labels, allow_create_key, false)?
+    let frame_pointer: compiler.FramePointer = match compiler.target_from_triple(prog.target) {
+        .Some(tgt) => compiler.resolve_frame_pointer(.None, tgt, .Off)
+        .None => .NonLeaf
+    }
+    let eff_emitter = compiler.unit_emitter_id_frame_pointer(emitter, frame_pointer)
+    emit_build_direct_input_scanned_labeled_for(move prog, purpose, cc_path, cc, objs_dir, eff_emitter, workers, host_cache, cached, nominal_labels, allow_create_key, false, .Drop, EmitUnitModes { frame_pointer })?
 }
 
 /// Per-build lowering modes stamped onto both `RtInput` and `EmitFrozenTable`.
@@ -1374,6 +1387,7 @@ priv fn emit_finish_direct_input_with(
     omit_blames: bool = false,
     row_stamps: RowStampRetention = .Drop,
     all_refs_keys: [blood.Hash] = [],
+    modes: EmitUnitModes = EmitUnitModes {},
 ) -> (
     ShardPlan, DirectEmitInput, blood.Hash, Vec<CachedFnRow>,
     Option<CachedEntryUnit>, Option<CachedPlanStamps>,
@@ -1385,7 +1399,7 @@ priv fn emit_finish_direct_input_with(
         move prog, const_by_hash, move all_refs, flags, move leaf_cands, move rel_hints, target,
         purpose, cc_path, cc, objs_dir, emitter, workers, host_cache, nominal_labels,
         drain_cache, keep_rows, move cached_entry, move cached_stamps, want_save, mut cache,
-        omit_blames, row_stamps, all_refs_keys,
+        omit_blames, row_stamps, all_refs_keys, modes,
     )?
     emit_finish_complete(move staged, LazyUnitDeps {}, .OnChange)
 }

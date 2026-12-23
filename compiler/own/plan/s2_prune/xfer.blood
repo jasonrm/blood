@@ -461,6 +461,8 @@ priv fn intrinsic_xfer(id: blood.intrinsics.IntrinsicId) -> IntrinsicXfer {
         | .RtFreeGuarded | .RtAtomicAddI64 | .RtAtomicLoadU64 | .RtAtomicStoreU64
         | .RtLoadU64 | .RtLoadU8 | .RtStoreU64 | .RtStoreU8 | .RtMemcmp | .RtMemcpy | .RtMemmove | .RtStateGet | .RtStateSet | .RtStrFromParts
         | .RtStrParts | .RtBufFromParts | .RtJobParts | .RtSlicePtr | .RtSliceMutAt | .RtTrap
+        | .ArmWfe | .ArmWfi | .ArmSev | .ArmDmb | .ArmDsb | .ArmIsb | .ArmBkpt
+        | .ArmPrimaskDisable | .ArmPrimaskRestore | .ArmCpsie | .ArmCpsid
         | .ForkOpen | .ForkReadToken | .ForkPublish | .ForkDropBox => IntrinsicXfer.Clear
     }
 }

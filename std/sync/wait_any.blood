@@ -175,8 +175,8 @@ priv fn wait_claim(claim_a: u64, tag: u32) -> bool {
 ///   finite deadline): without a descriptor and with no earlier finite deadline or timer, the wait
 ///   parks on its claim word (including when no source is live and `deadline_ns` is
 ///   `Some(std.u64.MAX)`, unlike `None`, which returns at once); with a descriptor, it keeps polling
-///   non-blockingly and naps up to `std.u64.MAX - 1`, yielding once there. On WASM, which cannot
-///   block, a wait with nothing ready answers `None` at once.
+///   non-blockingly and naps up to `std.u64.MAX - 1`, yielding once there. On Wasm and bare metal,
+///   a wait with nothing ready answers `None` at once.
 /// - With no descriptor in the list the waiter parks on its claim word, so every inbox signal,
 ///   channel send or close and native cancel wakes it at once. A list with a descriptor waits in
 ///   the slot's [[std.sys.Poller]] instead. Inboxes and channels wake the system queue through
@@ -541,14 +541,14 @@ priv fn wait_fire(claim_a: u64, firing_a: u64, poll_cell: u64) {
 /// only such descriptors makes the next round nap one slice and poll without waiting, so a
 /// level-ready descriptor nobody waits on cannot spin. Readiness arriving during the nap is
 /// still seen before the deadline is judged. Under VM fibers every poll is non-blocking and
-/// the nap advances virtual time. On WASM, which cannot block, it polls once without waiting.
+/// the nap advances virtual time. On Wasm and bare metal it polls once without waiting.
 priv fn wait_polling(mut s: IoSlot, sources: [WaitSource], dl: Option<u64>, scan: WaitScan) -> WaitOutcome needs { std.sys.Poll } fails { std.sys.IoError } {
-    let wasm = std.os.target_os() == 3u8;
+    let nonblocking = std.os.target_os() >= 3u8;
     let fibers = chan_fibers_on();
-    let mixed = scan.futexy && !wasm && !fibers
+    let mixed = scan.futexy && !nonblocking && !fibers
     let until = wait_min_opt(scan.due, dl)
     let need_clock = until is .Some
-    let native_timed = need_clock && !fibers && !wasm
+    let native_timed = need_clock && !fibers && !nonblocking
     let init_now = if !need_clock {
         0
     } else if scan.has_now {
@@ -594,7 +594,7 @@ priv fn wait_polling(mut s: IoSlot, sources: [WaitSource], dl: Option<u64>, scan
             break .Won { i }
         }
         let expired = match dl { .Some(d) => now >= d, .None => false }
-        if expired || (wasm && polled) {
+        if expired || (nonblocking && polled) {
             // A cancel that landed since the check above still beats the deadline.
             if std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_CANCELLED { break .Cancelled }
             break .NoWinner
@@ -610,7 +610,7 @@ priv fn wait_polling(mut s: IoSlot, sources: [WaitSource], dl: Option<u64>, scan
             0
         }
         if nap == 0 && !idle && poll_cell == 0 { mixed = false }
-        let span: Option<u64> = if wasm { .Some(0) } else { step_opt }
+        let span: Option<u64> = if nonblocking { .Some(0) } else { step_opt }
         let slice = if span is .Some(rem) && rem < WAIT_IO_SLICE_NS {
             rem
         } else {
@@ -800,7 +800,7 @@ priv fn wait_block(
         .Backoff { max_ns, .. } => .Some(max_ns),
     }
     let fibers = chan_fibers_on()
-    let wasm = std.os.target_os() == 3
+    let nonblocking = std.os.target_os() >= 3
     let until = wait_min_opt(scan.due, dl)
     // A mixed backoff (`max_ns` set) always claims `WAIT_TAG_RECHECK` so the caller's next scan
     // arbitrates all ready sources (including descriptors) in list order.
@@ -808,7 +808,7 @@ priv fn wait_block(
         .Some(t) => match dl { .Some(d) => t <= d, .None => true },
         .None => false,
     }
-    let native_timed = !fibers && !wasm && (until is .Some || max_ns is .Some)
+    let native_timed = !fibers && !nonblocking && (until is .Some || max_ns is .Some)
     // Direct waits reuse `scan.now` so a transient `0` here cannot drop a valid baseline; a
     // relative backoff reads a fresh start because `scan.now` predates earlier polling rounds.
     let reuse_scan_now = native_timed && max_ns is .None && scan.has_now
@@ -877,7 +877,7 @@ priv fn wait_block(
         } else {
             max_ns
         }
-        if wasm {
+        if nonblocking {
             let _ = wait_claim(claim_a, WAIT_TAG_RECHECK)
             continue
         }

@@ -12,7 +12,7 @@ priv fn dev_route(op: compiler.BirOp) -> DevRoute {
         .LaneBinary | .LaneSplat | .LaneGet | .LaneOp | .CryptoSha256Blocks => .Direct
         .HostIo => .Unresolved
         .Crc32Ieee | .CryptoAesCtrXor | .CryptoGhashBlocks | .CryptoSha512Blocks | .CryptoSha1Blocks
-        | .VolatileLoad | .VolatileStore => .UnsupportedOp
+        | .VolatileLoad | .VolatileStore | .ArmSysOp => .UnsupportedOp
         .ArenaSave | .ArenaRestore | .ArenaAllocSlice | .ArenaEmptySlice => .Direct
         .RtAtomicLoadU64 | .RtAtomicStoreU64
         | .RtAtomicAddI64 | .RtStateGet | .RtStateSet

@@ -520,7 +520,7 @@ pub fn item_target_mask(
                 a.span, prev, "duplicate @target attribute; list every OS in one @target",
             )
         }
-        let bad = word_reject(blood.Code.UnsupportedType, a.span, "@target takes os = \"linux\", \"macos\", \"windows\" or \"wasm\", one or more times")
+        let bad = word_reject(blood.Code.UnsupportedType, a.span, "@target takes os = \"linux\", \"macos\", \"windows\", \"wasm\" or \"none\", one or more times")
         if a.args.len() == 0 { fail bad }
         let these: u16 = 0u16
         for arg in a.args {

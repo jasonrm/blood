@@ -88,7 +88,7 @@ priv fn push_trap_and_format_strings(mut out: str, link: str) {
 }
 
 pub fn push_arena_globals(mut out: str, mode: RtMode, target: LlvmTarget, link: str, uses_arena: bool, arena_capacity_bytes: u64) {
-    out.push("${DECL_TLS_ADDR}\n")
+    if target_has_tls(target) { out.push("${DECL_TLS_ADDR}\n") }
     if uses_arena {
         push_rt_global_def(mut out, mode, target, link, "@__blood_arena_base", "null")
         push_rt_global_def(mut out, mode, target, link, "@__blood_arena_wm", "0")
@@ -249,9 +249,9 @@ pub fn push_rt_trap(mut out: str, link: str, opts: RtTrapOptions) {
 pub struct StateCell { slot: u8, symbol: str, tls: bool, read_only: bool, width: u64, owner: StateOwner }
 
 /// A cell's address as `%c<i>`, through `llvm.threadlocal.address` when it is thread-local.
-pub fn push_state_cell(mut out: str, c: StateCell, i: u64) {
+pub fn push_state_cell(mut out: str, c: StateCell, i: u64, target: LlvmTarget = LlvmTarget.X86_64Linux) {
     if c.tls {
-        out.push("  %c$i = call ptr @llvm.threadlocal.address.p0(ptr ${c.symbol})\n")
+        out.push(tls_addr_ir("%c$i", c.symbol, target))
     } else {
         out.push("  %c$i = getelementptr inbounds i8, ptr ${c.symbol}, i64 0\n")
     }
@@ -296,7 +296,7 @@ priv fn push_state_helpers(mut out: str, link: str, cells: Vec<StateCell>, opts:
             } else { "@environ" }
             get_arms.push("  %env = load volatile ptr, ptr $cell, align $pal\n  %env_addr = ptrtoint ptr %env to i64\n  ret i64 %env_addr\n")
         } else {
-            push_state_cell(mut get_arms, c, i)
+            push_state_cell(mut get_arms, c, i, target)
             if c.width == 0 {
                 if split_ptr32 { get_arms.push("  %v$i = load ptr, ptr %c$i, align $pal\n  %w32_$i = ptrtoint ptr %v$i to i32\n  %w$i = zext i32 %w32_$i to i64\n  ret i64 %w$i\n") }
                 else { get_arms.push("  %v$i = load ptr, ptr %c$i, align $pal\n  %w$i = ptrtoint ptr %v$i to i64\n  ret i64 %w$i\n") }
@@ -310,7 +310,7 @@ priv fn push_state_helpers(mut out: str, link: str, cells: Vec<StateCell>, opts:
                 if sets.len() > 0 { sets.push(" ") }
                 sets.push("i8 $i, label %s$i")
                 set_arms.push("s$i:\n")
-                push_state_cell(mut set_arms, c, i)
+                push_state_cell(mut set_arms, c, i, target)
                 if c.width == 0 {
                     if split_ptr32 { set_arms.push("  %n32_$i = trunc i64 %value to i32\n  %n$i = inttoptr i32 %n32_$i to ptr\n  store ptr %n$i, ptr %c$i, align $pal\n") }
                     else { set_arms.push("  %n$i = inttoptr i64 %value to ptr\n  store ptr %n$i, ptr %c$i, align $pal\n") }
@@ -451,9 +451,10 @@ priv const IN_TRAP_ENTER_IR: str = "  store i8 1, ptr %itp, align 1\n  store ptr
 
 /// Define `@__blood_in_trap` once in the runtime module (`0` idle, `1` handling a trap).
 /// `internal thread_local` stays module-local with no static TLS slot in `dlopen`ed libraries.
-pub fn ensure_in_trap_global(mut out: str) {
+pub fn ensure_in_trap_global(mut out: str, target: LlvmTarget = LlvmTarget.X86_64Linux) {
     if !out.contains("@__blood_in_trap =") {
-        out.push("@__blood_in_trap = internal thread_local global i8 0, align 1\n")
+        let tls = rt_tls_prefix(rt_tls_model(RtMode.Library, target))
+        out.push("@__blood_in_trap = internal ${tls}global i8 0, align 1\n")
     }
 }
 

@@ -1044,7 +1044,7 @@ priv fn wl_wait_published_slow(round_a: u64, ctl_a: u64) -> bool {
         if spin < WAIT_DRAIN_SPINS && std.perf.steps() == 0u64 {
             continue(spin + 1u32)
         }
-        if std.os.target_os() == 3u8 { rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64) }
+        if std.os.target_os() >= 3u8 { rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64) }
         let snap: u32 = atomic_load_at<u32>(bell_a, std.sync.Ordering.SeqCst)
         let cur2: u64 = atomic_load_at<u64>(ctl_a, std.sync.Ordering.SeqCst)
         if (cur2 & WAIT_FLAG_ABORTED) != 0u64 || wait_ctl_state(cur2) >= WAIT_STATE_RETIRING { break false }
@@ -1220,7 +1220,7 @@ pub fn wait_round_park_native(round_a: u64) -> WaitParkStatus {
         if has_dl && step_ns == 0u64 {
             break wait_round_finish_claim(round_a, WAIT_CLAIM_TIMEOUT, WaitParkStatus.TimedOut)
         }
-        if std.os.target_os() == 3u8 {
+        if std.os.target_os() >= 3u8 {
             if has_dl { break wait_round_finish_claim(round_a, WAIT_CLAIM_TIMEOUT, WaitParkStatus.TimedOut) }
             rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64)
         }
@@ -1303,7 +1303,7 @@ priv fn wl_retire_slow(round_a: u64, ctl_a: u64) {
                 pool_yield_now()
                 continue(spin, drain_spin + 1u32)
             }
-            if std.os.target_os() == 3u8 { rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64) }
+            if std.os.target_os() >= 3u8 { rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64) }
             let snap: u32 = atomic_load_at<u32>(bell_a, std.sync.Ordering.Acquire)
             if wait_ctl_refs(atomic_load_at<u64>(ctl_a, std.sync.Ordering.Acquire)) == 0u64 { break }
             park_point(bell_a, snap, Option<u64>.Some(WAIT_DRAIN_FALLBACK_NS))
@@ -1312,7 +1312,7 @@ priv fn wl_retire_slow(round_a: u64, ctl_a: u64) {
         if spin < WAIT_DRAIN_SPINS && std.perf.steps() == 0u64 {
             continue(spin + 1u32, drain_spin)
         }
-        if std.os.target_os() == 3u8 { rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64) }
+        if std.os.target_os() >= 3u8 { rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64) }
         let snap: u32 = atomic_load_at<u32>(bell_a, std.sync.Ordering.SeqCst)
         let cur2: u64 = atomic_load_at<u64>(ctl_a, std.sync.Ordering.SeqCst)
         if wait_ctl_refs(cur2) == 0u64 { break }

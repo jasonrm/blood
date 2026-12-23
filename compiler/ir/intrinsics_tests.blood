@@ -37,6 +37,7 @@ test "intrinsic access marks address, clock, process and target rows by fact, ne
         "atomic_addr", "heap_allocs", "wall_ns", "monotonic_ns", "now_ns", "cell_load_at",
         "cell_store_at", "atomic_load_at", "volatile_load_at", "volatile_store_at",
         "rt_alloc", "rt_free", "rt_free_guarded", "rt_load_u64", "rt_job_parts",
+        "arm_wfi", "arm_primask_disable", "arm_dmb",
     ] {
         assert shape_of(id) is Option.Some(value) && !value.deterministic
     }
@@ -128,6 +129,7 @@ test "a row's caps say Unsafe for raw rows, a host bit for machine rows, and 0 f
         "rt_buf_from_parts", "rt_root_addr", "rt_tls_addr", "rt_slice_ptr", "rt_slice_mut_at",
         "rt_bind_borrow", "volatile_load_at", "volatile_store_at",
         "fork_open", "fork_seal", "fork_read_token", "fork_publish", "fork_drop_box",
+        "arm_wfi", "arm_primask_disable", "arm_dmb",
     ] {
         assert caps_of(id) == unsafe_bit && host_caps_of(id) == 0u32
     }
@@ -136,7 +138,7 @@ test "a row's caps say Unsafe for raw rows, a host bit for machine rows, and 0 f
     for id in ["str_len", "buf_push", "wrapping_add", "cast", "slice_sub", "atomic_load", "now_ns", "current_tid", "target_os", "target_os_enum", "type_id_lo", "state_abi_hi", "no_such_row"] { assert caps_of(id) == 0u32 }
     let raw: u64 = 0
     for row in ROWS { if row.caps == unsafe_bit { raw = raw + 1 } }
-    assert raw == 53
+    assert raw == 64
 }
 
 /// The pair a consuming `for` is written with: the take hands out an element of the buffer it
@@ -247,11 +249,11 @@ priv fn row_eq(a: Row, b: Row) -> bool {
     true
 }
 
-/// Exhaustive 193-row parity check pinning every field of `row_at`, `row_of`, `shape_of`,
+/// Exhaustive 204-row parity check pinning every field of `row_at`, `row_of`, `shape_of`,
 /// `accepts`, `binder_at`, `binder_of`, `caps_of`, `host_caps_of`, `index_of` and `id_of` against `ROWS`.
-test "exhaustive 193-row parity between ROWS and fast metadata / row_at lookups" {
+test "exhaustive 204-row parity between ROWS and fast metadata / row_at lookups" {
     let all: Vec<IntrinsicId> = std.Variants.values()
-    assert ROWS.len() == 193 && all.len() == ROWS.len()
+    assert ROWS.len() == 204 && all.len() == ROWS.len()
     for (name, id, bits) in [("f32_round_ties_even", IntrinsicId.F32RoundTiesEven, 32u8), ("f64_round_ties_even", IntrinsicId.F64RoundTiesEven, 64u8)] {
         assert id_of(name) == .Some(id)
         let r = row_at(id)

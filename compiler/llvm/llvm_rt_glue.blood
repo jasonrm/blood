@@ -28,10 +28,10 @@ priv fn state_cell_slot(fe: FnEmitter, slot: u32) -> Option<StateCell> {
     } else { .None }
 }
 
-/// The cell's address: for a thread-local cell, emitted via `rt_tls_addr_call`
-/// (`llvm.threadlocal.address`, one `%fs:off` once folded, except on Mach-O `RtMode.Shared`, which
-/// calls the host-exported `@__blood_tls_addr_<stem>()` accessor), and the global itself for the
-/// plane's process-wide ones.
+/// The cell's address: the global itself for process-wide cells and targets without TLS.
+/// For thread-local cells on TLS targets, `rt_tls_addr_call` emits `llvm.threadlocal.address`
+/// (one `%fs:off` once folded), except on Mach-O `RtMode.Shared`, which calls the
+/// host-exported `@__blood_tls_addr_<stem>()` accessor.
 priv fn state_cell_addr(mut out: str, mut fe: FnEmitter, cell: StateCell, n: u64) -> str {
     if cell.tls {
         add_rt_sym(mut fe.tls_refs, cell.symbol.clone())
@@ -494,7 +494,7 @@ pub fn push_runtime_op(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, 
             emit_ir4(mut out, fe, "  %vsp_~n = inttoptr i64 ~0 to ptr\n  store volatile ~1 ~2, ptr %vsp_~n, align ~3\n", n, reg_ssa(fe, addr), ity, reg_ssa(fe, val), ir_id("", al))
         }
         BirOp.Park { op: park_op, addr, expected } => {
-            if target_is_wasm(c.target) { return }
+            if target_is_wasm(c.target) || target_is_freestanding(c.target) { return }
             let n = fresh_tmp(mut fe)
             let a = reg_ssa(fe, addr)
             if target_is_darwin(c.target) {
@@ -549,6 +549,30 @@ pub fn push_runtime_op(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, 
             }
         }
         BirOp.Fork { step } => push_fork_op(mut out, mut fe, c, m, mut memo, step)?
+        BirOp.ArmSysOp { dst, op: sys_op, arg } => {
+            if !target_is_bare_metal(c.target) {
+                fail BodyGap { reason: "arm system op requires a bare-metal ARM target" }
+            }
+            match sys_op {
+                ArmSysKind.Wfe => inst_push(mut out, fe, "  call void asm sideeffect \"wfe\", \"~{memory}\"()")
+                ArmSysKind.Wfi => inst_push(mut out, fe, "  call void asm sideeffect \"wfi\", \"~{memory}\"()")
+                ArmSysKind.Sev => inst_push(mut out, fe, "  call void asm sideeffect \"sev\", \"~{memory}\"()")
+                ArmSysKind.Dmb => inst_push(mut out, fe, "  call void asm sideeffect \"dmb sy\", \"~{memory}\"()")
+                ArmSysKind.Dsb => inst_push(mut out, fe, "  call void asm sideeffect \"dsb sy\", \"~{memory}\"()")
+                ArmSysKind.Isb => inst_push(mut out, fe, "  call void asm sideeffect \"isb sy\", \"~{memory}\"()")
+                ArmSysKind.Bkpt => inst_push(mut out, fe, "  call void asm sideeffect \"bkpt #0\", \"\"()")
+                ArmSysKind.PrimaskDisable => {
+                    let d = dst ?? fail BodyGap { reason: "arm_primask_disable missing dst" }
+                    emit_ir1(mut out, fe, "  ~0 = call i32 asm sideeffect \"mrs $0, primask\\0Acpsid i\", \"=r,~~{memory}\"()\n", 0, reg_ssa(fe, d))
+                }
+                ArmSysKind.PrimaskRestore => {
+                    let a = arg ?? fail BodyGap { reason: "arm_primask_restore missing arg" }
+                    emit_ir1(mut out, fe, "  call void asm sideeffect \"msr primask, $0\", \"r,~~{memory}\"(i32 ~0)\n", 0, reg_ssa(fe, a))
+                }
+                ArmSysKind.Cpsie => inst_push(mut out, fe, "  call void asm sideeffect \"cpsie i\", \"~{memory}\"()")
+                ArmSysKind.Cpsid => inst_push(mut out, fe, "  call void asm sideeffect \"cpsid i\", \"~{memory}\"()")
+            }
+        }
         _ => fail BodyGap { reason: "runtime primitive emitter received a foreign op" }
     }
 }
@@ -683,6 +707,7 @@ priv fn volatile_width_ok(arch: TargetArch, w: AtomWidth) -> bool {
         .U8 | .U16 | .U32 => true
         .U64 => match arch {
             .Aarch64 | .X86_64 | .Wasm32 => true
+            .Thumbv7em => false
         }
     }
 }

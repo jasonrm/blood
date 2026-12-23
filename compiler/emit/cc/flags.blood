@@ -41,7 +41,7 @@ priv fn emit_cc_cpu_flag_for(target: str, cpu_override: str) -> Option<str> {
         if ov == "" { return spec.default_cpu_flag() }
         return match spec.arch() {
             .X86_64 => .Some("-march=$ov"),
-            .Aarch64 => .Some("-mcpu=$ov"),
+            .Aarch64 | .Thumbv7em => .Some("-mcpu=$ov"),
             .Wasm32 => .Some("-m$ov"),
         }
     }
@@ -194,7 +194,7 @@ priv fn emit_cc_cpu_flags(target: str, resolved: ResolvedCpu, mut out: Vec<str>)
                     let is_gen = is_none || std.text.eq_ignore_ascii_case(cpu, "generic")
                     out.push(if is_gen { "-march=x86-64" } else { "-march=$cpu" })
                 }
-                .Aarch64 => out.push(if is_none { "-mcpu=generic" } else { "-mcpu=$cpu" }),
+                .Aarch64 | .Thumbv7em => out.push(if is_none { "-mcpu=generic" } else { "-mcpu=$cpu" }),
                 .Wasm32 => return,
             }
             for feat: str in spec.features {
@@ -221,6 +221,10 @@ priv fn emit_cc_flags_for_resolved(purpose: blood.drive_core.EmitPurpose, target
         Option.Some { value: pt } => pt.is_wasm()
         Option.None => false
     }
+    let bare_metal = match cc_parsed_target(target) {
+        Option.Some { value: pt } => pt.is_bare_metal()
+        Option.None => false
+    }
     let apple = match cc_target_resolved(target) {
         Option.Some { value: pt } => blood.drive_core.link_apple_os(pt) is Option.Some
         Option.None => false
@@ -245,8 +249,8 @@ priv fn emit_cc_flags_for_resolved(purpose: blood.drive_core.EmitPurpose, target
     }
     for f in EMIT_CC_BASE_FLAGS {
         // Apple ld does not consume __DATA,__llvm_addrsig (only ELF ld.lld uses --icf=safe)
-        // and warns on its align-1 atoms; omit -faddrsig on Mach-O targets alongside wasm.
-        if (wasm || apple) && f == "-faddrsig" { continue }
+        // and warns on its align-1 atoms; omit -faddrsig on Mach-O, wasm, and bare-metal targets.
+        if (wasm || apple || bare_metal) && f == "-faddrsig" { continue }
         out.push(f.clone())
     }
     out
@@ -338,7 +342,7 @@ pub fn cc_pgo_mode_for(cc_path: str, target: str, purpose: blood.drive_core.Emit
     let archive_use = blood.drive_core.link_is_archive(kind) && requested is blood.drive_core.PgoMode.Use { .. }
     if !blood.drive_core.link_is_image(kind) && !archive_use { return blood.drive_core.PgoMode.Off }
     let Option.Some { value: pt } = cc_target_resolved(target) else { return blood.drive_core.PgoMode.Off }
-    if pt.is_wasm() || !blood.drive_core.link_cc_is_clang(cc_path) { return blood.drive_core.PgoMode.Off }
+    if pt.is_wasm() || pt.is_bare_metal() || !blood.drive_core.link_cc_is_clang(cc_path) { return blood.drive_core.PgoMode.Off }
     requested.clone()
 }
 

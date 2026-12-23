@@ -613,19 +613,19 @@ test "printer prints and round-trips @target on extern services and foreign ops"
     let (be1, be2) = reprint_with("namespace app; @export fn entry() -> i32 { 1 }", [])?
     assert be2 == be1 && be1.contains("@export(\"entry\")")
 
-    for bad_mask in [0u16, 16u16, 255u16, 0x0100u16] {
+    for bad_mask in [0u16, 32u16, 255u16, 0x0100u16] {
         let bad = target_mask_service_def(bad_mask)
         assert try { let _ = print(bad, blood.Presentation { name: "app.Bad", docs: "", locals: [], slots: [] })?; false } catch { err => ht_is_malformed(err) }
     }
 }
 
-/// Every valid written `@target` mask `1..=15` prints its OS words in `blood.TARGET_OS_WORDS`
+/// Every valid written `@target` mask `1..=31` prints its OS words in `blood.TARGET_OS_WORDS`
 /// order and round-trips through parse and resolve; `TARGET_OS_ALL` prints no attribute, and any
 /// other
 /// written mask is refused as malformed.
 test "printer prints every @target mask from TARGET_OS_WORDS in order and round-trips it" {
-    let words: [str; 4] = ["linux", "macos", "windows", "wasm"]
-    let bits: [u16; 4] = [1u16, 2u16, 4u16, 8u16]
+    let words: [str; 5] = ["linux", "macos", "windows", "wasm", "none"]
+    let bits: [u16; 5] = [1u16, 2u16, 4u16, 8u16, 16u16]
     let all_d = target_mask_service_def(blood.TARGET_OS_ALL)
     let all_p = blood.Presentation { name: "app.S", docs: "", locals: [], slots: [] }
     assert !std.text.contains(print(all_d, all_p)?.text, "@target")
@@ -633,13 +633,13 @@ test "printer prints every @target mask from TARGET_OS_WORDS in order and round-
         let mask = n.to_u16()
         let d = target_mask_service_def(mask)
         let p = blood.Presentation { name: "app.S", docs: "", locals: [], slots: [] }
-        if mask == 0u16 || mask > 15u16 {
+        if mask == 0u16 || mask > 31u16 {
             assert try { let _ = print(d, p)?; false } catch { err => ht_is_malformed(err) }
         } else {
             let text = print(d, p)?.text
             let expected: str = "@target("
             let first = true
-            for i in 0..4 {
+            for i in 0..5 {
                 if (mask & bits[i]) != 0u16 {
                     if !first { expected.push(", ") }
                     expected.push("os: \"${words[i]}\"")

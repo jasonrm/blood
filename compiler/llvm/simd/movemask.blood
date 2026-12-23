@@ -54,17 +54,16 @@ priv fn mm_flags_at(flags: buf<u8>, i: u64) -> std.Flags8<MmPred> {
     std.Flags8.from_bits_truncate<MmPred>(flags.get(i))
 }
 
-/// Exhaustive little-endian AArch64 check (no wildcard so adding a big-endian target fails to
-/// compile here rather than silently reversing `bitcast` / `shrn.8b` lane order).
+/// Exhaustive little-endian AArch64 check (no wildcard so adding a new arch fails to compile
+/// here, and big-endian returns `false` rather than reversing `bitcast` / `shrn.8b` lane order).
 priv fn target_is_le_neon(t: LlvmTarget) -> bool {
-    match t {
-        LlvmTarget.Aarch64MacOs | LlvmTarget.Aarch64Linux | LlvmTarget.Aarch64Android | LlvmTarget.Aarch64Windows
-        | LlvmTarget.Aarch64Ios | LlvmTarget.Aarch64IosSimulator | LlvmTarget.Aarch64MacCatalyst
-        | LlvmTarget.Aarch64Tvos | LlvmTarget.Aarch64TvosSimulator
-        | LlvmTarget.Aarch64Xros | LlvmTarget.Aarch64XrosSimulator
-        | LlvmTarget.Aarch64Watchos | LlvmTarget.Aarch64WatchosSimulator => true
-        LlvmTarget.X86_64MacOs | LlvmTarget.X86_64Linux | LlvmTarget.X86_64Windows
-        | LlvmTarget.Wasm32Unknown | LlvmTarget.Wasm32Wasi => false
+    let p = target_profile(t)
+    match p.endian {
+        Endian.Little => match p.arch {
+            TargetArch.Aarch64 => true
+            TargetArch.X86_64 | TargetArch.Wasm32 | TargetArch.Thumbv7em => false
+        }
+        Endian.Big => false
     }
 }
 

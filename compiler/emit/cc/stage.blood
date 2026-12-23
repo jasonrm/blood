@@ -405,9 +405,11 @@ priv fn emit_llvm_options_with_verify(cc: CcIdentity, forced: Option<i32>, verif
     // `-mcpu` for device slices. Simulators, Mac Catalyst and macOS use the `apple-m1` floor.
     let default_cpu: str = match spec_opt {
         .Some(s) if s.arch() is .X86_64 => "x86-64",
-        .Some(s) if compiler.apple_os_runs_on_mac(s.profile().os) => "apple-m1",
-        .Some(s) if s.profile().is_apple_arm64() => "apple-a7",
-        _ => "generic",
+        .Some(s) => match s.default_cpu() {
+            .Some(cpu) => cpu,
+            .None => if s.profile().is_apple_arm64() { "apple-a7" } else { "generic" },
+        },
+        .None => "generic",
     }
     let cpu: str = default_cpu.clone()
     let driver_features: str = ""
@@ -454,6 +456,11 @@ priv fn emit_llvm_options_with_verify(cc: CcIdentity, forced: Option<i32>, verif
     }
     if is_arm64 {
         emit_push_feature(mut driver_features, compiler.arm_driver_feature_attrs(flags_view))
+    }
+    if spec_opt is .Some(s) {
+        let p = s.profile()
+        emit_push_feature(mut driver_features, p.arch.baseline_features())
+        emit_push_feature(mut driver_features, p.fpu.llvm_features())
     }
     let features = driver_features
     emit_push_feature(mut features, xclang_features)

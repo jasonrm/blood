@@ -481,6 +481,7 @@ pub fn prof_asm_mca_cpu_for(triple: str, is_host: bool, detected_cpu: str, cpu_o
             else if is_host && detected_cpu.starts_with("zen3") { "znver3" }
             else { "x86-64-v3" }
         }
+        .Thumbv7em => pt.profile().default_cpu() ?? "generic",
         .Wasm32 => "generic",
     }
 }

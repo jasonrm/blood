@@ -25,9 +25,10 @@ pub enum LinkOs {
     VisionOs
     WatchOs
     Android
+    BareMetal
 }
 
-priv const LINK_OS_WORDS: [(LinkOs, str); 10] = [
+priv const LINK_OS_WORDS: [(LinkOs, str); 11] = [
     (.Linux, "linux"),
     (.MacOs, "macos"),
     (.Windows, "windows"),
@@ -38,6 +39,7 @@ priv const LINK_OS_WORDS: [(LinkOs, str); 10] = [
     (.VisionOs, "visionos"),
     (.WatchOs, "watchos"),
     (.Android, "android"),
+    (.BareMetal, "none"),
 ]
 
 /// Parse one exact lowercase `Link.target` OS word.
@@ -69,6 +71,7 @@ pub fn LinkOs.for_target(t: Target) -> LinkOs {
         .VisionOs | .VisionOsSimulator => .VisionOs
         .WatchOs | .WatchOsSimulator => .WatchOs
         .Android => .Android
+        .BareMetal => .BareMetal
     }
 }
 
@@ -753,7 +756,11 @@ priv fn pkg_link_ok(target: LinkTarget, field: str, v: str) -> bool {
     if field == "c_flags" {
         c_flag_allowed(v, false)
     } else if field == "ld_flags" {
-        if v == "-pthread" || v == "--export-memory" || v == "--allow-undefined" { return true }
+        if v == "-pthread" || v == "-nostdlib" || v == "--export-memory" || v == "--allow-undefined" { return true }
+        if v.starts_with("-T") { return pkg_link_confined(v[2u64..v.len]) }
+        if v.starts_with("--script=") { return pkg_link_confined(v[9u64..v.len]) }
+        if v.starts_with("--entry=") { return pkg_entry_sym_ok(v, 8u64) }
+        if v.starts_with("-e") { return pkg_entry_sym_ok(v, 2u64) }
         if target.is_windows()
             && (v == WINDOWS_GUI_SUBSYSTEM_FLAG || windows_delayload_flag_allowed(v))
         {
@@ -924,6 +931,16 @@ pub fn pkg_git_ref_name_ok(name: str) -> bool {
     for i in 0..name.len() {
         let b = name.byte(i)
         if b == '*' || b == '?' || b == '[' || b == '~' || b == '^' { return false }
+    }
+    true
+}
+
+/// Whether `s[from..]` is a non-empty entry-point symbol name (`[A-Za-z0-9_]+`).
+priv fn pkg_entry_sym_ok(s: str, from: u64) -> bool {
+    if from >= s.len { return false }
+    for i in from..s.len() {
+        let b = s.byte(i)
+        if !((b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95) { return false }
     }
     true
 }

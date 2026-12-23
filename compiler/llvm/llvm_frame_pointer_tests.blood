@@ -18,6 +18,18 @@ test "FramePointer, tune-cpu attrs, and emitter/rt keys stay consistent and isol
     assert frame_pointer_conflict_error(.All, .Address, .Profile) is .None
     assert frame_pointer_conflict_error(.Omit, .Undefined, .Off) is .None
 
+    assert resolve_frame_pointer(.None, .Thumbv7emNoneEabihf, .Off) is .Omit
+    assert resolve_frame_pointer(.None, .Thumbv7emNoneEabihf, .Strip) is .Omit
+    assert resolve_frame_pointer(.None, .Thumbv7emNoneEabihf, .Lines) is .NonLeaf
+    assert resolve_frame_pointer(.None, .Thumbv7emNoneEabihf, .Full) is .NonLeaf
+    assert resolve_frame_pointer(.None, .Thumbv7emNoneEabihf, .Profile) is .NonLeaf
+    assert resolve_frame_pointer(.Some(.NonLeaf), .Thumbv7emNoneEabihf, .Off) is .NonLeaf
+    assert resolve_frame_pointer(.Some(.All), .Thumbv7emNoneEabihf, .Off) is .All
+    assert resolve_frame_pointer(.Some(.Omit), .Thumbv7emNoneEabihf, .Lines) is .Omit
+    assert resolve_frame_pointer(.None, .X86_64Linux, .Off) is .NonLeaf
+    assert resolve_frame_pointer(.None, .Aarch64MacOs, .Off) is .NonLeaf
+    assert resolve_frame_pointer(.None, .Wasm32Unknown, .Off) is .NonLeaf
+
     let attrs = TargetCpuAttrs { cpu: "x86-64-v3", features: "-slow-3ops-lea", tune: "znver4" }
     let suf = target_cpu_attr_suffix(attrs)
     assert suf == " \"target-cpu\"=\"x86-64-v3\" \"tune-cpu\"=\"znver4\" \"target-features\"=\"-slow-3ops-lea\""
@@ -38,6 +50,26 @@ test "FramePointer, tune-cpu attrs, and emitter/rt keys stay consistent and isol
     let prof_rows: Vec<EmitRow> = []
     push_unit_attr_rows(mut prof_rows, .None, .X86_64Linux, .Profile, TargetCpuAttrs {}, .None, .Omit)
     assert prof_rows[0].text.contains("\"frame-pointer\"=\"all\"")
+
+    // format_unit_attr_row honors explicit FramePointer on bare metal without silently overriding .NonLeaf.
+    let bm_nl_rows: Vec<EmitRow> = []
+    push_unit_attr_rows(mut bm_nl_rows, .None, .Thumbv7emNoneEabihf, .Off, TargetCpuAttrs {}, .None, .NonLeaf)
+    assert bm_nl_rows[0].text.contains("\"frame-pointer\"=\"non-leaf\"")
+    let bm_om_rows: Vec<EmitRow> = []
+    push_unit_attr_rows(mut bm_om_rows, .None, .Thumbv7emNoneEabihf, .Off, TargetCpuAttrs {}, .None, .Omit)
+    assert bm_om_rows[0].text.contains("\"frame-pointer\"=\"none\"")
+    let bm_all_rows: Vec<EmitRow> = []
+    push_unit_attr_rows(mut bm_all_rows, .None, .Thumbv7emNoneEabihf, .Off, TargetCpuAttrs {}, .None, .All)
+    assert bm_all_rows[0].text.contains("\"frame-pointer\"=\"all\"")
+
+    // Freestanding bare-metal runtime IR also honors RtInput.frame_pointer.
+    let bm_rt_base = RtInput {
+        target: "thumbv7em-unknown-none-eabihf", arena_capacity_bytes: 65536u64,
+        unchecked_bounds: false, mode: .Program,
+    }
+    assert unit_rt_ir(RtInput { frame_pointer: .Omit, ..bm_rt_base.clone() })?.contains("\"frame-pointer\"=\"none\"")
+    assert unit_rt_ir(RtInput { frame_pointer: .NonLeaf, ..bm_rt_base.clone() })?.contains("\"frame-pointer\"=\"non-leaf\"")
+    assert unit_rt_ir(RtInput { frame_pointer: .All, ..bm_rt_base })?.contains("\"frame-pointer\"=\"all\"")
 
     let base = test_emitter_id(88, "-O3")?
     assert unit_emitter_id_frame_pointer(base, .NonLeaf).tool_flags == "-O3"

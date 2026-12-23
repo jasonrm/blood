@@ -37,6 +37,7 @@ priv fn libllvm_arch_name(a: compiler.TargetArch) -> str {
         .X86_64 => "X86"
         .Aarch64 => "AArch64"
         .Wasm32 => "WebAssembly"
+        .Thumbv7em => "ARM"
     }
 }
 
@@ -45,6 +46,7 @@ priv fn libllvm_arch_bit(a: compiler.TargetArch) -> u32 {
         .X86_64 => 1u32
         .Aarch64 => 2u32
         .Wasm32 => 4u32
+        .Thumbv7em => 8u32
     }
 }
 

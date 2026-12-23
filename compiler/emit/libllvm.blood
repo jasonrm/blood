@@ -992,10 +992,14 @@ priv fn Llvm.compile_unit(l: Llvm, u: EmittedUnit, o: ObjOptions, tm: u64, trace
 priv const LIBLLVM_CODE_MODEL: i32 = 3i32
 
 /// `LLVMRelocMode` for `triple`: default/static (0) on WebAssembly (addresses are already
-/// relative, so no GOT or GOT relocations are emitted), PIC (2) everywhere else. Shared by
+/// relative), static (1) on bare-metal ELF, PIC (2) everywhere else. Shared by
 /// [[Llvm.make_machine]] and [[ObjKeyBase]].
 priv fn libllvm_reloc_mode(triple: str) -> i32 {
-    if cc_parsed_target(triple) is Option.Some(pt) && pt.is_wasm() { 0i32 } else { 2i32 }
+    match cc_parsed_target(triple) {
+        .Some(pt) if pt.is_wasm() => 0i32
+        .Some(pt) if pt.is_bare_metal() => 1i32
+        _ => 2i32
+    }
 }
 
 /// A fresh `LLVMTargetMachineRef` for `o` (its triple, CPU, features, codegen level, PIC and code

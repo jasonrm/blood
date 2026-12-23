@@ -21,12 +21,12 @@ test "c_target_int_bits gives size_t the pointer width on every TARGET_PROFILES 
 
 /// Exercise `TargetSpec` projections under a zero-heap-allocation budget.
 @budget(max_heap_allocs: 0)
-priv fn project_target_spec_no_alloc(s: TargetSpec) -> (TargetProfile, ParsedEnv, Option<str>) {
-    (s.profile(), s.env(), s.default_cpu_flag())
+priv fn project_target_spec_no_alloc(s: TargetSpec) -> (TargetProfile, ParsedEnv, Option<str>, Option<str>) {
+    (s.profile(), s.env(), s.default_cpu(), s.default_cpu_flag())
 }
 
-test "TargetSpec covers all 20 distinct targets with zero-alloc projections and Pack roundtrip" {
-    let specs: [TargetSpec; 20] = [
+test "TargetSpec covers all 21 distinct targets with zero-alloc projections and Pack roundtrip" {
+    let specs: [TargetSpec; 21] = [
         TargetSpec.macos(.Aarch64), TargetSpec.macos(.X86_64),
         TargetSpec.apple_app(.Ios(.Device)), TargetSpec.apple_app(.Ios(.Simulator)),
         TargetSpec.apple_app(.MacCatalyst),
@@ -36,14 +36,22 @@ test "TargetSpec covers all 20 distinct targets with zero-alloc projections and 
         TargetSpec.linux(.X86_64), TargetSpec.linux(.X86_64, .Musl),
         TargetSpec.linux(.Aarch64), TargetSpec.linux(.Aarch64, .Musl),
         TargetSpec.windows(.X86_64), TargetSpec.windows(.Aarch64),
-        .Android,
+        .Android, .Thumbv7emNoneEabihf,
         TargetSpec.wasm32(.Freestanding), TargetSpec.wasm32(.WasiP1),
     ]
     for i in 0..specs.len() {
         let s = specs[i]
-        let (p, env, cpu_flag) = project_target_spec_no_alloc(s)
+        let (p, env, cpu_name, cpu_flag) = project_target_spec_no_alloc(s)
+        let want_cpu_name: Option<str> = match p.arch {
+            .Thumbv7em => .Some("cortex-m4"),
+            .Aarch64 if apple_os_runs_on_mac(p.os) => .Some("apple-m1"),
+            .X86_64 | .Wasm32 | .Aarch64 => .None,
+        }
+        assert cpu_name == want_cpu_name
+        assert p.default_cpu() == want_cpu_name
         let want_cpu: Option<str> = match p.arch {
             .X86_64 => .Some("-march=x86-64-v3"),
+            .Thumbv7em => .Some("-mcpu=cortex-m4"),
             .Wasm32 => .Some("-msimd128"),
             .Aarch64 if p.os is .Linux => .Some("-march=armv8.2-a+dotprod+lse"),
             .Aarch64 if p.os is .Windows => .Some("-march=armv8-a+lse+crypto"),
@@ -51,6 +59,9 @@ test "TargetSpec covers all 20 distinct targets with zero-alloc projections and 
             .Aarch64 => .None,
         }
         assert cpu_flag == want_cpu
+        if want_cpu_name is .Some(name) {
+            assert cpu_flag == .Some("-mcpu=$name")
+        }
         assert p.target == s.llvm_target()
         assert p.arch == s.arch()
         assert p.obj_format == s.obj_format()
@@ -80,4 +91,117 @@ test "TargetSpec covers all 20 distinct targets with zero-alloc projections and 
     assert wasi.profile().errno == .WasiWeakLocation
     assert free.profile().errno_fn_name() == "__errno_location"
     assert wasi.profile().errno_fn_name() == "__errno_location"
+}
+
+test "thumbv7em-none-eabihf profile invariants and predicates" {
+    assert TARGET_PROFILES.len == 19
+    let p = target_profile(LlvmTarget.Thumbv7emNoneEabihf)
+    assert p == TARGET_PROFILES[18]
+    assert p.target is LlvmTarget.Thumbv7emNoneEabihf
+    assert p.arch is TargetArch.Thumbv7em
+    assert p.arch.llvm_name() == "thumbv7em"
+    assert p.os is TargetOsKind.BareMetal
+    assert p.ptr_width is PtrWidth.B32
+    assert p.c_abi is CAbi.Aapcs32Vfp
+    assert p.c_narrow_int_ext is CNarrowIntExt.SignZeroExt
+    assert p.c_bool_ext is CBoolExt.ZeroExt
+    assert p.obj_format is ObjFormat.Elf
+    assert p.weak_strategy is WeakStrategy.ElfComdat
+    assert p.blame_section is BlameSection.Omitted
+    assert p.blame_section_name() == ""
+    assert p.errno is ErrnoKind.FreestandingStub
+    assert p.endian is Endian.Little
+    assert p.spelling() == "thumbv7em-none-eabihf"
+    assert p.triple() == "thumbv7em-unknown-none-eabihf"
+    assert p.exe_ext() == ""
+    assert p.dylib_ext() == ".so"
+    assert p.test_bin_ext() == ".bin"
+    assert p.uses_comdat()
+    assert p.os_tag() == 4u8
+    assert target_os_tag(LlvmTarget.Thumbv7emNoneEabihf) == 4u8
+    assert target_ptr_width(LlvmTarget.Thumbv7emNoneEabihf) is PtrWidth.B32
+    assert apple_sdk(TargetOsKind.BareMetal) is .None
+    assert !apple_os_runs_on_mac(TargetOsKind.BareMetal)
+    assert triple_default_env(TargetOsKind.BareMetal) is ParsedEnv.Eabihf
+    assert triple_env_matches(TargetOsKind.BareMetal, ParsedEnv.Eabihf)
+    assert !triple_env_matches(TargetOsKind.BareMetal, ParsedEnv.Gnu)
+    assert !triple_env_matches(TargetOsKind.BareMetal, ParsedEnv.Wasm)
+    assert !triple_env_matches(TargetOsKind.Linux, ParsedEnv.Eabihf)
+    assert !triple_env_matches(TargetOsKind.Unknown, ParsedEnv.Eabihf)
+
+    assert p.is_freestanding() && target_is_freestanding(LlvmTarget.Thumbv7emNoneEabihf)
+    assert p.is_bare_metal() && target_is_bare_metal(LlvmTarget.Thumbv7emNoneEabihf)
+    assert !p.has_tls() && !target_has_tls(LlvmTarget.Thumbv7emNoneEabihf)
+    assert !p.is_darwin() && !p.is_windows() && !p.is_wasm() && !p.is_apple_app() && !p.is_apple_arm64()
+    assert !target_is_arm64(LlvmTarget.Thumbv7emNoneEabihf)
+
+    for row in TARGET_PROFILES {
+        let is_thumb = row.target is LlvmTarget.Thumbv7emNoneEabihf
+        assert row.is_bare_metal() == is_thumb
+        assert target_is_bare_metal(row.target) == is_thumb
+        assert row.has_tls() == !is_thumb
+        assert target_has_tls(row.target) == !is_thumb
+        let want_free = is_thumb || (row.target is LlvmTarget.Wasm32Unknown)
+        assert row.is_freestanding() == want_free
+        assert target_is_freestanding(row.target) == want_free
+    }
+}
+
+test "thumbv7em-none-eabihf triple parsing accepts canonical spellings and rejects mismatches" {
+    for spell in ["thumbv7em-none-eabihf", "thumbv7em-unknown-none-eabihf", " thumbv7em-none-eabihf "] {
+        assert target_from_name_or_triple(spell) is .Some(parsed)
+            && parsed.llvm_target() is LlvmTarget.Thumbv7emNoneEabihf
+            && parsed.env() is ParsedEnv.Eabihf
+            && parsed.triple() == "thumbv7em-unknown-none-eabihf"
+        assert target_from_triple(spell) is .Some(LlvmTarget.Thumbv7emNoneEabihf)
+    }
+    let bad: Vec<str> = [
+        "thumbv7em-none-eabi",
+        "thumbv7em-unknown-none-eabi",
+        "thumbv7em-linux-gnu",
+        "aarch64-none-eabihf",
+        "thumbv7em-apple-none-eabihf",
+        "thumbv7em-pc-none-eabihf",
+        "thumbv7em-redhat-none-eabihf",
+        "thumbv7m-none-eabihf",
+        "x86_64-none-eabihf",
+        "wasm32-none-eabihf",
+        "thumbv7em-none-gnu",
+        "thumbv7em-none-msvc",
+        "thumbv7em-unknown-unknown",
+        "thumbv7em-redhat-linux-gnu",
+        "thumbv7em-eabihf",
+        "thumbv7em-none-eabihf-extra",
+    ]
+    for text in bad {
+        assert target_from_name_or_triple(text) is .None
+        assert target_from_triple(text) is .None
+    }
+}
+
+test "simd_isa_for stays Generic and dotprod stays false for thumbv7em-none-eabihf" {
+    assert simd_isa_for(LlvmTarget.Thumbv7emNoneEabihf, []) is SimdIsa.Generic
+    assert simd_isa_for(LlvmTarget.Thumbv7emNoneEabihf, ["-mcpu=cortex-m4", "-mfpu=fpv4-sp-d16"]) is SimdIsa.Generic
+    assert !target_has_dotprod(LlvmTarget.Thumbv7emNoneEabihf, TargetCpuAttrs { cpu: "cortex-m4", features: "+dotprod" })
+}
+
+test "TargetArch baseline features and TargetFpu capability stay separated and compose cleanly" {
+    let thumb = target_profile(LlvmTarget.Thumbv7emNoneEabihf)
+    assert thumb.fpu is TargetFpu.Vfp4SpD16
+    assert thumb.default_cpu() == .Some("cortex-m4")
+    assert TargetSpec.from_llvm(thumb.target).default_cpu_flag() == .Some("-mcpu=cortex-m4")
+    assert thumb.arch.baseline_features() == "+armv7e-m,+dsp,+hwdiv,+thumb-mode"
+    assert thumb.fpu.llvm_features() == "+fp16,+vfp2sp,+vfp3d16sp,+vfp4d16sp,-fp64"
+    assert thumb.baseline_features() == "+armv7e-m,+dsp,+hwdiv,+thumb-mode,+fp16,+vfp2sp,+vfp3d16sp,+vfp4d16sp,-fp64"
+    assert thumb.fpu.arm_eabi_attrs() == .Some(ArmEabiFpuAttrs { fp_arch: 6u8, hardfp_use: 1u8, vfp_args: 1u8 })
+
+    for row in TARGET_PROFILES {
+        let is_thumb = row.arch is TargetArch.Thumbv7em
+        assert (row.fpu is TargetFpu.Vfp4SpD16) == is_thumb
+        assert (row.fpu is TargetFpu.Absent) == !is_thumb
+        assert (row.arch.baseline_features() != "") == is_thumb
+        assert (row.fpu.llvm_features() != "") == is_thumb
+        assert (row.fpu.arm_eabi_attrs() is .Some) == is_thumb
+        assert (row.baseline_features() != "") == is_thumb
+    }
 }

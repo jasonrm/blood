@@ -357,13 +357,17 @@ pub fn stage_ids_object(
     host_cache_access: HostCacheAccess,
     sanitizer: compiler.Sanitizer,
     knobs: blood.drive_core.BuildKnobs,
+    locate: compiler.LocateMode = .Off,
 ) -> Option<(str, PgoReport)> needs { std.os.Libc } fails { EmitFault } {
     let .Some(roots) = stage_compiler_roots(prog)? else { return .None }
     let purpose = blood.drive_core.EmitPurpose.Release
     // Use `cc_identity_from_digest` (not `cc_identity_for_compile`) so the subsequent shard emit
     // remains the single site that prints any driver banner warning.
     let cc = cc_identity_from_digest(emit_cc_digest_for_build(cc_path, prog.target, purpose, kind, sanitizer, knobs)?)
-    let frame_pointer = knobs.frame_pointer ?? compiler.FramePointer.NonLeaf
+    let frame_pointer = match compiler.target_from_triple(prog.target) {
+        .Some(tgt) => compiler.resolve_frame_pointer(knobs.frame_pointer, tgt, locate)
+        .None => knobs.frame_pointer ?? compiler.FramePointer.NonLeaf
+    }
     let sid_emitter = compiler.unit_emitter_id_frame_pointer(
         compiler.unit_emitter_id_sanitizer(emitter, sanitizer), frame_pointer,
     )

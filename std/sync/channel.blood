@@ -393,7 +393,7 @@ pub fn Channel.new<T: ?Discard + std.Portable>(cap: u64) -> Channel<T> {
     let off = chan_off<T>();
     let ptr = shared_alloc_box(off, std.mem.size_of<ChanCell<T>>());
     let align_t = std.mem.align_of<T>();
-    let rp: u64 = if std.perf.steps() == 0 && std.os.target_os() != 3 && cap > 0 && cap <= RING_MAX_CAP && (cap & (cap - 1)) == 0 && align_t <= 16 {
+    let rp: u64 = if std.perf.steps() == 0 && std.os.target_os() < 3 && cap > 0 && cap <= RING_MAX_CAP && (cap & (cap - 1)) == 0 && align_t <= 16 {
         let vo = ring_align_up(8, align_t);
         let raw_s = ring_align_up(vo + std.mem.size_of<T>(), 16);
         let stride = if cap <= 64 && raw_s < 128 { 128 } else { raw_s };
@@ -816,7 +816,7 @@ priv fn chan_spin_until_changed(seq_a: u64, seq: u32) -> bool {
 /// pool page reports effective target `> 1` (mirroring `pool_target_on`).
 @inline
 priv fn chan_can_spin() -> bool {
-    if std.perf.steps() != 0 || std.os.target_os() == 3 { return false }
+    if std.perf.steps() != 0 || std.os.target_os() >= 3 { return false }
     let cpus = std.rt.atomic_load_at<u64>(std.rt.root_at(std.rt.ROOT_POOL_CPUS), Ordering.Relaxed);
     if cpus == 1 { return false }
     let page = std.rt.atomic_load_at<u64>(std.rt.root_at(std.rt.ROOT_POOL_PAGE), Ordering.Relaxed);
@@ -2211,7 +2211,7 @@ priv fn chan_recv_timeout<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64, tim
     // Check `std.perf.steps() == 0` (matching `Channel.new`) instead of `std.rt.fibers_active()`:
     // under the BIR VM `fibers_active()` spawns and joins a probe fiber, which would yield and
     // consume a fiber slot before delivering an already-ready or closed channel.
-    let native_timed = timeout_ns != 0 && std.perf.steps() == 0 && std.os.target_os() != 3
+    let native_timed = timeout_ns != 0 && std.perf.steps() == 0 && std.os.target_os() < 3
     let init_wait: RingWait = if native_timed { .Unstarted(timeout_ns) } else { .Immediate }
     let (first_probe, after_first) = chan_recv_probe_until<T>(a, rp, init_wait)
     match first_probe {
@@ -2265,7 +2265,7 @@ priv fn chan_recv_timeout<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64, tim
         }
     }
     // On WASM, `park_u32_timeout` returns immediately and `monotonic_ns` stays 0.
-    if std.os.target_os() == 3u8 {
+    if std.os.target_os() >= 3u8 {
         return std.Result<T, RecvTimeoutError>.Err { error: RecvTimeoutError.Timeout }
     }
     let init_budget = match ring_wait_start(after_first) {

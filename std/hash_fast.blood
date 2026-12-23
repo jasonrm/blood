@@ -69,7 +69,7 @@ pub fn std.hash.crc32(d: [u8]) -> u32 {
 /// Wasm keeps [[std.hash.crc32_tables_from]].
 @inline
 pub fn std.hash.crc32_from(crc: u32, d: [u8]) -> u32 {
-    if std.os.target_os() == 3u8 {
+    if std.os.target_os() >= 3u8 {
         std.hash.crc32_tables_from(crc, d)
     } else if d.len() < 32u64 {
         crc32_short_from(crc, d)

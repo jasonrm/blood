@@ -200,7 +200,7 @@ priv struct IdiomBody {
 /// Exhaustive little-endian check over `TargetArch` so adding a big-endian target forces a choice.
 priv fn target_is_little_endian(target: LlvmTarget) -> bool {
     match target_profile(target).arch {
-        TargetArch.Aarch64 | TargetArch.X86_64 | TargetArch.Wasm32 => true
+        TargetArch.Aarch64 | TargetArch.X86_64 | TargetArch.Wasm32 | TargetArch.Thumbv7em => true
     }
 }
 

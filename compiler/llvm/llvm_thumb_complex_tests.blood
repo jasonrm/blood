@@ -1,0 +1,76 @@
+namespace compiler;
+
+@derive(Copy)
+priv enum ComplexCase { Rotate, Checked, Unsigned, Uncrossed, Overwrite, Wide }
+
+priv fn complex_test_ir(target: str, kind: ComplexCase) -> str fails { Malformed, BodyGap } {
+    let ops: Vec<BirOp> = []
+    let slots: Vec<BirSlot> = []
+    let regs: Vec<u32> = []
+    let types = li_test_types()
+    let half = types.len().to_u32()
+    types.push(ty_scalar(BirScalar.I16))
+    let word = types.len().to_u32()
+    types.push(ty_scalar(BirScalar.I32))
+    for id in 0u32..5u32 {
+        slots.push(BirSlot { id, name: "lane", ty: word, kind: BirSlotKind.Local })
+        if id == 4 { break }
+        if id == 2 {
+            // An unrelated table temporary between signed coefficients.
+            let byte = li_test_reg(mut regs, 3)
+            let table = li_test_reg(mut regs, 7)
+            ops.push(li_test_c(byte, BirScalar.U8, 0))
+            ops.push(BirOp.MakeArrayRepeat { dst: table, elem_ty: 3, len: 64, elem: byte })
+            ops.push(li_test_st(li_test_whole(5), table))
+        }
+        let unsigned = id == 0 && kind is ComplexCase.Unsigned
+        let src_ty = if unsigned { 4u32 } else { half }
+        let src = li_test_reg(mut regs, src_ty)
+        ops.push(li_test_c(src, if unsigned { BirScalar.U16 } else { BirScalar.I16 }, 32768))
+        let dst = li_test_reg(mut regs, word)
+        if id == 0 && kind is ComplexCase.Wide {
+            ops.push(li_test_c(dst, BirScalar.I32, 65536))
+        } else {
+            let cast = if unsigned { BirCastKind.IntExtendUnsigned } else { BirCastKind.IntExtendSigned }
+            ops.push(BirOp.Cast { dst, src, src_ty, dst_ty: word, kind: cast })
+        }
+        ops.push(li_test_st(li_test_whole(id), dst))
+    }
+    slots.push(BirSlot { id: 5, name: "table", ty: 7, kind: BirSlotKind.Temp })
+    let result = 0u32
+    for part in 0u32..2u32 {
+        let products: Vec<u32> = []
+        for lane in 0u32..2u32 {
+            let lhs = li_test_reg(mut regs, word)
+            let rhs = li_test_reg(mut regs, word)
+            let other = if part == 1 && !(kind is ComplexCase.Uncrossed) { 1 - lane } else { lane }
+            ops.push(li_test_ld(lhs, li_test_whole(lane)))
+            ops.push(li_test_ld(rhs, li_test_whole(2 + other)))
+            let dst = li_test_reg(mut regs, word)
+            ops.push(BirOp.Binary { dst, operand_ty: word, op: BirBinOp.IntMulNoWrap, lhs, rhs })
+            products.push(dst)
+        }
+        result = li_test_reg(mut regs, word)
+        let op = if part == 0 { BirBinOp.IntSubNoWrap } else if kind is ComplexCase.Checked { BirBinOp.IntAddChecked } else { BirBinOp.IntAddWrap }
+        ops.push(BirOp.Binary { dst: result, operand_ty: word, op, lhs: products[0], rhs: products[1] })
+        if part == 0 { ops.push(li_test_st(li_test_whole(if kind is ComplexCase.Overwrite { 0u32 } else { 4u32 }), result)) }
+    }
+    let block = BirBlock { id: 0, label: "entry", insts: insts_of(ops), term: BirTerminator.Return { value: result, origin: .None }, loop_origin: .None }
+    let f = li_test_mk_fn([], slots, word, regs, [block], true)
+    let wire = li_test_wire(0xFAC0u64, target, false, f)
+    wire.module.types = types
+    emit_fn_unit(fixture_unit_input(wire, 0, StepCount.Off, false)?)?
+}
+
+test "Thumb complex multiply uses both signed lanes only for proven crossed products" {
+    let target = "thumbv7em-unknown-none-eabihf"
+    let ir = complex_test_ir(target, .Rotate)?
+    assert ir.contains("call i32 @llvm.arm.smusd(")
+    assert ir.contains("call i32 @llvm.arm.smuadx(")
+    for kind in [ComplexCase.Checked, ComplexCase.Unsigned, ComplexCase.Uncrossed, ComplexCase.Overwrite, ComplexCase.Wide] {
+        let scalar = complex_test_ir(target, kind)?
+        assert !scalar.contains("@llvm.arm.smu")
+    }
+    let host = complex_test_ir(ir_judge_host_target(), .Rotate)?
+    assert !host.contains("@llvm.arm.smu")
+}

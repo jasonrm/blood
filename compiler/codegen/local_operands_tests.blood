@@ -285,6 +285,9 @@ priv fn lo_all_cases() -> Vec<LoCase> {
             [], [2], [], [], [],
         ),
         lo_case(.Fork { step: .DropBox { cell: 2, payload_ty: 3 } }, [], [2], [], [], []),
+        lo_case(.ArmSysOp { dst: .Some(1), op: .PrimaskDisable, arg: .None }, [1], [], [], [], []),
+        lo_case(.ArmSysOp { dst: .None, op: .PrimaskRestore, arg: .Some(2) }, [], [2], [], [], []),
+        lo_case(.ArmSysOp { dst: .None, op: .Wfi, arg: .None }, [], [], [], [], []),
         // Alternate Option, BirBufRead, AtomTarget, and write_if branches.
         lo_case(BirOp.BufLen { dst: 1, source: BirBufRead.Const { def: 6, fields: [2, 0] } }, [1], e.clone(), e.clone(), e.clone(), ep.clone()),
         lo_place_case(BirOp.BufGet { dst: 1, source: BirBufRead.Place { place: pa.clone() }, index: 2, bounds: Bounds.Proved, take: false }, [1], [5, 2], [], [1], [pa.clone()], [BirPlaceAccess.Read]),
@@ -302,6 +305,10 @@ priv fn lo_all_cases() -> Vec<LoCase> {
         lo_case(BirOp.LaneOp { dst: Option.Some(1), ty: 5, kind: LaneOpKind.Load, args: [2, 3], place: Option.None, bounds: Bounds.Proved }, [1], [2, 3], [], [], []),
         lo_place_case(BirOp.LaneOp { dst: Option.None, ty: 5, kind: LaneOpKind.StoreSlice, args: [2, 3], place: Option.Some(pb.clone()), bounds: Bounds.Proved }, [], [6, 2, 3], [3], [3], [pb], [BirPlaceAccess.Write]),
         lo_case(BirOp.CCall { dst: 1, errno: Option.None, sig, args: [] }, [1], e, [], [], ep),
+        lo_case(
+            .Fork { step: .Open { dst: 1, payload_ty: 2, token: 3, cleanup: .None } },
+            [1], [3], [], [], [],
+        ),
     ]
 }
 

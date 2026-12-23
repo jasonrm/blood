@@ -210,3 +210,99 @@ test "entry unit, entry cache key, stage_ids, and std_archive honor frame_pointe
         assert d_knobs.digest != d_base.digest
     }
 }
+
+test "bare-metal emit distinguishes default frame-pointer omit from explicit non-leaf across units and keys" {
+    let thumb = "thumbv7em-unknown-none-eabihf"
+    let tgt = compiler.LlvmTarget.Thumbv7emNoneEabihf
+    let fp_default = compiler.resolve_frame_pointer(.None, tgt, .Off)
+    let fp_explicit = compiler.resolve_frame_pointer(.Some(.NonLeaf), tgt, .Off)
+    assert fp_default is .Omit && fp_explicit is .NonLeaf
+
+    let em = san_test_emitter()?
+    let em_def = compiler.unit_emitter_id_frame_pointer(em, fp_default)
+    let em_exp = compiler.unit_emitter_id_frame_pointer(em, fp_explicit)
+    assert em_def.tool_flags == "fp=none" && em_exp.tool_flags == ""
+
+    let cc = CcIdentity { version: "clang-23", target: thumb.clone(), flags: ["-O3", "-mcpu=cortex-m4"], backend: .Clang, trust: .Verified }
+    let rec: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+    assert render_stage_ids_ll(thumb, rec, compiler.TargetCpuAttrs {}, fp_default).contains("\"frame-pointer\"=\"none\"")
+    assert render_stage_ids_ll(thumb, rec, compiler.TargetCpuAttrs {}, fp_explicit).contains("\"frame-pointer\"=\"non-leaf\"")
+
+    provide { std.os.Libc } {
+        let (base_def, _, _, _) = spt_synth_bundle(1u64, 0u64, 0u64, 999u64, .Program, .Program, false)?
+        let (base_exp, _, _, _) = spt_synth_bundle(1u64, 0u64, 0u64, 999u64, .Program, .Program, false)?
+        let p_def = blood.query.ClosedBundle { target: thumb.clone(), ..base_def }
+        let p_exp = blood.query.ClosedBundle { target: thumb.clone(), ..base_exp }
+
+        let (pl_def, i_def, _) = emit_build_direct_input_scanned_labeled_for(
+            move p_def, .Release, "clang", cc, "", em_def, 1u64, .None, false, Map.new(), false, false,
+            .Drop, EmitUnitModes { frame_pointer: fp_default },
+        )?
+        let (pl_exp, i_exp, _) = emit_build_direct_input_scanned_labeled_for(
+            move p_exp, .Release, "clang", cc, "", em_exp, 1u64, .None, false, Map.new(), false, false,
+            .Drop, EmitUnitModes { frame_pointer: fp_explicit },
+        )?
+
+        // Default bare-metal omits frame pointers across entry, rt, and fn shards; explicit non-leaf preserves them.
+        assert i_def.table.frame_pointer is .Omit && i_exp.table.frame_pointer is .NonLeaf
+        assert compiler.hash_hex(i_def.rt_unit.key, 64) != compiler.hash_hex(i_exp.rt_unit.key, 64)
+        let .Some(pend_def) = i_def.pending else { assert false; return }
+        let .Some(pend_exp) = i_exp.pending else { assert false; return }
+        assert pend_def.rt.frame_pointer is .Omit && pend_exp.rt.frame_pointer is .NonLeaf
+        assert compiler.unit_rt_ir(pend_def.rt)?.contains("\"frame-pointer\"=\"none\"")
+        assert compiler.unit_rt_ir(pend_exp.rt)?.contains("\"frame-pointer\"=\"non-leaf\"")
+        assert i_def.entry_unit.ir.contains("\"frame-pointer\"=\"none\"") && !i_def.entry_unit.ir.contains("\"frame-pointer\"=\"non-leaf\"")
+        assert i_exp.entry_unit.ir.contains("\"frame-pointer\"=\"non-leaf\"") && !i_exp.entry_unit.ir.contains("\"frame-pointer\"=\"none\"")
+
+        let wctx_def = emit_direct_worker_ctx_from_table(move i_def.table)?
+        let wctx_exp = emit_direct_worker_ctx_from_table(move i_exp.table)?
+        let saw_def = false
+        for spec in pl_def.shards {
+            if spec.kind is ShardKind.FnShard { bucket } {
+                let units: Vec<DirectFnUnit> = []
+                for m in spec.members {
+                    if i_def.fn_units.remove(m) is .Some(u) { units.push(u) }
+                }
+                let sh = emit_direct_run_bucket(wctx_def, DirectBucketJob { bucket, spec_digest: spec.spec_digest, units })?
+                assert sh.ir.contains("\"frame-pointer\"=\"none\"") && !sh.ir.contains("\"frame-pointer\"=\"non-leaf\"")
+                saw_def = true
+            }
+        }
+        let saw_exp = false
+        for spec in pl_exp.shards {
+            if spec.kind is ShardKind.FnShard { bucket } {
+                let units: Vec<DirectFnUnit> = []
+                for m in spec.members {
+                    if i_exp.fn_units.remove(m) is .Some(u) { units.push(u) }
+                }
+                let sh = emit_direct_run_bucket(wctx_exp, DirectBucketJob { bucket, spec_digest: spec.spec_digest, units })?
+                assert sh.ir.contains("\"frame-pointer\"=\"non-leaf\"") && !sh.ir.contains("\"frame-pointer\"=\"none\"")
+                saw_exp = true
+            }
+        }
+        assert saw_def && saw_exp
+
+        // emit_ir_export on bare metal preserves default frame-pointer=none across all emitted IR files.
+        let (base_ir, _, _, _) = spt_synth_bundle(1u64, 0u64, 0u64, 999u64, .Program, .Program, false)?
+        let p_ir = blood.query.ClosedBundle { target: thumb.clone(), ..base_ir }
+        let disk = blood.drive_core.mem_files()
+        let rep = emit_ir_export(mut disk, move p_ir, em, "spt.ns0.f_0", thumb, "out", NativeLinkSpec {})?
+        assert rep.shards > 0u64
+        let man = std.bytes.to_str(blood.drive_core.disk_read(mut disk, "out/MANIFEST.txt")?.view_of())?
+        let checked_ll: u64 = 0u64
+        let saw_fp_none: u64 = 0u64
+        for line in man.lines() {
+            let parts = line.split(" ")
+            if parts.len() == 3u64 && parts[0].ends_with(".ll") {
+                let txt = std.bytes.to_str(blood.drive_core.disk_read(mut disk, "out/${parts[0]}")?.view_of())?
+                assert !txt.contains("\"frame-pointer\"=\"non-leaf\"")
+                if txt.contains("attributes #0") {
+                    assert txt.contains("\"frame-pointer\"=\"none\"")
+                    saw_fp_none += 1u64
+                }
+                checked_ll += 1u64
+            }
+        }
+        assert checked_ll == rep.shards && saw_fp_none >= 3u64
+    }
+}

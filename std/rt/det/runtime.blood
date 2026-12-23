@@ -296,7 +296,7 @@ pub fn det_run_release_cells(parts_a: u64) {
     let state_align = rt_load_u64(parts_a, DET_PARTS_STATE_ALIGN)
     rt_store_u64(parts_a, DET_PARTS_STATE, 0u64)
     rt_store_u64(parts_a, DET_PARTS_RUN, 0u64)
-    let guarded = (state_a != 0u64 || run != 0u64) && std.os.target_os() != 3u8
+    let guarded = (state_a != 0u64 || run != 0u64) && std.os.target_os() < 3u8
         && std.rt.atomic_load_at<u32>(rt_root_addr<RtRoot>() + ROOT_GUARD_STATE, std.sync.Ordering.Acquire) == GUARD_STATE_READY
     if state_a != 0u64 {
         let base = if state_align <= CELL_DIRECT_ALIGN { state_a } else { rt_load_u64(state_a - CELL_BASE_WORD, 0u64) }
@@ -757,7 +757,7 @@ priv fn det_hook_addr() -> u64 {
 @cold
 @overflow(wrap)
 pub fn det_hook_run(op: u64, run: u64, a0: u64, a1: u64, a2: u64) -> u64 {
-    if std.os.target_os() == 3u8 || run == 0u64 { return 0u64 }
+    if std.os.target_os() >= 3u8 || run == 0u64 { return 0u64 }
     let tls: u64 = rt_tls_addr<RtTls>()
     let slot_a = rt_load_u64(tls, TLS_DET_SCHED)
     if slot_a == 0u64 { return 0u64 }

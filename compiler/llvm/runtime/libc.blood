@@ -81,7 +81,7 @@ pub fn target_lacks_c_symbol(t: LlvmTarget, symbol: str) -> bool {
     }
     if target_is_darwin(t) {
         is_linux_only(symbol)
-    } else if target_is_windows(t) || target_is_wasm(t) {
+    } else if target_is_windows(t) || target_is_wasm(t) || target_is_freestanding(t) {
         is_darwin_only(symbol) || is_linux_only(symbol)
     } else {
         is_darwin_only(symbol)
@@ -115,7 +115,7 @@ pub fn is_linux_only(symbol: str) -> bool {
 
 /// Target-aware C ABI integer extension attribute for an outgoing scalar `s` (arguments passed to
 /// foreign code and returns from `@export`/`@c_fn` or callbacks), projected from `TARGET_PROFILES`:
-/// Darwin, x86-64 System V (`X86_64Linux`), and WebAssembly (`Wasm32Unknown`, `Wasm32Wasi`) keep
+/// Darwin, x86-64 System V (`X86_64Linux`), Thumbv7em, and WebAssembly (`Wasm32Unknown`, `Wasm32Wasi`) keep
 /// `llvm_scalar_row(s).c_ext` (`signext`/`zeroext`); standard AAPCS64 (`Aarch64Linux`,
 /// `Aarch64Android`, `Aarch64Windows`) and Win64 (`X86_64Windows`) emit none.
 pub fn c_extension_for(t: LlvmTarget, s: BirScalar) -> str {
@@ -135,7 +135,7 @@ priv fn c_incoming_extension_for(t: LlvmTarget, s: BirScalar) -> str {
 
 /// Target-aware C ABI extension attribute for an outgoing `_Bool` (`i1`), projected from
 /// `TARGET_PROFILES`: standard AAPCS64 (`Aarch64Linux`, `Aarch64Android`, `Aarch64Windows`) emits
-/// plain `i1`; Darwin, x86-64 System V, Win64 (`X86_64Windows`), and WebAssembly emit `"zeroext"`.
+/// plain `i1`; Darwin, x86-64 System V, Win64 (`X86_64Windows`), Thumbv7em, and WebAssembly emit `"zeroext"`.
 pub fn c_bool_ext_for(t: LlvmTarget) -> str {
     match target_profile(t).c_bool_ext {
         CBoolExt.ZeroExt => "zeroext",

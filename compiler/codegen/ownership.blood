@@ -198,7 +198,7 @@ priv fn op_is_operand_barrier(op: BirOp) -> bool {
         | BirOp.RtStoreU8 { .. } | BirOp.RtStoreU64 { .. } | BirOp.RtMemcpy { .. } | BirOp.RtMemmove { .. }
         | BirOp.RtFree { .. } | BirOp.RtFreeGuarded { .. } | BirOp.RtAtomicStoreU64 { .. } | BirOp.RtAtomicAddI64 { .. }
         | BirOp.RtStateSet { .. } | BirOp.AtomicStore { .. } | BirOp.AtomicRmw { .. }
-        | BirOp.AtomicCmpXchg { .. } | BirOp.CellLoad { .. } | BirOp.CellStore { .. } | .VolatileLoad | .VolatileStore | BirOp.Park { .. } | BirOp.SwapPlaces { .. }
+        | BirOp.AtomicCmpXchg { .. } | BirOp.CellLoad { .. } | BirOp.CellStore { .. } | .VolatileLoad | .VolatileStore | .ArmSysOp | BirOp.Park { .. } | BirOp.SwapPlaces { .. }
         | .Fork
         | BirOp.BufIntoStr { .. } | BirOp.VolatileZero { .. } | BirOp.CryptoSha256Blocks { .. } | BirOp.CryptoAesCtrXor { .. } | BirOp.CryptoGhashBlocks { .. } | BirOp.CryptoSha512Blocks { .. } | BirOp.CryptoSha1Blocks { .. } => true,
     }

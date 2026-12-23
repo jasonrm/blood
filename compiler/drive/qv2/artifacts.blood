@@ -1015,7 +1015,7 @@ priv fn qv2_binary_archived(
     let eff_host_cache = leased_host_cache(host_cache, host_cache_access, objs_lease)
     let stage_out: Option<(str, blood.emit.PgoReport)> = if purpose is .Release && !blood.drive_core.link_is_embedded_library(kind) {
         try {
-            blood.emit.stage_ids_object(prog, kind, cc_path, dir, emitter, eff_host_cache, host_cache_access, sanitizer, knobs)?
+            blood.emit.stage_ids_object(prog, kind, cc_path, dir, emitter, eff_host_cache, host_cache_access, sanitizer, knobs, locate)?
         } catch {
             why => fail HostRefusal { text: blood.diag.render_fault(blood.emit.emit_fault_to_fault(why, root.name), .Compact) }
         }

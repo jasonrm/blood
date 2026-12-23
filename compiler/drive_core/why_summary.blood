@@ -1320,7 +1320,7 @@ priv fn windows_sdk_hint_for(target: Option<Target>, host_arch: Option<compiler.
         }
         .None => match host_arch {
             .Some(.Aarch64) => .Some(.Arm64)
-            .Some(.Wasm32) => .None
+            .Some(.Wasm32) | .Some(.Thumbv7em) => .None
             .Some(.X86_64) | .None => .Some(.X64)
         }
     }

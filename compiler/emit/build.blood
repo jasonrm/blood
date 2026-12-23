@@ -719,9 +719,9 @@ pub fn emit_with_sources_for_build_archived(
     move backing_objs: Option<str>, move std_archive: Option<StdArchiveRef>,
     trap: compiler.TrapMode = compiler.TrapMode.Blame,
 ) -> (DirectEmitResult, CcIdentity) needs { std.os.Libc, UnitSourceLoader } fails { EmitFault } {
+    let tgt = compiler.target_from_triple(prog.target)
+        ?? fail EmitFault.InvalidTarget { target: prog.target.clone() }
     if trap is compiler.TrapMode.Abort {
-        let tgt = compiler.target_from_triple(prog.target)
-            ?? fail EmitFault.InvalidTarget { target: prog.target.clone() }
         if compiler.trap_abort_refusal(prog.rt_mode, tgt) is .Some(reason) {
             fail EmitFault.BodyGap { item: "trap", reason }
         }
@@ -729,7 +729,7 @@ pub fn emit_with_sources_for_build_archived(
     if knobs.frame_pointer is .Some(fp) && compiler.frame_pointer_conflict_error(fp, sanitizer, locate) is .Some(reason) {
         fail EmitFault.BodyGap { item: "--frame-pointer", reason }
     }
-    let frame_pointer = knobs.frame_pointer ?? compiler.FramePointer.NonLeaf
+    let frame_pointer = compiler.resolve_frame_pointer(knobs.frame_pointer, tgt, locate)
     let t_probe = std.rt.monotonic_ns()
     let const_trap_none = prog.const_trap is blood.query.ConstTrap.None
     let (cc, clang_range) = cc_identity_for_compile(emit_cc_digest_for_build(cc_path, prog.target, purpose, kind, sanitizer, knobs)?)

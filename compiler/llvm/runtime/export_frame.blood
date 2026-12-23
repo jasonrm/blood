@@ -267,7 +267,7 @@ priv fn write_stack_cap_unwind_fn(mut out: str, name: str, param: str, by_stop: 
         "",
         "define internal void ${name}(${param}) cold noinline #0 {",
         "entry:",
-        "  %hp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_stack_cap_head)",
+        "%hp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_stack_cap_head)",
         "  %n0 = load ptr, ptr %hp, align ${pal}",
         "  %none0 = icmp eq ptr %n0, null",
         "  br i1 %none0, label %ret_fast, label %check0",
@@ -382,7 +382,7 @@ priv fn write_scope_unwind(mut out: str, link: str, target: LlvmTarget) {
         (unwind_budget_suspend_ir("cl_"), unwind_budget_restore_ir("cl_"))
     } else { ("", "") }
     let walk = std.text.join([
-        "  %sp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_active_scope)",
+        "%sp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_active_scope)",
         "  br label %next",
         "next:",
         "  %n = load ptr, ptr %sp, align $pal",
@@ -463,13 +463,13 @@ priv fn write_scope_unwind(mut out: str, link: str, target: LlvmTarget) {
 priv fn unwind_budget_suspend_ir(prefix: str) -> str {
     let sl = STEPS_LEFT_GLOBAL
     std.text.join([
-        "  %${prefix}slp = call ptr @llvm.threadlocal.address.p0(ptr @${sl})",
+        "%${prefix}slp = call ptr @llvm.threadlocal.address.p0(ptr @${sl})",
         "  %${prefix}sl_old = load i64, ptr %${prefix}slp, align 8",
         "  store i64 -1, ptr %${prefix}slp, align 8",
-        "  %${prefix}hdp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_heap_deadline)",
+        "%${prefix}hdp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_heap_deadline)",
         "  %${prefix}hd_old = load i64, ptr %${prefix}hdp, align 8",
         "  store i64 -1, ptr %${prefix}hdp, align 8",
-        "  %${prefix}cdp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_copy_deadline)",
+        "%${prefix}cdp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_copy_deadline)",
         "  %${prefix}cd_old = load i64, ptr %${prefix}cdp, align 8",
         "  store i64 -1, ptr %${prefix}cdp, align 8",
         "",
@@ -502,7 +502,7 @@ priv fn scope_unwind_cleanup_ir(call_pre: str, call_post: str) -> str {
     let max_steps = std.rt.UNWIND_CLEANUP_MAX_STEPS
     std.text.join([
         "cl_init:",
-        "  %cl_tp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)",
+        "%cl_tp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)",
         "  %cl_njl = getelementptr inbounds [64 x i64], ptr %cl_tp, i64 0, i64 ${njl_w}",
         "  store i64 0, ptr %cl_njl, align 8",
         "  %cl_njc = getelementptr inbounds [64 x i64], ptr %cl_tp, i64 0, i64 ${njc_w}",
@@ -625,7 +625,7 @@ priv fn write_mutex_unwind(mut out: str, link: str, target: LlvmTarget) {
             out.push(DECL_FUTEX_WAKE_BY_ADDRESS_ALL_LINE)
             out.push("\ndefine internal void @__blood_futex_wake_all(i64 %a) cold noinline #0 {\nentry:\n  %p = inttoptr i64 %a to ptr\n  call void @WakeByAddressAll(ptr %p)\n  ret void\n}\n\n")
         }
-        LlvmTarget.Wasm32Unknown | LlvmTarget.Wasm32Wasi => {
+        LlvmTarget.Wasm32Unknown | LlvmTarget.Wasm32Wasi | LlvmTarget.Thumbv7emNoneEabihf => {
             out.push("define internal void @__blood_futex_wake_all(i64 %a) cold noinline #0 {\nentry:\n  ret void\n}\n\n")
         }
         .Aarch64Linux | .Aarch64Android => push_futex_syscall_wake_all(mut out, target, "98")
@@ -646,7 +646,7 @@ priv fn write_mutex_unwind(mut out: str, link: str, target: LlvmTarget) {
     out.push(std.text.join([
         "define ${link}void @__blood_mutex_unwind(i64 %depth) cold noinline #0 {",
         "entry:",
-        "  %tp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)",
+        "%tp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)",
         "  %hw = getelementptr inbounds [64 x i64], ptr %tp, i64 0, i64 ${head_w}",
         "  %dw = getelementptr inbounds [64 x i64], ptr %tp, i64 0, i64 ${depth_w}",
         "  %zero = icmp eq i64 %depth, 0",

@@ -1,0 +1,109 @@
+/// Cortex-M4 signed halfword complex products.
+namespace compiler;
+
+@derive(Copy)
+pub struct ThumbComplex {
+    pub flat: u64,
+    pub x: u32,
+    pub y: u32,
+    pub c: u32,
+    pub s: u32,
+}
+
+priv fn thumb_product(m: BirModule, ops: Vec<BirOp>, at: u64, result: u32) -> bool {
+    ops[at] is BirOp.Binary { op, operand_ty, dst, lhs, rhs }
+        && op is BirBinOp.IntMulWrap | BirBinOp.IntMulNoWrap
+        && scalar_of(m, operand_ty) is BirScalar.I32 && dst == result
+        && ops[at-2] is BirOp.LoadPlace { dst: a, .. } && a == lhs
+        && ops[at-1] is BirOp.LoadPlace { dst: b, .. } && b == rhs && a != b
+}
+
+/// Match both components together so the lane packing pays for itself.
+/// Require a straight line of whole local reads and one disjoint result store.
+priv fn thumb_complex_pair(m: BirModule, ops: Vec<BirOp>, at: u64, narrow: buf<u64>, epoch: u64) -> Option<ThumbComplex> {
+    if ops[at] is BirOp.Binary { dst, op, operand_ty, lhs, rhs }
+        && op is BirBinOp.IntSubWrap | BirBinOp.IntSubNoWrap
+        && scalar_of(m, operand_ty) is BirScalar.I32
+        && ops[at+1] is BirOp.StorePlace { place, src } && src == dst
+        && ops[at+8] is BirOp.Binary { op: add, operand_ty: ty, lhs: l, rhs: r, .. }
+        && add is BirBinOp.IntAddWrap | BirBinOp.IntAddNoWrap && ty == operand_ty
+        && thumb_product(m, ops, at-4, lhs) && thumb_product(m, ops, at-1, rhs)
+        && thumb_product(m, ops, at+4, l) && thumb_product(m, ops, at+7, r) {
+        let regs = std.buf.filled<u32>(4, 0)
+        for i in 0u64..4u64 {
+            let first = at - [6u64, 3, 5, 2][i]
+            let second = at + [2u64, 5, 6, 3][i]
+            if ops[first] is BirOp.LoadPlace { dst: reg, place: a }
+                && ops[second] is BirOp.LoadPlace { place: b, .. }
+                && a.projections.len() == 0 && b.projections.len() == 0
+                && a.root == b.root && a.root != place.root
+                && narrow[a.root.to_u64()] == epoch {
+                regs.set(i, reg)
+            } else { return .None }
+        }
+        return .Some(ThumbComplex { flat: at, x: regs[0], y: regs[1], c: regs[2], s: regs[3] })
+    }
+    .None
+}
+
+/// Only nonescaping locals with whole reads and writes qualify. A staged
+/// array fill between two coefficients cannot invalidate an unrelated lane.
+/// Each block starts without facts, and every store replaces its slot's fact.
+priv fn plan_thumb_complex(f: BirFunction, m: BirModule, ops: Vec<BirOp>) -> Vec<ThumbComplex> {
+    let candidate = for i in 0u64..ops.len() {
+        if i >= 14 && ops[i] is BirOp.Binary { op: BirBinOp.IntAddWrap | BirBinOp.IntAddNoWrap, .. }
+            && ops[i-8] is BirOp.Binary { op: BirBinOp.IntSubWrap | BirBinOp.IntSubNoWrap, .. } { break true }
+    } else { false }
+    if !candidate { return [] }
+    let sites: Vec<ThumbComplex> = []
+    let plain = plain_scalar_slots(f, ops)
+    let narrow = std.buf.filled<u64>(f.slots.len(), 0)
+    let start = 0u64
+    for block in f.blocks {
+        let end = start + block.insts.len()
+        let epoch = start + 1
+        for at in start..end {
+            if ops[at] is BirOp.StorePlace { place, src } && plain.get(place.root.to_u64()) {
+                let signed = at > start && idiom_store_own_ok(block.insts[at-start], place, src)
+                    && ops[at-1] is BirOp.Cast { dst, kind: BirCastKind.IntExtendSigned, src_ty, dst_ty, .. }
+                    && src == dst && scalar_of(m, src_ty) is BirScalar.I16 && scalar_of(m, dst_ty) is BirScalar.I32
+                narrow.set(place.root.to_u64(), if signed { epoch } else { 0u64 })
+            }
+            if at >= start + 14 && ops[at] is BirOp.Binary { op: BirBinOp.IntAddWrap | BirBinOp.IntAddNoWrap, .. }
+                && thumb_complex_pair(m, ops, at-8, narrow, epoch) is .Some(pair) {
+                sites.push(pair)
+            }
+        }
+        start = end
+    }
+    sites
+}
+
+priv fn thumb_pack(mut out: str, fe: FnEmitter, name: str, lo: u32, hi: u32) {
+    inst_ir2(mut out, fe, "  ~0_lo = and i32 ~1, 65535", name, reg_ssa(fe, lo))
+    inst_ir2(mut out, fe, "  ~0_hi = shl i32 ~1, 16", name, reg_ssa(fe, hi))
+    inst_ir1(mut out, fe, "  ~0 = or i32 ~0_lo, ~0_hi", name)
+}
+
+priv fn emit_thumb_complex(mut out: str, fe: FnEmitter, sites: Vec<ThumbComplex>, at: u64, dst: u32) -> bool {
+    let lo = 0u64
+    let hi = sites.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let pair = sites[mid]
+        if at < pair.flat { hi = mid; continue }
+        if at > pair.flat + 8 { lo = mid + 1; continue }
+        if at != pair.flat && at != pair.flat + 8 { return false }
+        let xy = ir_id("%xy_", pair.flat)
+        let cs = ir_id("%cs_", pair.flat)
+        if at == pair.flat {
+            thumb_pack(mut out, fe, xy, pair.x, pair.y)
+            thumb_pack(mut out, fe, cs, pair.c, pair.s)
+            inst_ir3(mut out, fe, "  ~0 = call i32 @llvm.arm.smusd(i32 ~1, i32 ~2)", reg_ssa(fe, dst), xy, cs)
+        } else {
+            inst_ir3(mut out, fe, "  ~0 = call i32 @llvm.arm.smuadx(i32 ~1, i32 ~2)", reg_ssa(fe, dst), xy, cs)
+        }
+        return true
+    }
+    false
+}

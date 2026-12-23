@@ -152,7 +152,7 @@ priv fn note_inst_flags(inst: compiler.BirInst, mut flags: FnFlags) {
         | compiler.BirOp.TargetOs { .. } | compiler.BirOp.Crc32Ieee { .. }
         | compiler.BirOp.AtomicAddr { .. } | compiler.BirOp.RtCellAddr { .. }
         | compiler.BirOp.RtSlicePtr { .. } | compiler.BirOp.CellLoad { .. }
-        | .VolatileLoad | .VolatileStore | .Fork => ()
+        | .VolatileLoad | .VolatileStore | .ArmSysOp | .Fork => ()
     }
 }
 

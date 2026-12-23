@@ -4,7 +4,7 @@ namespace compiler;
 
 @derive(Copy, Eq)
 pub enum NativeOpGap {
-    ArenaRestore, ArenaSave, BitcastWidth, BufStrView, CellRuntime, Crc32Ieee, CryptoAesCtrXor, CryptoGhashBlocks, CryptoSha1Blocks, CryptoSha512Blocks, FloatBinary, FloatCast, FloatSwitch,
+    ArenaRestore, ArenaSave, ArmSysOp, BitcastWidth, BufStrView, CellRuntime, Crc32Ieee, CryptoAesCtrXor, CryptoGhashBlocks, CryptoSha1Blocks, CryptoSha512Blocks, FloatBinary, FloatCast, FloatSwitch,
     FloatToIntCast, Fork, HostIo, IntBinary, IntCast, IntClmul, CompressBits, ExpandBits, Crc32cRawU64,
     IntFloatNeg, IntToFloatCast, MonotonicNs, NoTlsProvider,
     PerfCounter, QuoteDef, RecursiveFieldRuntime, RtFreeGuarded, RtTrap, SiteHere, StrConcat, StrFromChar,
@@ -73,6 +73,7 @@ pub fn NativeOpGap.text(r: NativeOpGap) -> str {
     match r {
         .ArenaRestore => "ArenaRestore"
         .ArenaSave => "ArenaSave"
+        .ArmSysOp => "ArmSysOp"
         .BitcastWidth => "bitcast width"
         .BufPushWithinCap => "BufPushWithinCap"
         .BufStrView => "BufStrView needs ownership and runtime"
@@ -263,6 +264,7 @@ pub fn NativeGap.text(g: NativeGap, on: LlvmTarget) -> str {
         .X86_64 => "x64"
         .Aarch64 => "arm64"
         .Wasm32 => "wasm32"
+        .Thumbv7em => "thumbv7em"
     }
     match g {
         .Layout(ty) => "$prefix: type $ty has no native layout"

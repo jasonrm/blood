@@ -95,11 +95,13 @@ pub struct TargetOsWord {
 }
 
 /// The OS words `@target(os = ..)` accepts, in printed order.
-pub const TARGET_OS_WORDS: [TargetOsWord; 4] = [
+pub const TARGET_OS_WORDS: [TargetOsWord; 5] = [
     TargetOsWord { os: std.os.Os.Linux, word: "linux", bit: 1u16 },
     TargetOsWord { os: std.os.Os.MacOs, word: "macos", bit: 2u16 },
     TargetOsWord { os: std.os.Os.Windows, word: "windows", bit: 4u16 },
     TargetOsWord { os: std.os.Os.Wasm, word: "wasm", bit: 8u16 },
+    // compat: expires: 2027-01-22 (#2044) delete once seed.json pins std.os.Os with None
+    TargetOsWord { os: std.os.Os.Wasm, word: "none", bit: 16u16 },
 ]
 
 /// The all-OS sentinel for `target_mask` (unrestricted by `@target`).
@@ -107,7 +109,7 @@ pub const TARGET_OS_ALL: u16 = 0xffffu16
 
 /// The largest written `@target` mask: the OR of every named OS bit.
 pub const TARGET_OS_MASK: u16 = TARGET_OS_WORDS[0].bit | TARGET_OS_WORDS[1].bit
-    | TARGET_OS_WORDS[2].bit | TARGET_OS_WORDS[3].bit
+    | TARGET_OS_WORDS[2].bit | TARGET_OS_WORDS[3].bit | TARGET_OS_WORDS[4].bit
 
 pub struct DefOpSig {
     name: str
@@ -572,9 +574,9 @@ pub fn test_skip_reason_ok(reason: str) -> bool {
     reason.trim().len() > 0u64
 }
 
-/// The `TARGET_OS_WORDS` bit for a 0..3 OS tag (`0`=linux, `1`=macos, `2`=windows, `3`=wasm).
+/// The `TARGET_OS_WORDS` bit for a 0..4 OS tag (`0`=linux, `1`=macos, `2`=windows, `3`=wasm, `4`=none).
 pub fn target_os_bit(os_tag: u8) -> u16 {
-    if os_tag < 4u8 { 1u16 << os_tag.to_u16() } else { 0u16 }
+    if os_tag < 5u8 { 1u16 << os_tag.to_u16() } else { 0u16 }
 }
 
 /// Nominal variants carry their 16-byte origin; a structural kind cannot accidentally acquire one.

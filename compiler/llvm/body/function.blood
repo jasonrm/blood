@@ -305,6 +305,13 @@ priv fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule, tre_mode: T
         c, m, mut e.memo.abi, ops, blocks, run.state.frame, homes.lifetimes, cscan.bits,
         steps, e.bounds, loop_idioms, has_union_fn_caps,
     )
+    let thumb_complex: Vec<ThumbComplex> = if target_profile(c.target).arch is TargetArch.Thumbv7em && steps is StepCount.Off {
+        plan_thumb_complex(f, m, ops)
+    } else { [] }
+    if thumb_complex.len() > 0 {
+        run.state.traps.sites.push(c_decl("llvm.arm.smusd", "declare i32 @llvm.arm.smusd(i32, i32)"))
+        run.state.traps.sites.push(c_decl("llvm.arm.smuadx", "declare i32 @llvm.arm.smuadx(i32, i32)"))
+    }
     // Skip scoped noalias when TRE is active to preserve mutual exclusion and keep
     // `prepare_function` and `emit_function_blocks` agreeing on `tre.active`.
     let tri = if !tre.active
@@ -342,6 +349,7 @@ priv fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule, tre_mode: T
         nowrap_adds: cscan.bits,
         nofull_pushes,
         wide_muls,
+        thumb_complex,
         loop_idioms,
         buf_pushes: homes.buf_pushes,
         cow_hoists,
@@ -897,6 +905,8 @@ priv fn is_pure_scalar_binary(bo: BirBinOp) -> bool {
 /// One op the ownership plan left to the core emitters: every op borrows the emitter beside the
 /// function's read-only facts (`run.ctx`, `run.ops`, `run.scan`), so calls borrow `args` in place.
 pub fn push_walk_op(mut e: Emit, mut run: FnEmit, m: BirModule, at: u64) fails { BodyGap } {
+    if run.flow.thumb_complex.len() > 0 && run.ops[at] is BirOp.Binary { dst, .. }
+        && emit_thumb_complex(mut e.out, run.state, run.flow.thumb_complex, at, dst) { return }
     match run.ops[at] {
         BirOp.Call { dst, callee, args } => push_direct_call(mut e, mut run.state, run.ctx, m, dst, callee, args)?
         BirOp.CallFn { dst, callee, args } => push_call_fn(mut e, mut run.state, run.ctx, m, dst, callee, args)?

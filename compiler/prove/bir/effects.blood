@@ -1253,7 +1253,7 @@ priv fn vb_op_bails_slot_isolation(op: compiler.BirOp) -> bool {
         | compiler.BirOp.RtSliceFromParts | compiler.BirOp.RtFree | compiler.BirOp.RtBufFromParts | compiler.BirOp.RtFreeGuarded
         | compiler.BirOp.RtStrFromParts | compiler.BirOp.CellLoad | compiler.BirOp.RtStateSet
         | .Fork
-        | compiler.BirOp.RtAtomicLoadU64 | compiler.BirOp.Park | .VolatileLoad | .VolatileStore => true
+        | compiler.BirOp.RtAtomicLoadU64 | compiler.BirOp.Park | .VolatileLoad | .VolatileStore | .ArmSysOp => true
         compiler.BirOp.AtomicLoad { target: compiler.AtomTarget.Place { .. }, .. }
         | compiler.BirOp.AtomicStore { target: compiler.AtomTarget.Place { .. }, .. }
         | compiler.BirOp.AtomicRmw { target: compiler.AtomTarget.Place { .. }, .. }
