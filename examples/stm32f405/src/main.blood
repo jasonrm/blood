@@ -1,0 +1,87 @@
+/// STM32F405VGTx reference firmware entry point wiring `LiveMmio`, `LiveCortexM`,
+/// two cooperative tasks (LED heartbeat + UART status tick), and the `WFI` executor loop.
+namespace stm32f405
+
+/// Runtime state carried by the two cooperative firmware tasks without heap allocation.
+@derive(Copy)
+pub struct AppState {
+    led_on: bool = false
+    uart_count: u8 = 0
+}
+
+/// Run one dispatch pass over all tasks currently marked ready in `ready`.
+@budget(max_heap_allocs: 0)
+pub fn step_tasks(
+    mut ex: Executor,
+    mut app: AppState,
+    led: PinOut,
+    uart: UartTx,
+    ready: u32,
+) needs { std.hw.Mmio } {
+    if (ready & (1u32 << TASK_LED)) != 0 {
+        if app.led_on {
+            pin_clear(led)
+            app.led_on = false
+        } else {
+            pin_set(led)
+            app.led_on = true
+        }
+        ex.schedule_after(TASK_LED, LED_PERIOD_MS)
+    }
+    if (ready & (1u32 << TASK_UART)) != 0 {
+        let digit: u8 = '0' + (app.uart_count % 10)
+        usart_write_byte(uart, digit)
+        usart_write_byte(uart, '\n')
+        app.uart_count = (app.uart_count + 1) % 10
+        ex.schedule_after(TASK_UART, UART_PERIOD_MS)
+    }
+}
+
+/// Run the cooperative `WFI` loop for up to `max_cycles` iterations (or indefinitely on
+/// hardware when `max_cycles == 0`).
+@budget(max_heap_allocs: 0)
+pub fn run_executor(
+    mut ex: Executor,
+    mut app: AppState,
+    led: PinOut,
+    uart: UartTx,
+    interval_ms: u32,
+    max_cycles: u32,
+) needs { std.hw.Mmio, std.hw.CortexM } {
+    loop (cycles: u32 = 0) {
+        if max_cycles != 0 && cycles >= max_cycles { break }
+        let ready = ex.next_ready(interval_ms)
+        if ready != 0 {
+            step_tasks(mut ex, mut app, led, uart, ready)
+        }
+        continue(if max_cycles == 0 { 0u32 } else { cycles + 1 })
+    }
+}
+
+/// Keep the reset entry in the executable's reachable set.
+pub fn main() -> u8 {
+    reset_handler()
+    0u8
+}
+
+/// Configure peripherals, wake both tasks, and enter the cooperative executor loop.
+priv fn run_firmware() -> u8 needs { std.hw.Mmio, std.hw.CortexM } {
+    rcc_enable_gpio(.A)
+    rcc_enable_gpio(.C)
+
+    let led = configure_pin_output(.C, 13)
+    let uart = usart2_init(USART2_BRR_115200_16MHZ)
+    let interval = tick_interval_ms(LED_PERIOD_MS, UART_PERIOD_MS)
+    systick_init(interval * CYCLES_PER_MS - 1)
+
+    let ex = Executor.new()
+    let app = AppState {}
+    ex.wake_task(TASK_LED)
+    ex.wake_task(TASK_UART)
+
+    run_executor(mut ex, mut app, led, uart, interval, 0)
+
+    pin_release(move led)
+    uart_release(move uart)
+    0u8
+}

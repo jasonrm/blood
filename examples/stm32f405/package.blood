@@ -1,0 +1,25 @@
+/// STM32F405VGTx bare-metal reference firmware (Cortex-M4F, Thumb-2, hard-float).
+Package {
+    name: "stm32f405"
+    src: "src"
+    entry: "stm32f405.main"
+    ffi: Ffi {
+        symbols: [
+            "Reset_Handler",
+            "HardFault_Handler",
+            "Default_Handler",
+            "stm32f405_boot",
+            "_siccmram",
+            "_sccmram",
+            "_eccmram",
+            "_sidata",
+            "_sdata",
+            "_edata",
+            "_sbss",
+            "_ebss",
+        ]
+        none: Link {
+            ld_flags: ["-Tmemory.x", "--entry=Reset_Handler"]
+        }
+    }
+}

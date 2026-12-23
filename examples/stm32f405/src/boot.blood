@@ -1,0 +1,94 @@
+/// STM32F405 startup. The linker lays out the core vectors in memory.x.
+namespace stm32f405
+
+/// Linker-defined section boundary symbols from `memory.x`.
+@target(os = "none")
+extern service LinkerSyms {
+    @c_symbol("_sidata") fn sidata() -> std.ffi.Ptr<u32>
+    @c_symbol("_sdata") fn sdata() -> std.ffi.MutPtr<u32>
+    @c_symbol("_edata") fn edata() -> std.ffi.MutPtr<u32>
+    @c_symbol("_sbss") fn sbss() -> std.ffi.MutPtr<u32>
+    @c_symbol("_ebss") fn ebss() -> std.ffi.MutPtr<u32>
+    @c_symbol("_siccmram") fn siccmram() -> std.ffi.Ptr<u32>
+    @c_symbol("_sccmram") fn sccmram() -> std.ffi.MutPtr<u32>
+    @c_symbol("_eccmram") fn eccmram() -> std.ffi.MutPtr<u32>
+}
+
+/// memory.x bounds these word-aligned ranges within flash, SRAM and CCMRAM.
+/// Use volatile word transfers so startup needs no runtime or initialized globals.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn copy_section(src: u32, dst: u32, end_addr: u32) needs { std.hw.Mmio } {
+    loop (from_addr: u32 = src, to_addr: u32 = dst) {
+        if to_addr >= end_addr { break }
+        std.hw.Mmio.write_u32(to_addr, std.hw.Mmio.read_u32(from_addr))
+        continue(from_addr + 4, to_addr + 4)
+    }
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn clear_section(dst: u32, end_addr: u32) needs { std.hw.Mmio } {
+    let addr = dst
+    while addr < end_addr {
+        std.hw.Mmio.write_u32(addr, 0)
+        addr += 4
+    }
+}
+
+/// Initialize RAM and any user sections placed in CCMRAM before dispatch.
+pub fn init_static_memory() needs { LinkerSyms, std.hw.Mmio } {
+    copy_section(
+        LinkerSyms.sidata().raw().to_u32(),
+        LinkerSyms.sdata().raw().to_u32(),
+        LinkerSyms.edata().raw().to_u32(),
+    )
+    copy_section(
+        LinkerSyms.siccmram().raw().to_u32(),
+        LinkerSyms.sccmram().raw().to_u32(),
+        LinkerSyms.eccmram().raw().to_u32(),
+    )
+    clear_section(LinkerSyms.sbss().raw().to_u32(), LinkerSyms.ebss().raw().to_u32())
+}
+
+/// The hardware entry must not touch runtime globals before SRAM initialization.
+/// A direct Blood call skips the boot root's framed C wrapper.
+@target(os = "none")
+@c_fn("Reset_Handler", signal_safe: true)
+pub fn reset_handler() {
+    reset_boot()
+    default_handler()
+}
+
+/// A needs-free FFI root can wire linker symbols and raw memory access.
+@target(os = "none")
+@c_fn("stm32f405_boot")
+pub fn reset_boot() {
+    provide { std.hw.LiveMmio, std.hw.LiveCortexM, LinkerSyms } {
+        enable_fpu()
+        init_static_memory()
+        let _ = run_firmware()
+    }
+}
+
+/// Halt on a fault or unexpected return from the executor.
+@target(os = "none")
+@c_fn("HardFault_Handler", signal_safe: true)
+pub fn hard_fault_handler() {
+    loop {
+        if false { break }
+    }
+}
+
+@target(os = "none")
+@c_fn("Default_Handler", signal_safe: true)
+pub fn default_handler() {
+    if !systick_exception() { hard_fault_handler() }
+}
+
+/// Exception entry wakes WFI. Leave COUNTFLAG for the foreground.
+priv fn systick_exception() -> bool {
+    provide { std.hw.LiveMmio } {
+        is_systick()
+    }
+}

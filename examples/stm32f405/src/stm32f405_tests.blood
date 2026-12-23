@@ -1,0 +1,307 @@
+/// Pure host unit tests for STM32F405VGTx drivers and the zero-heap cooperative executor,
+/// backed by zero-allocation fake `std.hw.Mmio` and `std.hw.CortexM` layers so `@budget(max_heap_allocs: 0)`
+/// is enforced end-to-end.
+namespace stm32f405
+
+priv struct FakeBus {
+    reg_addrs: [u32; 16] = [0; 16]
+    reg_vals: [u32; 16] = [0; 16]
+    reg_len: u64 = 0
+    write_addrs: [u32; 16] = [0; 16]
+    write_vals: [u32; 16] = [0; 16]
+    write_len: u64 = 0
+}
+
+priv fn fake_bus_find(b: FakeBus, addr: u32) -> Option<u64> {
+    for i in 0..b.reg_len {
+        if b.reg_addrs[i] == addr { return Option.Some(i) }
+    }
+    Option.None
+}
+
+priv fn fake_bus_set(mut b: FakeBus, addr: u32, val: u32) {
+    match fake_bus_find(b, addr) {
+        Option.Some(i) => b.reg_vals[i] = val
+        Option.None => if b.reg_len < 16 {
+            b.reg_addrs[b.reg_len] = addr
+            b.reg_vals[b.reg_len] = val
+            b.reg_len += 1
+        }
+    }
+}
+
+priv fn fake_bus_record_write(mut b: FakeBus, addr: u32, val: u32) {
+    fake_bus_set(mut b, addr, val)
+    if b.write_len < 16 {
+        b.write_addrs[b.write_len] = addr
+        b.write_vals[b.write_len] = val
+        b.write_len += 1
+    }
+}
+
+priv fn fake_bus_get(b: FakeBus, addr: u32) -> u32 {
+    match fake_bus_find(b, addr) {
+        Option.Some(i) => b.reg_vals[i]
+        Option.None => 0u32
+    }
+}
+
+@derive(Copy)
+priv struct FakeCore {
+    ops: [u8; 16] = [0; 16]
+    op_len: u64 = 0
+    primask: u32 = 0
+}
+
+priv fn fake_core_push(mut c: FakeCore, code: u8) {
+    if c.op_len < 16 {
+        c.ops[c.op_len] = code
+        c.op_len += 1
+    }
+}
+
+priv const OP_WFE: u8 = 1
+priv const OP_WFI: u8 = 2
+priv const OP_SEV: u8 = 3
+priv const OP_DMB: u8 = 4
+priv const OP_DSB: u8 = 5
+priv const OP_ISB: u8 = 6
+priv const OP_BKPT: u8 = 7
+priv const OP_PRIMASK_DISABLE: u8 = 8
+priv const OP_PRIMASK_RESTORE: u8 = 9
+priv const OP_CPSIE: u8 = 10
+priv const OP_CPSID: u8 = 11
+
+priv shareable service FakeBusLog {
+    fn preset(addr: u32, val: u32);
+    fn read_reg(addr: u32) -> u32;
+    fn write_count() -> u64;
+    fn write_at(i: u64) -> (u32, u32);
+}
+
+priv shareable service FakeCoreLog {
+    fn op_count() -> u64;
+    fn op_at(i: u64) -> u8;
+}
+
+priv layer FakeMmio: std.hw.Mmio, FakeBusLog {
+    let bus: Shared<Mutex<FakeBus>> = Shared.new_mutex(FakeBus {})
+    fn read_u8(addr: u32) -> u8 {
+        bus.with_mutex { mut b => fake_bus_get(b, addr).to_u8() }
+    }
+    fn read_u16(addr: u32) -> u16 {
+        bus.with_mutex { mut b => fake_bus_get(b, addr).to_u16() }
+    }
+    fn read_u32(addr: u32) -> u32 {
+        bus.with_mutex { mut b => fake_bus_get(b, addr) }
+    }
+    fn write_u8(addr: u32, val: u8) {
+        bus.with_mutex { mut b => fake_bus_record_write(mut b, addr, val.to_u32()) }
+    }
+    fn write_u16(addr: u32, val: u16) {
+        bus.with_mutex { mut b => fake_bus_record_write(mut b, addr, val.to_u32()) }
+    }
+    fn write_u32(addr: u32, val: u32) {
+        bus.with_mutex { mut b => fake_bus_record_write(mut b, addr, val) }
+    }
+    fn preset(addr: u32, val: u32) {
+        bus.with_mutex { mut b => fake_bus_set(mut b, addr, val) }
+    }
+    fn read_reg(addr: u32) -> u32 {
+        bus.with_mutex { mut b => fake_bus_get(b, addr) }
+    }
+    fn write_count() -> u64 {
+        bus.with_mutex { mut b => b.write_len }
+    }
+    fn write_at(i: u64) -> (u32, u32) {
+        bus.with_mutex { mut b => (b.write_addrs[i], b.write_vals[i]) }
+    }
+}
+
+priv layer FakeCortexM: std.hw.CortexM, FakeCoreLog {
+    let core: Shared<Mutex<FakeCore>> = Shared.new_mutex(FakeCore {})
+    fn wfe() { core.with_mutex { mut c => fake_core_push(mut c, OP_WFE) } }
+    fn wfi() { core.with_mutex { mut c => fake_core_push(mut c, OP_WFI) } }
+    fn sev() { core.with_mutex { mut c => fake_core_push(mut c, OP_SEV) } }
+    fn dmb() { core.with_mutex { mut c => fake_core_push(mut c, OP_DMB) } }
+    fn dsb() { core.with_mutex { mut c => fake_core_push(mut c, OP_DSB) } }
+    fn isb() { core.with_mutex { mut c => fake_core_push(mut c, OP_ISB) } }
+    fn bkpt() { core.with_mutex { mut c => fake_core_push(mut c, OP_BKPT) } }
+    fn primask_disable() -> u32 {
+        core.with_mutex { mut c =>
+            let prev = c.primask
+            c.primask = 1
+            fake_core_push(mut c, OP_PRIMASK_DISABLE)
+            prev
+        }
+    }
+    fn primask_restore(prev: u32) {
+        core.with_mutex { mut c =>
+            c.primask = prev
+            fake_core_push(mut c, OP_PRIMASK_RESTORE)
+        }
+    }
+    fn cpsie() { core.with_mutex { mut c => c.primask = 0; fake_core_push(mut c, OP_CPSIE) } }
+    fn cpsid() { core.with_mutex { mut c => c.primask = 1; fake_core_push(mut c, OP_CPSID) } }
+    fn op_count() -> u64 {
+        core.with_mutex { mut c => c.op_len }
+    }
+    fn op_at(i: u64) -> u8 {
+        core.with_mutex { mut c => c.ops[i] }
+    }
+}
+
+test "enable_fpu sets SCB.CPACR CP10/CP11 then emits DSB and ISB" {
+    provide { FakeMmio, FakeCortexM } {
+        enable_fpu()
+        assert FakeBusLog.read_reg(SCB_CPACR) == CPACR_FPU_FULL
+        assert FakeBusLog.write_count() == 1
+        assert FakeBusLog.write_at(0) == (SCB_CPACR, CPACR_FPU_FULL)
+        assert FakeCoreLog.op_count() == 2
+        assert FakeCoreLog.op_at(0) == OP_DSB
+        assert FakeCoreLog.op_at(1) == OP_ISB
+    }
+}
+
+test "RCC clock gating and GPIO MODER/BSRR writes match STM32F405 map" {
+    provide { FakeMmio, FakeCortexM } {
+        rcc_enable_gpio(.A)
+        rcc_enable_gpio(.C)
+        let led = configure_pin_output(.C, 13)
+        pin_set(led)
+        pin_clear(led)
+        pin_release(move led)
+        let expected_ahb1 = RCC_AHB1ENR_GPIOAEN | RCC_AHB1ENR_GPIOCEN
+        assert FakeBusLog.read_reg(RCC_BASE + RCC_AHB1ENR_OFF) == expected_ahb1
+        assert FakeBusLog.read_reg(GPIOC_BASE + GPIO_MODER_OFF) == (0b01u32 << 26)
+        assert FakeBusLog.write_count() == 5
+        assert FakeBusLog.write_at(3) == (GPIOC_BASE + GPIO_BSRR_OFF, 1u32 << 13)
+        assert FakeBusLog.write_at(4) == (GPIOC_BASE + GPIO_BSRR_OFF, 1u32 << 29)
+    }
+}
+
+test "only SysTick returns through the shared exception vector" {
+    provide { FakeMmio, FakeCortexM } {
+        FakeBusLog.preset(SCB_ICSR, 3u32)
+        assert !is_systick()
+        FakeBusLog.preset(SCB_ICSR, 0x0400_000Fu32)
+        assert is_systick()
+    }
+}
+
+test "systick_init programs RVR, clears CVR, and enables CSR" {
+    provide { FakeMmio, FakeCortexM } {
+        systick_init(7_999_999u32)
+        assert FakeBusLog.write_count() == 3
+        assert FakeBusLog.write_at(0) == (SYSTICK_BASE + SYSTICK_RVR_OFF, 7_999_999u32)
+        assert FakeBusLog.write_at(1) == (SYSTICK_BASE + SYSTICK_CVR_OFF, 0u32)
+        assert FakeBusLog.write_at(2) == (SYSTICK_BASE + SYSTICK_CSR_OFF, SYSTICK_CSR_ENABLE | SYSTICK_CSR_TICKINT | SYSTICK_CSR_CLKSOURCE)
+    }
+}
+
+test "usart_write_byte polls TXE before writing DR" {
+    provide { FakeMmio, FakeCortexM } {
+        FakeBusLog.preset(USART2_BASE + USART_SR_OFF, USART_SR_TXE)
+        let uart = usart2_init(USART2_BRR_115200_16MHZ)
+        usart_write_byte(uart, 'A')
+        uart_release(move uart)
+        assert FakeBusLog.read_reg(RCC_BASE + RCC_APB1ENR_OFF) == RCC_APB1ENR_USART2EN
+        assert FakeBusLog.read_reg(USART2_BASE + USART_BRR_OFF) == USART2_BRR_115200_16MHZ
+        assert FakeBusLog.read_reg(USART2_BASE + USART_CR1_OFF) == (USART_CR1_UE | USART_CR1_TE)
+        assert FakeBusLog.read_reg(USART2_BASE + USART_DR_OFF) == 65u32
+    }
+}
+
+test "SysTick interval is the largest representable divisor of both periods" {
+    assert tick_interval_ms(LED_PERIOD_MS, UART_PERIOD_MS) == 500
+    for a in [1u32, 7, 250, 500, 999, 1048, 1049, 1500, 2096, 3000, 65535] {
+        for b in [1u32, 500, 750, 1000, 1048, 1049, 2096, 3000, 65535] {
+            let best = 0u32
+            for ms in 1..1049 {
+                let d = ms.to_u32()
+                if a % d == 0 && b % d == 0 { best = d }
+            }
+            assert tick_interval_ms(a, b) == best
+        }
+    }
+}
+
+test "idle masks interrupts across WFI and skips sleep for work or a tick" {
+    provide { FakeMmio, FakeCortexM } {
+        let ex = Executor.new()
+        assert ex.next_ready(500) == 0
+        assert FakeCoreLog.op_at(0) == OP_PRIMASK_DISABLE
+        assert FakeCoreLog.op_at(1) == OP_DSB
+        assert FakeCoreLog.op_at(2) == OP_WFI
+        assert FakeCoreLog.op_at(3) == OP_PRIMASK_RESTORE
+        ex.wake_task(7)
+        ex.wake_task(7)
+        assert ex.next_ready(500) == 128
+        ex.schedule_after(TASK_LED, 500)
+        ex.wake_task(TASK_UART)
+        FakeBusLog.preset(SYSTICK_BASE, SYSTICK_COUNTFLAG)
+        assert ex.next_ready(500) == 3
+        assert FakeCoreLog.op_count() == 8
+    }
+}
+
+test "all timer subsets fire once across wrap including simultaneous deadlines and rearming" {
+    for mask in 0..256 {
+        let ex = Executor.new()
+        assert ex.advance(0x7FFF_FFFF) == 0
+        assert ex.advance(0x7FFF_FFFF) == 0
+        for i in 0..8 {
+            let id = i.to_u32()
+            if (mask.to_u32() & (1u32 << id)) != 0 {
+                ex.schedule_after(id, 1)
+                ex.schedule_after(id, 4)
+            }
+        }
+        assert ex.advance(3) == 0
+        assert ex.advance(1) == mask.to_u32()
+        assert ex.advance(1) == 0
+    }
+}
+
+test "coarse clock matches millisecond dispatch across a full UART digit cycle" {
+    provide { FakeMmio, FakeCortexM } {
+        FakeBusLog.preset(USART2_BASE + USART_SR_OFF, USART_SR_TXE)
+        let uart = usart2_init(USART2_BRR_115200_16MHZ)
+        let led = configure_pin_output(.C, 13)
+        let ex = Executor.new()
+        let app = AppState {}
+        ex.wake_task(TASK_LED)
+        ex.wake_task(TASK_UART)
+        let interval = tick_interval_ms(LED_PERIOD_MS, UART_PERIOD_MS)
+        for i in 0..21 {
+            let ms = i.to_u32() * interval
+            if i != 0 { FakeBusLog.preset(SYSTICK_BASE, SYSTICK_COUNTFLAG) }
+            run_executor(mut ex, mut app, led, uart, interval, 1)
+            assert app.led_on == (ms % 1000 == 0)
+            assert FakeBusLog.read_reg(USART2_BASE + USART_DR_OFF) == 10
+            assert app.uart_count == ((ms / 1000 + 1) % 10).to_u8()
+        }
+        pin_release(move led)
+        uart_release(move uart)
+    }
+}
+
+test "startup copies flash words to CCMRAM and clears only the BSS range" {
+    provide { FakeMmio } {
+        let flash = 0x0800_1000u32
+        let ccm = 0x1000_0000u32
+        let ram = 0x2000_0000u32
+        FakeBusLog.preset(flash, 0xDEAD_BEEF)
+        FakeBusLog.preset(flash + 4, 0xABCD_1234)
+        FakeBusLog.preset(ram, 0xFFFF_FFFF)
+        copy_section(flash, ccm, ccm)
+        clear_section(ram, ram)
+        assert FakeBusLog.write_count() == 0
+        copy_section(flash, ccm, ccm + 8)
+        clear_section(ram, ram + 4)
+        assert FakeBusLog.write_count() == 3
+        assert FakeBusLog.write_at(0) == (ccm, 0xDEAD_BEEFu32)
+        assert FakeBusLog.write_at(1) == (ccm + 4, 0xABCD_1234u32)
+        assert FakeBusLog.write_at(2) == (ram, 0u32)
+    }
+}

@@ -1,0 +1,184 @@
+/// STM32F405VGTx peripheral base addresses, register helpers, and linear ownership types.
+///
+/// All register accesses flow through `std.hw.Mmio` / `std.hw.Reg32` and core barriers through
+/// `std.hw.CortexM`, so every driver helper is testable on host with fake hardware layers.
+namespace stm32f405
+
+// Cortex-M4 system control block and SysTick base addresses.
+pub const SCB_CPACR: u32 = 0xE000_ED88
+pub const CPACR_FPU_FULL: u32 = 0x00F0_0000
+
+pub const SYSTICK_BASE: u32 = 0xE000_E010
+pub const SYSTICK_CSR_OFF: u32 = 0x00
+pub const SYSTICK_RVR_OFF: u32 = 0x04
+pub const SYSTICK_CVR_OFF: u32 = 0x08
+pub const SYSTICK_CSR_ENABLE: u32 = 0x01
+pub const SYSTICK_CSR_TICKINT: u32 = 0x02
+pub const SYSTICK_CSR_CLKSOURCE: u32 = 0x04
+pub const SYSTICK_RVR_MASK: u32 = 0x00FF_FFFF
+pub const SYSTICK_COUNTFLAG: u32 = 1u32 << 16
+pub const SCB_ICSR: u32 = 0xE000_ED04
+
+/// VECTACTIVE in ICSR identifies the current exception. SysTick is exception 15.
+priv fn is_systick() -> bool needs { std.hw.Mmio } {
+    (std.hw.Reg32.new(SCB_ICSR).read() & 0x1FFu32) == 15u32
+}
+
+// STM32F405VGTx AHB1 / APB1 peripheral base addresses (RM0090 Table 1).
+pub const RCC_BASE: u32 = 0x4002_3800
+pub const RCC_AHB1ENR_OFF: u32 = 0x30
+pub const RCC_APB1ENR_OFF: u32 = 0x40
+pub const RCC_AHB1ENR_GPIOAEN: u32 = 1 << 0
+pub const RCC_AHB1ENR_GPIOBEN: u32 = 1 << 1
+pub const RCC_AHB1ENR_GPIOCEN: u32 = 1 << 2
+pub const RCC_APB1ENR_TIM2EN: u32 = 1 << 0
+pub const RCC_APB1ENR_USART2EN: u32 = 1 << 17
+
+pub const GPIOA_BASE: u32 = 0x4002_0000
+pub const GPIOB_BASE: u32 = 0x4002_0400
+pub const GPIOC_BASE: u32 = 0x4002_0800
+pub const GPIO_MODER_OFF: u32 = 0x00
+pub const GPIO_BSRR_OFF: u32 = 0x18
+
+pub const TIM2_BASE: u32 = 0x4000_0000
+
+pub const USART2_BASE: u32 = 0x4000_4400
+pub const USART_SR_OFF: u32 = 0x00
+pub const USART_DR_OFF: u32 = 0x04
+pub const USART_BRR_OFF: u32 = 0x08
+pub const USART_CR1_OFF: u32 = 0x0C
+pub const USART_SR_TXE: u32 = 1 << 7
+pub const USART_CR1_TE: u32 = 1 << 3
+pub const USART_CR1_UE: u32 = 1 << 13
+
+/// 115200 baud divisor at the 16 MHz HSI reset clock (`16_000_000 / 115_200 = 138.89`).
+pub const USART2_BRR_115200_16MHZ: u32 = 0x008B
+
+/// Processor cycles per millisecond at the 16 MHz HSI reset clock.
+pub const CYCLES_PER_MS: u32 = 16_000
+
+/// STM32F405 GPIO ports exposed by this reference board package.
+@derive(Copy, Eq)
+pub enum GpioPort {
+    A
+    B
+    C
+}
+
+/// Base MMIO address for `port`.
+pub fn gpio_base(port: GpioPort) -> u32 {
+    match port {
+        .A => GPIOA_BASE
+        .B => GPIOB_BASE
+        .C => GPIOC_BASE
+    }
+}
+
+/// `RCC.AHB1ENR` clock-enable bit for `port`.
+pub fn gpio_rcc_bit(port: GpioPort) -> u32 {
+    match port {
+        .A => RCC_AHB1ENR_GPIOAEN
+        .B => RCC_AHB1ENR_GPIOBEN
+        .C => RCC_AHB1ENR_GPIOCEN
+    }
+}
+
+/// Linear handle representing exclusive ownership of one push-pull output pin.
+/// Prevents two drivers or tasks from aliasing the same pin configuration.
+pub linear struct PinOut {
+    priv port_base: u32
+    priv pin: u32
+}
+
+/// Linear handle representing exclusive ownership of the USART2 transmitter.
+pub linear struct UartTx {
+    priv base: u32
+}
+
+/// Enable full access to Cortex-M4F coprocessors CP10 and CP11 (single-precision FPU),
+/// followed by `DSB` and `ISB` barriers so subsequent FP instructions see the updated state.
+@budget(max_heap_allocs: 0)
+pub fn enable_fpu() needs { std.hw.Mmio, std.hw.CortexM } {
+    let cpacr = std.hw.Reg32.new(SCB_CPACR)
+    cpacr.set_bits(CPACR_FPU_FULL)
+    std.hw.CortexM.dsb()
+    std.hw.CortexM.isb()
+}
+
+/// Enable the AHB1 peripheral clock for `port` in `RCC.AHB1ENR`.
+@budget(max_heap_allocs: 0)
+pub fn rcc_enable_gpio(port: GpioPort) needs { std.hw.Mmio } {
+    let ahb1enr = std.hw.Reg32.new(RCC_BASE + RCC_AHB1ENR_OFF)
+    ahb1enr.set_bits(gpio_rcc_bit(port))
+}
+
+/// Configure `port`/`pin` as a general-purpose output (`MODER = 0b01`) and return its unique
+/// `PinOut` owner handle.
+@budget(max_heap_allocs: 0)
+pub fn configure_pin_output(port: GpioPort, pin: u32) -> PinOut needs { std.hw.Mmio } requires pin < 16 {
+    let base = gpio_base(port)
+    let shift: u32 = pin * 2
+    let clear_mask: u32 = 0b11 << shift
+    let mode_out: u32 = 0b01 << shift
+    let moder = std.hw.Reg32.new(base + GPIO_MODER_OFF)
+    moder.modify { v => (v & ~clear_mask) | mode_out }
+    PinOut { port_base: base, pin }
+}
+
+/// Drive `p` high atomically via `GPIO.BSRR` (bits 0..15).
+@budget(max_heap_allocs: 0)
+pub fn pin_set(p: PinOut) needs { std.hw.Mmio } {
+    let bsrr = std.hw.Reg32.new(p.port_base + GPIO_BSRR_OFF)
+    bsrr.write(1u32 << p.pin)
+}
+
+/// Drive `p` low atomically via `GPIO.BSRR` (bits 16..31).
+@budget(max_heap_allocs: 0)
+pub fn pin_clear(p: PinOut) needs { std.hw.Mmio } {
+    let bsrr = std.hw.Reg32.new(p.port_base + GPIO_BSRR_OFF)
+    bsrr.write(1u32 << (p.pin + 16))
+}
+
+/// Consume and release ownership of `p`.
+pub fn pin_release(move p: PinOut) {
+    let PinOut { port_base: _, pin: _ } = p
+}
+
+/// Configure ARMv7-M SysTick with `reload` (24-bit), clear the counter, and enable the timer
+/// with processor clock and `TICKINT` interrupt enabled.
+@budget(max_heap_allocs: 0)
+pub fn systick_init(reload: u32) needs { std.hw.Mmio } requires reload > 0 && reload <= SYSTICK_RVR_MASK {
+    let rvr = std.hw.Reg32.new(SYSTICK_BASE + SYSTICK_RVR_OFF)
+    let cvr = std.hw.Reg32.new(SYSTICK_BASE + SYSTICK_CVR_OFF)
+    let csr = std.hw.Reg32.new(SYSTICK_BASE + SYSTICK_CSR_OFF)
+    rvr.write(reload & SYSTICK_RVR_MASK)
+    cvr.write(0)
+    csr.write(SYSTICK_CSR_ENABLE | SYSTICK_CSR_TICKINT | SYSTICK_CSR_CLKSOURCE)
+}
+
+/// Enable the `USART2` APB1 clock, program `BRR`, enable transmitter and peripheral (`UE | TE`),
+/// and return exclusive `UartTx` ownership.
+@budget(max_heap_allocs: 0)
+pub fn usart2_init(brr: u32) -> UartTx needs { std.hw.Mmio } {
+    let apb1enr = std.hw.Reg32.new(RCC_BASE + RCC_APB1ENR_OFF)
+    apb1enr.set_bits(RCC_APB1ENR_USART2EN)
+    let brr_reg = std.hw.Reg32.new(USART2_BASE + USART_BRR_OFF)
+    let cr1 = std.hw.Reg32.new(USART2_BASE + USART_CR1_OFF)
+    brr_reg.write(brr)
+    cr1.write(USART_CR1_UE | USART_CR1_TE)
+    UartTx { base: USART2_BASE }
+}
+
+/// Spin until `USART.SR.TXE` is set, then transmit `byte` via `USART.DR`.
+@budget(max_heap_allocs: 0)
+pub fn usart_write_byte(u: UartTx, byte: u8) needs { std.hw.Mmio } {
+    let sr = std.hw.Reg32.new(u.base + USART_SR_OFF)
+    while (sr.read() & USART_SR_TXE) == 0 {}
+    let dr = std.hw.Reg32.new(u.base + USART_DR_OFF)
+    dr.write(byte.to_u32())
+}
+
+/// Consume and release ownership of `u`.
+pub fn uart_release(move u: UartTx) {
+    let UartTx { base: _ } = u
+}
