@@ -642,3 +642,36 @@ test "compile_objects fails closed with ENOENT when clang stages no .opt.yaml de
         assert std.os.exists(yaml)?
     }
 }
+
+test "issue 1308: BackingObjSpec admits canonical Release -mllvm -cold-callsite-rel-freq=0 and rejects arbitrary -mllvm flags" {
+    provide { std.os.Libc } {
+        let target = "x86_64-unknown-linux-gnu"
+        let rel_flags = cc_target_flags_for_kind_with_version(.Release, target, "", .Off, .Off, .Executable, "")
+        assert rel_flags.contains("-mllvm") && rel_flags.contains(blood.drive_core.LLVM_COLD_CALLSITE_REL_FREQ_ZERO)
+        let rel_cc = CcIdentity { version: "clang 21", target: target.clone(), flags: rel_flags.clone(), backend: CcBackend.Clang }
+        let lib_cc = CcIdentity { version: "libLLVM", target: target.clone(), flags: rel_flags.clone(), backend: CcBackend.LibLlvm }
+        assert emit_cc_backing_eligible(rel_cc, false)
+        assert emit_cc_backing_eligible(lib_cc, false)
+
+        // Key separates builds with -cold-callsite-rel-freq=0 from pre-fix flags without it.
+        let without_flags: Vec<str> = []
+        let i: u64 = 0u64
+        while i < rel_flags.len() {
+            if rel_flags[i] == "-mllvm" && i + 1u64 < rel_flags.len() && rel_flags[i + 1u64] == blood.drive_core.LLVM_COLD_CALLSITE_REL_FREQ_ZERO {
+                i += 2u64
+                continue
+            }
+            without_flags.push(rel_flags[i].clone())
+            i += 1u64
+        }
+        let old_cc = CcIdentity { flags: without_flags, ..rel_cc.clone() }
+        assert emit_cc_backing_eligible(old_cc, false)
+        let em = bo_emitter(91u64, "")?
+        assert !blood.Hash.of_def(emit_backing_key(rel_cc, .Release, em, false, "0123")).eq(blood.Hash.of_def(emit_backing_key(old_cc, .Release, em, false, "0123")))
+
+        // Arbitrary, joined, or dangling -mllvm flags still fail closed.
+        assert !emit_cc_backing_eligible(CcIdentity { flags: bo_with_flags(rel_flags, ["-mllvm", "-stats"]), ..rel_cc.clone() }, false)
+        assert !emit_cc_backing_eligible(CcIdentity { flags: bo_with_flag(rel_flags, "-mllvm=-cold-callsite-rel-freq=0"), ..rel_cc.clone() }, false)
+        assert !emit_cc_backing_eligible(CcIdentity { flags: bo_with_flag(rel_flags, "-mllvm"), ..rel_cc }, false)
+    }
+}

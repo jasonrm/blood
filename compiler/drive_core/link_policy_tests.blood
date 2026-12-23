@@ -151,7 +151,7 @@ test "drive test_runner: opted-in Release links ThinLTO bitcode only through a l
     assert !margv.contains("-Wl,-cache_path_lto,/objs/thinlto/abc123")
     let win = LinkPlan { objects: ["/o/a.o"], out_path: "out/app.exe", purpose: EmitPurpose.Release, target: WINDOWS_X64, thinlto_cache_dir: Option.Some("objs\\thinlto\\abc123") }
     let wargv = link_lto_args_for(win, LinkLld.Absent, LtoMode.Thin)
-    assert wargv == ["-flto=thin", "-Xlinker", "/lldltocache:objs\\thinlto\\abc123", "-Xlinker", "/lldltocachepolicy:$THINLTO_CACHE_POLICY"]
+    assert wargv == ["-flto=thin", "-Xlinker", "/lldltocache:objs\\thinlto\\abc123", "-Xlinker", "/lldltocachepolicy:$THINLTO_CACHE_POLICY", "-Wl,/mllvm:$LLVM_COLD_CALLSITE_REL_FREQ_ZERO"]
     assert !wargv.contains("-Wl,/lldltocache:objs\\thinlto\\abc123")
     // Dev and Test links are the unchanged native `ld` lines whatever `BLOOD_LTO` says.
     for p in [EmitPurpose.Dev, EmitPurpose.Test] {
@@ -178,7 +178,7 @@ test "drive test_runner: Windows ThinLTO /lldltocache uses -Xlinker so commas in
             let want = "/lldltocache:$dir"
             assert link_lto_cache_args(target, dir) == ["-Xlinker", want.clone()]
             let plan = LinkPlan { objects: ["/o/a.o"], out_path: "out/app.exe", purpose: EmitPurpose.Release, target, thinlto_cache_dir: Option.Some(dir.clone()) }
-            assert link_lto_args_for(plan.clone(), LinkLld.Absent, LtoMode.Thin) == ["-flto=thin", "-Xlinker", want.clone(), "-Xlinker", "/lldltocachepolicy:$THINLTO_CACHE_POLICY"]
+            assert link_lto_args_for(plan.clone(), LinkLld.Absent, LtoMode.Thin) == ["-flto=thin", "-Xlinker", want.clone(), "-Xlinker", "/lldltocachepolicy:$THINLTO_CACHE_POLICY", "-Wl,/mllvm:$LLVM_COLD_CALLSITE_REL_FREQ_ZERO"]
             let argv = link_argv_with(plan, LinkInputs {}, "r.rsp", "r.tmp", LinkLld.Absent, LinkKnobs { lto: LtoMode.Thin })
             let paired = false
             for i in 0..argv.len() {
@@ -233,7 +233,7 @@ test "ThinLTO cache policy and jobs tuning args stay per-linker and per-mode" {
     // ELF with a cache directory and an explicit worker cap emits both switches, each after -Xlinker.
     let elf = LinkPlan { objects: ["/o/a.o"], out_path: "out/app", purpose: EmitPurpose.Release, target: LINUX_X64, thinlto_cache_dir: cache.clone(), knobs: LinkKnobs { thinlto_jobs: Option.Some(2) } }
     let elf_args = link_lto_args_for(elf, lld, LtoMode.Thin)
-    assert elf_args == ["-flto=thin", "-Xlinker", "--thinlto-cache-dir=/objs/thinlto/abc123", "-Xlinker", "--thinlto-cache-policy=$THINLTO_CACHE_POLICY", "-Xlinker", "--thinlto-jobs=2"]
+    assert elf_args == ["-flto=thin", "-Xlinker", "--thinlto-cache-dir=/objs/thinlto/abc123", "-Xlinker", "--thinlto-cache-policy=$THINLTO_CACHE_POLICY", "-Xlinker", "--thinlto-jobs=2", "-Wl,-mllvm,$LLVM_COLD_CALLSITE_REL_FREQ_ZERO"]
     assert !elf_args.contains("-Wl,--thinlto-cache-policy=$THINLTO_CACHE_POLICY")
     assert !elf_args.contains("-Wl,--thinlto-jobs=2")
 
@@ -262,18 +262,18 @@ test "ThinLTO cache policy and jobs tuning args stay per-linker and per-mode" {
     // No cache directory: the worker cap still reaches ld.lld, never a cache policy.
     let no_cache = LinkPlan { objects: ["/o/a.o"], out_path: "out/app", purpose: EmitPurpose.Release, target: LINUX_X64, knobs: LinkKnobs { thinlto_jobs: Option.Some(4) } }
     let no_cache_args = link_lto_args_for(no_cache, lld, LtoMode.Thin)
-    assert no_cache_args == ["-flto=thin", "-Xlinker", "--thinlto-jobs=4"]
+    assert no_cache_args == ["-flto=thin", "-Xlinker", "--thinlto-jobs=4", "-Wl,-mllvm,$LLVM_COLD_CALLSITE_REL_FREQ_ZERO"]
 
     // Zero or absent worker caps emit no `--thinlto-jobs`; an empty cache dir emits no cache switch.
     let zero = LinkPlan { objects: ["/o/a.o"], out_path: "out/app", purpose: EmitPurpose.Release, target: LINUX_X64, thinlto_cache_dir: cache.clone(), knobs: LinkKnobs { thinlto_jobs: Option.Some(0) } }
     let zero_args = link_lto_args_for(zero, lld, LtoMode.Thin)
-    assert zero_args == ["-flto=thin", "-Xlinker", "--thinlto-cache-dir=/objs/thinlto/abc123", "-Xlinker", "--thinlto-cache-policy=$THINLTO_CACHE_POLICY"]
+    assert zero_args == ["-flto=thin", "-Xlinker", "--thinlto-cache-dir=/objs/thinlto/abc123", "-Xlinker", "--thinlto-cache-policy=$THINLTO_CACHE_POLICY", "-Wl,-mllvm,$LLVM_COLD_CALLSITE_REL_FREQ_ZERO"]
     let none = LinkPlan { objects: ["/o/a.o"], out_path: "out/app", purpose: EmitPurpose.Release, target: LINUX_X64, thinlto_cache_dir: cache.clone(), knobs: LinkKnobs { thinlto_jobs: Option<u64>.None } }
     let none_args = link_lto_args_for(none, lld, LtoMode.Thin)
-    assert none_args == ["-flto=thin", "-Xlinker", "--thinlto-cache-dir=/objs/thinlto/abc123", "-Xlinker", "--thinlto-cache-policy=$THINLTO_CACHE_POLICY"]
+    assert none_args == ["-flto=thin", "-Xlinker", "--thinlto-cache-dir=/objs/thinlto/abc123", "-Xlinker", "--thinlto-cache-policy=$THINLTO_CACHE_POLICY", "-Wl,-mllvm,$LLVM_COLD_CALLSITE_REL_FREQ_ZERO"]
     let empty_cache = LinkPlan { objects: ["/o/a.o"], out_path: "out/app", purpose: EmitPurpose.Release, target: LINUX_X64, thinlto_cache_dir: Option.Some(""), knobs: LinkKnobs { thinlto_jobs: Option.Some(2) } }
     let empty_cache_args = link_lto_args_for(empty_cache, lld, LtoMode.Thin)
-    assert empty_cache_args == ["-flto=thin", "-Xlinker", "--thinlto-jobs=2"]
+    assert empty_cache_args == ["-flto=thin", "-Xlinker", "--thinlto-jobs=2", "-Wl,-mllvm,$LLVM_COLD_CALLSITE_REL_FREQ_ZERO"]
 
     // GNU ld cannot read bitcode, so ThinLTO emits nothing at all.
     assert link_lto_args_for(elf, LinkLld.Absent, LtoMode.Thin).len() == 0u64
@@ -281,7 +281,7 @@ test "ThinLTO cache policy and jobs tuning args stay per-linker and per-mode" {
     // Windows lld-link takes its own spellings, still comma-safe via -Xlinker.
     let win = LinkPlan { objects: ["/o/a.o"], out_path: "out/app.exe", purpose: EmitPurpose.Release, target: WINDOWS_X64, thinlto_cache_dir: Option.Some("objs\\thinlto\\abc123"), knobs: LinkKnobs { thinlto_jobs: Option.Some(2) } }
     let win_args = link_lto_args_for(win, LinkLld.Absent, LtoMode.Thin)
-    assert win_args == ["-flto=thin", "-Xlinker", "/lldltocache:objs\\thinlto\\abc123", "-Xlinker", "/lldltocachepolicy:$THINLTO_CACHE_POLICY", "-Xlinker", "/opt:lldltojobs=2"]
+    assert win_args == ["-flto=thin", "-Xlinker", "/lldltocache:objs\\thinlto\\abc123", "-Xlinker", "/lldltocachepolicy:$THINLTO_CACHE_POLICY", "-Xlinker", "/opt:lldltojobs=2", "-Wl,/mllvm:$LLVM_COLD_CALLSITE_REL_FREQ_ZERO"]
     assert !win_args.contains("-Wl,/lldltocachepolicy:$THINLTO_CACHE_POLICY") && !win_args.contains("-Wl,/opt:lldltojobs=2")
 
     // ld64 rejects both switches; wasm-ld keeps its own policy.
@@ -322,9 +322,9 @@ test "ThinLTO cache policy and jobs tuning args stay per-linker and per-mode" {
     assert link_knobs_for_driver(shared_knobs, true).thinlto_cache_shared
     assert !link_knobs_for_driver(shared_knobs, false).thinlto_cache_shared
     let shared_elf = LinkPlan { objects: ["/o/a.o"], out_path: "out/app", purpose: EmitPurpose.Release, target: LINUX_X64, thinlto_cache_dir: Option.Some("/objs/thinlto/abc123"), knobs: LinkKnobs { lto: LtoMode.Thin, thinlto_cache_shared: true } }
-    assert link_lto_args_for(shared_elf, lld, LtoMode.Thin) == ["-flto=thin", "-Xlinker", "--thinlto-cache-dir=/objs/thinlto/abc123", "-Xlinker", "--thinlto-cache-policy=$THINLTO_SHARED_CACHE_POLICY"]
+    assert link_lto_args_for(shared_elf, lld, LtoMode.Thin) == ["-flto=thin", "-Xlinker", "--thinlto-cache-dir=/objs/thinlto/abc123", "-Xlinker", "--thinlto-cache-policy=$THINLTO_SHARED_CACHE_POLICY", "-Wl,-mllvm,$LLVM_COLD_CALLSITE_REL_FREQ_ZERO"]
     let shared_win = LinkPlan { objects: ["/o/a.o"], out_path: "out/app.exe", purpose: EmitPurpose.Release, target: WINDOWS_X64, thinlto_cache_dir: Option.Some("objs\\thinlto\\abc123"), knobs: LinkKnobs { lto: LtoMode.Thin, thinlto_cache_shared: true } }
-    assert link_lto_args_for(shared_win, LinkLld.Absent, LtoMode.Thin) == ["-flto=thin", "-Xlinker", "/lldltocache:objs\\thinlto\\abc123", "-Xlinker", "/lldltocachepolicy:$THINLTO_SHARED_CACHE_POLICY"]
+    assert link_lto_args_for(shared_win, LinkLld.Absent, LtoMode.Thin) == ["-flto=thin", "-Xlinker", "/lldltocache:objs\\thinlto\\abc123", "-Xlinker", "/lldltocachepolicy:$THINLTO_SHARED_CACHE_POLICY", "-Wl,/mllvm:$LLVM_COLD_CALLSITE_REL_FREQ_ZERO"]
 }
 
 /// `BLOOD_LTO` names the LTO flavor: every on-switch and `thin` keep ThinLTO, `full` asks for
@@ -351,8 +351,9 @@ test "full LTO links -flto=full with the CPU and feature switches but no ThinLTO
     let cache = Option<str>.Some("/objs/thinlto/abc123")
     let lin = LinkPlan { objects: ["/o/a.o"], out_path: "out/app", purpose: EmitPurpose.Release, target: LINUX_X64, thinlto_cache_dir: cache.clone(), lto_cpu: "x86-64-v3", lto_features: "+avx2,+fma" }
     let full = link_lto_args_for(lin.clone(), LinkLld.Versioned { ver: 23 }, LtoMode.Full)
-    assert full.len() == 6u64 && full[0] == "-flto=full" && !full.contains("-flto=thin")
+    assert full.len() == 7u64 && full[0] == "-flto=full" && !full.contains("-flto=thin")
     assert full[1] == "-Wl,-mllvm,-mcpu=x86-64-v3" && full[2] == "-Xlinker" && full[3] == "-mllvm" && full[4] == "-Xlinker" && full[5] == "-mattr=+avx2,+fma"
+    assert full[6] == "-Wl,-mllvm,$LLVM_COLD_CALLSITE_REL_FREQ_ZERO"
     for a in full.clone() { assert !a.contains("thinlto-cache-dir") }
     let thin = link_lto_args_for(lin.clone(), LinkLld.Versioned { ver: 23 }, LtoMode.Thin)
     assert thin[0] == "-flto=thin" && thin[1] == "-Xlinker" && thin[2] == "--thinlto-cache-dir=/objs/thinlto/abc123"
@@ -1169,6 +1170,7 @@ test "D2: complete argv and response-file matrix across ELF, Mach-O, COFF, frees
             "--no-entry", "--export-if-defined=__wasm_call_ctors", "--export-if-defined=main",
             "--lto-O3", "-O3", "--strip-all",
             "--mllvm=-mattr=+simd128,+bulk-memory,+mutable-globals,+sign-ext,+nontrapping-fptoint",
+            "--mllvm=$LLVM_COLD_CALLSITE_REL_FREQ_ZERO",
             "--thinlto-cache-dir=/cache/w",
         ]
         let wasi_rel_exe = LinkPlan { objects: ["a.o"], out_path: "out/app.wasm", purpose: EmitPurpose.Release, target: WASM32_WASI, kind: LinkKind.Executable, thinlto_cache_dir: Option.Some("/cache/w") }
@@ -1178,6 +1180,7 @@ test "D2: complete argv and response-file matrix across ELF, Mach-O, COFF, frees
             "--export-if-defined=__wasm_call_ctors",
             "--lto-O3", "-O3", "--strip-all",
             "--mllvm=-mattr=+simd128,+bulk-memory,+mutable-globals,+sign-ext,+nontrapping-fptoint",
+            "--mllvm=$LLVM_COLD_CALLSITE_REL_FREQ_ZERO",
             "--thinlto-cache-dir=/cache/w",
         ]
         for k in [LinkKind.HostExport, LinkKind.Dylib] {
@@ -1189,6 +1192,7 @@ test "D2: complete argv and response-file matrix across ELF, Mach-O, COFF, frees
                     "--no-entry", "--export-if-defined=__wasm_call_ctors",
                     "--lto-O3", "-O3",
                     "--mllvm=-mattr=+simd128,+bulk-memory,+mutable-globals,+sign-ext,+nontrapping-fptoint",
+                    "--mllvm=$LLVM_COLD_CALLSITE_REL_FREQ_ZERO",
                 ]
             }
         }
@@ -1200,6 +1204,7 @@ test "D2: complete argv and response-file matrix across ELF, Mach-O, COFF, frees
                 "--no-entry", "--export-if-defined=__wasm_call_ctors", "--export-memory",
                 "--lto-O3", "-O3",
                 "--mllvm=-mattr=+simd128,+bulk-memory,+mutable-globals,+sign-ext,+nontrapping-fptoint",
+                "--mllvm=$LLVM_COLD_CALLSITE_REL_FREQ_ZERO",
             ]
         }
     }
@@ -1815,4 +1820,18 @@ test "link_linker_name_is_lld and link_override_is_lld accept case, .exe, Window
     assert ld_flags_linker_non_lld(["--ld-path=C:\\LLVM\\bin\\ld.lld.exe"]) is Option.Some(false)
     assert ld_flags_linker_non_lld(["-fuse-ld=C:\\LLVM\\bin\\LD.LLD.EXE"]) is Option.Some(false)
     assert ld_flags_linker_non_lld(["-fuse-ld=LLD"]) is Option.Some(false)
+}
+
+test "issue 1308: link_lto_inline_args disables synthetic cold-callsite throttling on native LTO and Wasm Release only" {
+    assert link_lto_inline_args(LINUX_X64) == ["-Wl,-mllvm,$LLVM_COLD_CALLSITE_REL_FREQ_ZERO"]
+    assert link_lto_inline_args(LINUX_ARM64) == ["-Wl,-mllvm,$LLVM_COLD_CALLSITE_REL_FREQ_ZERO"]
+    assert link_lto_inline_args(MACOS_ARM64) == ["-Wl,-mllvm,$LLVM_COLD_CALLSITE_REL_FREQ_ZERO"]
+    assert link_lto_inline_args(WINDOWS_X64) == ["-Wl,/mllvm:$LLVM_COLD_CALLSITE_REL_FREQ_ZERO"]
+    assert link_lto_inline_args(WINDOWS_ARM64) == ["-Wl,/mllvm:$LLVM_COLD_CALLSITE_REL_FREQ_ZERO"]
+    assert link_lto_inline_args(WASM32_UNKNOWN) == []
+    assert link_lto_inline_args(WASM32_WASI) == []
+    for p in [EmitPurpose.Dev, EmitPurpose.Test] {
+        let wp = LinkPlan { objects: ["a.o"], out_path: "out/app.wasm", purpose: p, target: WASM32_UNKNOWN, kind: LinkKind.Executable }
+        assert !link_wasm_argv(wp, LinkInputs {}, "r.rsp", "r.tmp").contains("--mllvm=$LLVM_COLD_CALLSITE_REL_FREQ_ZERO")
+    }
 }

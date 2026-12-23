@@ -286,6 +286,7 @@ pub fn libllvm_load() -> Llvm needs { std.os.Libc } fails { LlvmFault } {
             }
             match (try libllvm_ensure_target(llvm, "")) {
                 .Ok(_) => {
+                    libllvm_apply_cli_options(llvm)
                     libllvm_store_loaded_state_ptr(cell)
                     libllvm_unlock_root_bit(slot, LIBLLVM_LOAD_UNLOCK_MASK, LIBLLVM_LOAD_READY)
                     llvm

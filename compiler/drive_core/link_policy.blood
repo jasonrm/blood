@@ -829,6 +829,25 @@ priv fn link_ld_flag_single_safe_elf(f: str) -> bool {
     false
 }
 
+/// LLVM backend flag disabling LLVM's profile-less synthetic cold-callsite inline throttling
+/// (the default `2%` relative block-frequency floor that drops the inlining threshold from
+/// `225`/`250` down to `45` inside arms of a large `match`/`switch` with >= 50 arms). Affects
+/// only unprofiled builds; PGO (`--pgo use=...`), `-Os`/`-Oz`, `@cold`, and `@inline(never)`
+/// keep their exact thresholds and attributes.
+pub const LLVM_COLD_CALLSITE_REL_FREQ_ZERO: str = "-cold-callsite-rel-freq=0"
+
+/// Disables LLVM's profile-less synthetic cold-callsite inline throttling in native LTO linkers
+/// (`ld.lld`, Apple `ld64`, Windows `lld-link`) so cross-module inlining into large `match` arms
+/// matches compile-time `-mllvm -cold-callsite-rel-freq=0`. WebAssembly passes the equivalent
+/// `--mllvm=-cold-callsite-rel-freq=0` directly in [[link_wasm_argv]].
+pub fn link_lto_inline_args(target: Target) -> Vec<str> {
+    match target.obj_format() {
+        compiler.ObjFormat.Wasm => []
+        compiler.ObjFormat.Coff => ["-Wl,/mllvm:$LLVM_COLD_CALLSITE_REL_FREQ_ZERO"]
+        compiler.ObjFormat.Elf | compiler.ObjFormat.MachO => ["-Wl,-mllvm,$LLVM_COLD_CALLSITE_REL_FREQ_ZERO"]
+    }
+}
+
 /// The ThinLTO backend's target CPU and feature switches for `target`'s linker:
 /// - ELF (`ld.lld`) and Apple (`ld64`): `-Wl,-mllvm,-mcpu=<cpu>` and
 ///   `-Xlinker -mllvm -Xlinker -mattr=<features>` (`-Xlinker` preserves commas in feature lists).
@@ -881,6 +900,7 @@ pub fn link_lto_args_for(plan: LinkPlan, lld: LinkLld, mode: LtoMode) -> Vec<str
         for a in link_thinlto_tuning_args(target, has_cache, plan.knobs.thinlto_jobs, plan.knobs.thinlto_cache_shared) { out.push(a.clone()) }
     }
     for a in link_lto_target_args(target, plan.lto_cpu, plan.lto_features) { out.push(a.clone()) }
+    for a in link_lto_inline_args(target) { out.push(a.clone()) }
     out
 }
 
@@ -1687,6 +1707,7 @@ pub fn link_wasm_argv(plan: LinkPlan, inputs: LinkInputs, rsp: str, tmp: str) ->
     if plan.purpose is EmitPurpose.Release {
         let feats = if plan.wasm_lto_features != "" { plan.wasm_lto_features.clone() } else { WASM_DEFAULT_LTO_FEATURES.clone() }
         out.push("--mllvm=-mattr=${feats}")
+        out.push("--mllvm=${LLVM_COLD_CALLSITE_REL_FREQ_ZERO}")
         if plan.thinlto_cache_dir is Option.Some(cache_dir) && cache_dir != "" {
             out.push("--thinlto-cache-dir=${cache_dir}")
         }

@@ -755,7 +755,7 @@ test "libllvm_pass_pipeline names default<O<level>> and the cold tier's minimal 
     assert libllvm_loop_unroll_flag(0i32) == 0i32 && libllvm_loop_unroll_flag(1i32) == 0i32
     assert libllvm_loop_unroll_flag(2i32) == 0i32 && libllvm_loop_unroll_flag(3i32) == 1i32
     assert libllvm_loop_unroll_flag(LIBLLVM_LEVEL_COLD) == 0i32
-    assert LIBLLVM_RECIPE == "22"
+    assert LIBLLVM_RECIPE == "23"
 }
 
 /// The `BLOOD_LIBLLVM_TRACE=1` summary totals every tile's phases and level, then names at most
@@ -1742,4 +1742,79 @@ test "libllvm_wanted_workers and libllvm_dispatch_workers honor BLOOD_JOBS, cpus
     assert libllvm_dispatch_workers(8u64, true, 2u64, false) == 2u64
     assert libllvm_dispatch_workers(4u64, true, 8u64, false) == 4u64
     assert libllvm_dispatch_workers(8u64, false, 1u64, false) == 8u64
+}
+
+/// Builds a 100-arm `switch` LLVM IR module matching issue #1308: each arm calls a small 6-slot
+/// lookup helper (`read_small`, inline cost ~80 — above LLVM's 45 cold-callsite floor and well
+/// below the 225/250 normal threshold), plus explicit `noinline` and `cold noinline` negative
+/// controls on arms 0 and 1.
+priv fn libllvm_issue_1308_ir(triple: str) -> str {
+    let ir = "source_filename = \"blood\"\ntarget triple = \"$triple\"\n"
+    ir.push("define internal fastcc i64 @issue1308_read_small(ptr noalias readonly nocapture %p, i64 %key) {\n")
+    ir.push("entry:\n  %rem = urem i64 %key, 682\n  %i0 = mul nuw i64 %rem, 6\n")
+    ir.push("  %p0 = getelementptr inbounds i64, ptr %p, i64 %i0\n  %v0 = load i64, ptr %p0, align 8\n  %c0 = icmp eq i64 %v0, %key\n  br i1 %c0, label %r0, label %s1\n")
+    ir.push("r0:\n  ret i64 %i0\ns1:\n  %i1 = add nuw i64 %i0, 1\n  %p1 = getelementptr inbounds i64, ptr %p, i64 %i1\n  %v1 = load i64, ptr %p1, align 8\n  %c1 = icmp eq i64 %v1, %key\n  br i1 %c1, label %r1, label %s2\n")
+    ir.push("r1:\n  ret i64 %i1\ns2:\n  %i2 = add nuw i64 %i0, 2\n  %p2 = getelementptr inbounds i64, ptr %p, i64 %i2\n  %v2 = load i64, ptr %p2, align 8\n  %c2 = icmp eq i64 %v2, %key\n  br i1 %c2, label %r2, label %s3\n")
+    ir.push("r2:\n  ret i64 %i2\ns3:\n  %i3 = add nuw i64 %i0, 3\n  %p3 = getelementptr inbounds i64, ptr %p, i64 %i3\n  %v3 = load i64, ptr %p3, align 8\n  %c3 = icmp eq i64 %v3, %key\n  br i1 %c3, label %r3, label %s4\n")
+    ir.push("r3:\n  ret i64 %i3\ns4:\n  %i4 = add nuw i64 %i0, 4\n  %p4 = getelementptr inbounds i64, ptr %p, i64 %i4\n  %v4 = load i64, ptr %p4, align 8\n  %c4 = icmp eq i64 %v4, %key\n  br i1 %c4, label %r4, label %s5\n")
+    ir.push("r4:\n  ret i64 %i4\ns5:\n  %i5 = add nuw i64 %i0, 5\n  %p5 = getelementptr inbounds i64, ptr %p, i64 %i5\n  %v5 = load i64, ptr %p5, align 8\n  %c5 = icmp eq i64 %v5, %key\n  br i1 %c5, label %r5, label %miss\n")
+    ir.push("r5:\n  ret i64 %i5\nmiss:\n  ret i64 %key\n}\n")
+    ir.push("define internal fastcc i64 @issue1308_never_fn(i64 %x) noinline {\n  %y = add i64 %x, 17\n  ret i64 %y\n}\n")
+    ir.push("define internal fastcc i64 @issue1308_cold_fn(i64 %x) cold noinline {\n  %y = xor i64 %x, 91\n  ret i64 %y\n}\n")
+    ir.push("define i64 @issue1308_run(i8 %op, ptr noalias readonly nocapture %p, i64 %x, i64 %y) noinline {\nentry:\n  switch i8 %op, label %def [\n")
+    for k in 0u64..100u64 {
+        ir.push("    i8 $k, label %arm_$k\n")
+    }
+    ir.push("  ]\n")
+    for k in 0u64..100u64 {
+        ir.push("arm_$k:\n  %xk_$k = add i64 %x, $k\n  %a_$k = call fastcc i64 @issue1308_read_small(ptr %p, i64 %xk_$k)\n  %yk_$k = add i64 %y, $k\n  %b_$k = call fastcc i64 @issue1308_read_small(ptr %p, i64 %yk_$k)\n  %s_$k = add i64 %a_$k, %b_$k\n")
+        if k == 0u64 {
+            ir.push("  %n0 = call fastcc i64 @issue1308_never_fn(i64 %s_0)\n  ret i64 %n0\n")
+        } else if k == 1u64 {
+            ir.push("  %c1 = call fastcc i64 @issue1308_cold_fn(i64 %s_1)\n  ret i64 %c1\n")
+        } else {
+            ir.push("  ret i64 %s_$k\n")
+        }
+    }
+    ir.push("def:\n  ret i64 0\n}\n")
+    ir
+}
+
+/// Whether emitted assembly text `asm` defines a function label for `sym` (`sym:` or `_sym:` on
+/// Mach-O/COFF), ignoring inline basic-block comments such as `# %sym.exit123`.
+priv fn libllvm_asm_defines_sym(asm: str, sym: str) -> bool {
+    let plain = "$sym:"
+    let under = "_$sym:"
+    for line in asm.split("\n") {
+        let t = line.trim()
+        if t.starts_with(plain) || t.starts_with(under) { return true }
+    }
+    false
+}
+
+/// Issue #1308 regression: in-process `libLLVM` applies `-cold-callsite-rel-freq=0` on load so
+/// small helpers called from arms of a 100-arm `switch` inline at `-O3`, while `@inline(never)`
+/// (`noinline`), `@cold` (`cold noinline`), and `-Os`/`-Oz` size tiers keep their contracts.
+test "issue 1308: libLLVM inlines small helper across 100-arm switch at -O3 while preserving noinline, cold, and -Os/-Oz" {
+    assert std.ffi.cstr_static("-cold-callsite-rel-freq=0").to_str()? == blood.drive_core.LLVM_COLD_CALLSITE_REL_FREQ_ZERO
+    let Option.Some(l) = libllvm_loaded() else { return }
+    let base = libllvm_host()
+    let ir = libllvm_issue_1308_ir(base.triple)
+
+    // At -O3: read_small is fully inlined (its internal definition is eliminated), while noinline and cold stay out-of-line.
+    let o3 = ObjOptions { level: 3i32, asm: true, verify: true, ..base.clone() }
+    let asm_o3 = std.bytes.to_str(libllvm_compile_one(l, ir, "issue1308_o3", o3)?.view_of())?
+    assert !libllvm_asm_defines_sym(asm_o3, "issue1308_read_small")
+    assert libllvm_asm_defines_sym(asm_o3, "issue1308_never_fn")
+    assert libllvm_asm_defines_sym(asm_o3, "issue1308_cold_fn")
+
+    // At -Os and -Oz: size thresholds (50 / 5) stay below read_small's cost (~80), preventing code-size blowup.
+    let os = ObjOptions { level: LIBLLVM_LEVEL_OS, asm: true, verify: true, ..base.clone() }
+    let asm_os = std.bytes.to_str(libllvm_compile_one(l, ir, "issue1308_os", os)?.view_of())?
+    assert libllvm_asm_defines_sym(asm_os, "issue1308_read_small")
+    assert libllvm_asm_defines_sym(asm_os, "issue1308_never_fn")
+
+    let oz = ObjOptions { level: LIBLLVM_LEVEL_OZ, asm: true, verify: true, ..base }
+    let asm_oz = std.bytes.to_str(libllvm_compile_one(l, ir, "issue1308_oz", oz)?.view_of())?
+    assert libllvm_asm_defines_sym(asm_oz, "issue1308_read_small")
 }

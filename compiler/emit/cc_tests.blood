@@ -156,32 +156,33 @@ priv fn emit_cc_test_cfg_with_cache(cc_path: str, cc: CcIdentity, host_cache: Op
 }
 
 test "emit_cc_flags_for_cpu: Release asks -flto=thin only when the linker can read it, Dev/Test never do" {
+    let rf0 = blood.drive_core.LLVM_COLD_CALLSITE_REL_FREQ_ZERO
     let linux_rel = emit_cc_flags_for_cpu(blood.drive_core.EmitPurpose.Release, "x86_64-pc-linux-gnu\n", "", blood.drive_core.LtoMode.Thin)
     assert cc_flags_eq(linux_rel, [
-        "-O3", "-flto=thin", "-march=x86-64-v3",
+        "-O3", "-mllvm", rf0.clone(), "-flto=thin", "-march=x86-64-v3",
         "-ffp-contract=off", "-Wno-override-module", "-ffunction-sections", "-fdata-sections", "-faddrsig", "-Werror=frame-larger-than",
     ])
     // `BLOOD_NO_LTO=1`, or an ELF host without `ld.lld`: same Release objects, no bitcode.
     let linux_rel_native = emit_cc_flags_for_cpu(blood.drive_core.EmitPurpose.Release, "x86_64-pc-linux-gnu\n", "", blood.drive_core.LtoMode.Off)
     assert cc_flags_eq(linux_rel_native, [
-        "-O3", "-march=x86-64-v3",
+        "-O3", "-mllvm", rf0.clone(), "-march=x86-64-v3",
         "-ffp-contract=off", "-Wno-override-module", "-ffunction-sections", "-fdata-sections", "-faddrsig", "-Werror=frame-larger-than",
     ])
     let mac_rel = emit_cc_flags_for_cpu(blood.drive_core.EmitPurpose.Release, "arm64-apple-darwin24.0.0\n", "", blood.drive_core.LtoMode.Thin)
     assert cc_flags_eq(mac_rel, [
-        "-O3", "-flto=thin", "-mcpu=apple-m1",
+        "-O3", "-mllvm", rf0.clone(), "-flto=thin", "-mcpu=apple-m1",
         "-ffp-contract=off", "-Wno-override-module", "-ffunction-sections", "-fdata-sections", "-Werror=frame-larger-than",
     ])
     let mac_aarch64 = emit_cc_flags_for_cpu(blood.drive_core.EmitPurpose.Release, "aarch64-apple-darwin", "", blood.drive_core.LtoMode.Thin)
-    assert mac_aarch64[0] == "-O3" && mac_aarch64[1] == "-flto=thin" && mac_aarch64[2] == "-mcpu=apple-m1" && !mac_aarch64.contains("-faddrsig")
+    assert mac_aarch64[0] == "-O3" && mac_aarch64[1] == "-mllvm" && mac_aarch64[2] == rf0 && mac_aarch64[3] == "-flto=thin" && mac_aarch64[4] == "-mcpu=apple-m1" && !mac_aarch64.contains("-faddrsig")
     let linux_arm64 = emit_cc_flags_for_cpu(blood.drive_core.EmitPurpose.Release, "aarch64-unknown-linux-gnu", "", blood.drive_core.LtoMode.Thin)
     assert cc_flags_eq(linux_arm64, [
-        "-O3", "-flto=thin", "-march=armv8.2-a+dotprod+lse",
+        "-O3", "-mllvm", rf0.clone(), "-flto=thin", "-march=armv8.2-a+dotprod+lse",
         "-ffp-contract=off", "-Wno-override-module", "-ffunction-sections", "-fdata-sections", "-faddrsig", "-Werror=frame-larger-than",
     ])
     let linux_arm64_gen = emit_cc_flags_for_cpu(blood.drive_core.EmitPurpose.Release, "aarch64-unknown-linux-gnu", "generic", blood.drive_core.LtoMode.Thin)
     assert cc_flags_eq(linux_arm64_gen, [
-        "-O3", "-flto=thin",
+        "-O3", "-mllvm", rf0, "-flto=thin",
         "-ffp-contract=off", "-Wno-override-module", "-ffunction-sections", "-fdata-sections", "-faddrsig", "-Werror=frame-larger-than",
     ])
     // Dev and Test are byte-for-byte the plain native `-O0` objects the 29 ms inner loop links,
@@ -206,13 +207,14 @@ test "emit_cc_flags_for_cpu: Release asks -flto=thin only when the linker can re
 /// a native Release compile only. WebAssembly clamps `Full` to ThinLTO (`wasm-ld` owns its own
 /// LTO) while honoring explicit `LtoMode.Off`, and Dev/Test stay native `-O0` objects.
 test "emit_cc_flags_for_cpu: full LTO asks -flto=full on native Release only, wasm clamps full to thin and Dev/Test stay native" {
+    let rf0 = blood.drive_core.LLVM_COLD_CALLSITE_REL_FREQ_ZERO
     let full = emit_cc_flags_for_cpu(blood.drive_core.EmitPurpose.Release, "x86_64-pc-linux-gnu\n", "", blood.drive_core.LtoMode.Full)
     assert cc_flags_eq(full, [
-        "-O3", "-flto=full", "-march=x86-64-v3",
+        "-O3", "-mllvm", rf0.clone(), "-flto=full", "-march=x86-64-v3",
         "-ffp-contract=off", "-Wno-override-module", "-ffunction-sections", "-fdata-sections", "-faddrsig", "-Werror=frame-larger-than",
     ])
     let mac_full = emit_cc_flags_for_cpu(blood.drive_core.EmitPurpose.Release, "arm64-apple-darwin", "", blood.drive_core.LtoMode.Full)
-    assert mac_full[1] == "-flto=full" && mac_full[2] == "-mcpu=apple-m1" && !mac_full.contains("-flto=thin")
+    assert mac_full[1] == "-mllvm" && mac_full[2] == rf0 && mac_full[3] == "-flto=full" && mac_full[4] == "-mcpu=apple-m1" && !mac_full.contains("-flto=thin")
     let win_full = emit_cc_flags_for_cpu(blood.drive_core.EmitPurpose.Release, "x86_64-pc-windows-msvc", "", blood.drive_core.LtoMode.Full)
     assert win_full.contains("-flto=full") && !win_full.contains("-flto=thin")
     for w in ["wasm32-unknown-unknown", "wasm32-wasip1"] {
@@ -603,8 +605,9 @@ test "CcIdentity keeps different Apple clang versions and Linux triples apart" {
 }
 
 test "cc_identity_flags pins Darwin and passes --target= for ELF cross-targets and Windows, and cc_target_normalized drops only the kernel suffix" {
+    let rf0 = blood.drive_core.LLVM_COLD_CALLSITE_REL_FREQ_ZERO
     let mac_rel = cc_identity_flags(blood.drive_core.EmitPurpose.Release, "arm64-apple-darwin27.0.0", "", blood.drive_core.LtoMode.Thin)
-    assert mac_rel[0] == "-O3" && mac_rel[1] == "-flto=thin" && mac_rel[2] == "-mcpu=apple-m1" && !mac_rel.contains("-faddrsig")
+    assert mac_rel[0] == "-O3" && mac_rel[1] == "-mllvm" && mac_rel[2] == rf0 && mac_rel[3] == "-flto=thin" && mac_rel[4] == "-mcpu=apple-m1" && !mac_rel.contains("-faddrsig")
     assert mac_rel[mac_rel.len() - 1] == "--target=arm64-apple-macosx15.0"
     let intel = cc_identity_flags(blood.drive_core.EmitPurpose.Test, "x86_64-apple-darwin23.1.0", "", blood.drive_core.LtoMode.Thin)
     assert intel[intel.len() - 1] == "--target=x86_64-apple-macosx15.0" && !intel.contains("-faddrsig")
@@ -7481,4 +7484,81 @@ test "b2685: emit_cc_flags_for_cpu includes -Werror=frame-larger-than and stderr
     assert win.contains("-Werror=frame-larger-than")
     let wasm = emit_cc_flags_for_cpu(blood.drive_core.EmitPurpose.Release, "wasm32-wasip1", "", blood.drive_core.LtoMode.Off)
     assert wasm.contains("-Werror=frame-larger-than")
+}
+
+/// Issue #1308 real-clang regression: Release flags inline small helpers across a 100-arm switch
+/// via Clang while keeping `noinline`, `cold noinline`, and PGO-profiled cold callsites out of line.
+test "issue 1308: Release clang flags inline 100-arm switch helper while preserving noinline, cold, and PGO cold callsites" {
+    provide { std.os.Libc } {
+        let dir = std.os.temp_dir("/tmp", "emit-cc-1308")?
+        defer { std.os.remove_all(dir) ?? () }
+        let cc_path = blood.drive_core.cc_program()
+        let rel_cc = probe_cc(cc_path, blood.drive_core.EmitPurpose.Release)?
+        let ir = libllvm_issue_1308_ir(rel_cc.target)
+        let ir_path = "$dir/switch100.ll"
+        let asm_path = "$dir/switch100.s"
+        let ir_bytes = std.bytes.of_str(ir)
+        std.os.replace_file(ir_path, ir_bytes.view_of(), std.os.Durability.RenameOnly)?
+        let cmd = std.sys.command(cc_path)
+        cmd.env = Option.Some(native_cc_env())
+        std.sys.arg(mut cmd, "-S")
+        for f in rel_cc.flags {
+            if f == "-flto=thin" || f == "-flto=full" { continue }
+            std.sys.arg(mut cmd, f)
+        }
+        std.sys.arg(mut cmd, "-o")
+        std.sys.arg(mut cmd, asm_path)
+        std.sys.arg(mut cmd, "--")
+        std.sys.arg(mut cmd, ir_path)
+        let r = provide { std.sys.SystemProcess } { std.sys.Process.run_status(cmd)? }
+        assert blood.drive_core.exit_code(r.status) == 0u32
+        let asm_buf = std.bytes.Bytes.new()
+        std.os.read_file(asm_path, mut asm_buf)?
+        let asm = std.bytes.to_str(asm_buf.view_of())?
+        assert !libllvm_asm_defines_sym(asm, "issue1308_read_small")
+        assert libllvm_asm_defines_sym(asm, "issue1308_never_fn")
+        assert libllvm_asm_defines_sym(asm, "issue1308_cold_fn")
+
+        // PGO negative control: when a ProfileSummary marks a callsite genuinely cold,
+        // -cold-callsite-rel-freq=0 does NOT override LLVM's profile-guided cold threshold (45).
+        let pgo_ir = "source_filename = \"blood\"\ntarget triple = \"${rel_cc.target}\"\n"
+        pgo_ir.push("define internal fastcc i64 @issue1308_pgo_helper(ptr noalias readonly nocapture %p, i64 %key) !prof !10 {\n")
+        pgo_ir.push("entry:\n  %rem = urem i64 %key, 682\n  %i0 = mul nuw i64 %rem, 6\n")
+        pgo_ir.push("  %p0 = getelementptr inbounds i64, ptr %p, i64 %i0\n  %v0 = load i64, ptr %p0, align 8\n  %c0 = icmp eq i64 %v0, %key\n  br i1 %c0, label %r0, label %s1\n")
+        pgo_ir.push("r0:\n  ret i64 %i0\ns1:\n  %i1 = add nuw i64 %i0, 1\n  %p1 = getelementptr inbounds i64, ptr %p, i64 %i1\n  %v1 = load i64, ptr %p1, align 8\n  %c1 = icmp eq i64 %v1, %key\n  br i1 %c1, label %r1, label %s2\n")
+        pgo_ir.push("r1:\n  ret i64 %i1\ns2:\n  %i2 = add nuw i64 %i0, 2\n  %p2 = getelementptr inbounds i64, ptr %p, i64 %i2\n  %v2 = load i64, ptr %p2, align 8\n  %c2 = icmp eq i64 %v2, %key\n  br i1 %c2, label %r2, label %s3\n")
+        pgo_ir.push("r2:\n  ret i64 %i2\ns3:\n  %i3 = add nuw i64 %i0, 3\n  %p3 = getelementptr inbounds i64, ptr %p, i64 %i3\n  %v3 = load i64, ptr %p3, align 8\n  %c3 = icmp eq i64 %v3, %key\n  br i1 %c3, label %r3, label %s4\n")
+        pgo_ir.push("r3:\n  ret i64 %i3\ns4:\n  %i4 = add nuw i64 %i0, 4\n  %p4 = getelementptr inbounds i64, ptr %p, i64 %i4\n  %v4 = load i64, ptr %p4, align 8\n  %c4 = icmp eq i64 %v4, %key\n  br i1 %c4, label %r4, label %s5\n")
+        pgo_ir.push("r4:\n  ret i64 %i4\ns5:\n  %i5 = add nuw i64 %i0, 5\n  %p5 = getelementptr inbounds i64, ptr %p, i64 %i5\n  %v5 = load i64, ptr %p5, align 8\n  %c5 = icmp eq i64 %v5, %key\n  br i1 %c5, label %r5, label %miss\n")
+        pgo_ir.push("r5:\n  ret i64 %i5\nmiss:\n  ret i64 %key\n}\n")
+        pgo_ir.push("define i64 @issue1308_pgo_caller(i1 %cond, ptr %p, i64 %k) !prof !11 {\nentry:\n  br i1 %cond, label %rare, label %common, !prof !12\nrare:\n  %a = call fastcc i64 @issue1308_pgo_helper(ptr %p, i64 %k)\n  %b = call fastcc i64 @issue1308_pgo_helper(ptr %p, i64 %a)\n  %s = add i64 %a, %b\n  ret i64 %s\ncommon:\n  ret i64 %k\n}\n")
+        pgo_ir.push("define i64 @issue1308_pgo_hot(ptr %p, i64 %k) noinline !prof !13 {\n  %a = call fastcc i64 @issue1308_pgo_helper(ptr %p, i64 %k)\n  ret i64 %a\n}\n")
+        pgo_ir.push("!llvm.module.flags = !{!0}\n!0 = !{i32 1, !\"ProfileSummary\", !1}\n!1 = !{!2, !3, !4, !5, !6, !7, !8, !9}\n")
+        pgo_ir.push("!2 = !{!\"ProfileFormat\", !\"InstrProf\"}\n!3 = !{!\"TotalCount\", i64 1000000}\n!4 = !{!\"MaxCount\", i64 1000000}\n")
+        pgo_ir.push("!5 = !{!\"MaxInternalCount\", i64 1000000}\n!6 = !{!\"MaxFunctionCount\", i64 1000000}\n!7 = !{!\"NumCounts\", i64 10}\n")
+        pgo_ir.push("!8 = !{!\"NumFunctions\", i64 3}\n!9 = !{!\"DetailedSummary\", !14}\n!14 = !{!15, !16, !17}\n")
+        pgo_ir.push("!15 = !{i32 10000, i64 100000, i32 1}\n!16 = !{i32 990000, i64 100, i32 2}\n!17 = !{i32 999999, i64 1, i32 3}\n")
+        pgo_ir.push("!10 = !{!\"function_entry_count\", i64 1000}\n!11 = !{!\"function_entry_count\", i64 1000000}\n!12 = !{!\"branch_weights\", i32 1, i32 999999}\n!13 = !{!\"function_entry_count\", i64 500}\n")
+        let pgo_ir_path = "$dir/pgo_cold.ll"
+        let pgo_asm_path = "$dir/pgo_cold.s"
+        let pgo_bytes = std.bytes.of_str(pgo_ir)
+        std.os.replace_file(pgo_ir_path, pgo_bytes.view_of(), std.os.Durability.RenameOnly)?
+        let pgo_cmd = std.sys.command(cc_path)
+        pgo_cmd.env = Option.Some(native_cc_env())
+        std.sys.arg(mut pgo_cmd, "-S")
+        for f in rel_cc.flags {
+            if f == "-flto=thin" || f == "-flto=full" { continue }
+            std.sys.arg(mut pgo_cmd, f)
+        }
+        std.sys.arg(mut pgo_cmd, "-o")
+        std.sys.arg(mut pgo_cmd, pgo_asm_path)
+        std.sys.arg(mut pgo_cmd, "--")
+        std.sys.arg(mut pgo_cmd, pgo_ir_path)
+        let pr = provide { std.sys.SystemProcess } { std.sys.Process.run_status(pgo_cmd)? }
+        assert blood.drive_core.exit_code(pr.status) == 0u32
+        let pgo_buf = std.bytes.Bytes.new()
+        std.os.read_file(pgo_asm_path, mut pgo_buf)?
+        let pgo_asm = std.bytes.to_str(pgo_buf.view_of())?
+        assert libllvm_asm_defines_sym(pgo_asm, "issue1308_pgo_helper")
+    }
 }

@@ -231,7 +231,7 @@ priv fn emit_cc_flags_for_resolved(purpose: blood.drive_core.EmitPurpose, target
             v
         }
         .Release => {
-            let v: Vec<str> = ["-O3"]
+            let v: Vec<str> = ["-O3", "-mllvm", blood.drive_core.LLVM_COLD_CALLSITE_REL_FREQ_ZERO]
             let mode: blood.drive_core.LtoMode = if wasm && !(lto is blood.drive_core.LtoMode.Off) { blood.drive_core.LtoMode.Thin } else { lto }
             if blood.drive_core.lto_clang_flag(mode) is .Some(flag) { v.push(flag) }
             emit_cc_cpu_flags(target, resolved, mut v)

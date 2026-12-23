@@ -37,6 +37,16 @@ priv shareable extern service LlvmC {
     @indirect fn verify(fp: u64, m: u64, action: i32, mut msg: u64) -> i32
     @indirect fn passes(fp: u64, m: u64, p: str, tm: u64, pbo: u64) -> u64
     @indirect fn emit_buf(fp: u64, tm: u64, m: u64, kind: i32, mut msg: u64, mut out_buf: u64) -> i32
+    @indirect fn parse_cli(fp: u64, argc: i32, mut argv: LibllvmCliArgv, overview: Option<LibllvmPtr>)
+}
+
+/// NUL-terminated `const char *const *` argv buffer passed once to `LLVMParseCommandLineOptions`.
+@derive(Copy)
+@repr(C)
+priv struct LibllvmCliArgv {
+    priv a0: u64
+    priv a1: u64
+    priv end: u64
 }
 
 /// Bumped whenever the same IR and options compile to other bytes, so object keys (which fold it in) move.
@@ -82,7 +92,8 @@ priv shareable extern service LlvmC {
 /// 20: adds 22 untimed CLI/service/diagnostic prefixes to `COLD_PREFIXES`.
 /// 21: removes 1 subsumed prefix and adds 83 untimed package-management/run/profile/query/CLI/Windows/wasm/header prefixes to `COLD_PREFIXES`.
 /// 22: drops 8 prefixes (7 dead: `sim`, `telemetry`, `diag_span`, `blood.forge.`, `pub_`, `prof_tiny_`, `tiny_evicted_`; plus unwired `drive_core.api_` pending `Batch "drive-api"` removal) from `COLD_PREFIXES`.
-pub const LIBLLVM_RECIPE: str = "22"
+/// 23: applies `-cold-callsite-rel-freq=0` via `LLVMParseCommandLineOptions` on load so large `match` arms are not falsely throttled to threshold 45 without a profile.
+pub const LIBLLVM_RECIPE: str = "23"
 
 /// The libLLVM tier for code that runs at most once (the `EntryShard`, an all-cold `FnShard`):
 /// [[libllvm_pass_pipeline]]'s `always-inline,function(sroa,early-cse,simplifycfg,dce)` at
@@ -144,7 +155,7 @@ pub struct Llvm {
     priv is_tls: u64, priv unnamed: u64, priv is_const: u64, priv init: u64, priv is_null: u64, priv operands: u64, priv operand: u64, priv is_global: u64
     priv value_name: u64, priv get_section: u64, priv set_section: u64, priv pbo_slp: u64, priv pbo_li: u64, priv pbo_lu: u64, priv named_global: u64, priv add_global: u64
     priv type_of: u64, priv set_init: u64, priv set_linkage: u64, priv delete_global: u64, priv zext: u64
-    priv is_cint: u64, priv is_undef: u64
+    priv is_cint: u64, priv is_undef: u64, priv parse_cli: u64
 }
 
 /// Whether this libLLVM's parse call takes ownership of the `MemBuf` it is handed (LLVM 18–21
@@ -235,8 +246,22 @@ priv fn libllvm_bind_handle(h: u64, path: str) -> Llvm needs { LlvmC } fails { L
         set_init: libllvm_sym(h, "SetInitializer")?, set_linkage: libllvm_sym(h, "SetLinkage")?,
         delete_global: libllvm_sym(h, "DeleteGlobal")?, zext: libllvm_sym(h, "ConstIntGetZExtValue")?,
         is_cint: libllvm_sym(h, "IsAConstantInt")?, is_undef: libllvm_sym(h, "IsUndef")?,
+        parse_cli: libllvm_sym(h, "ParseCommandLineOptions")?,
     }
     l
+}
+
+/// Applies Blood's process-wide LLVM backend options once on `libLLVM` load (under
+/// `LIBLLVM_LOAD_LOCK`, before any `PoolTasks` worker starts), keeping in-process Release inlining
+/// aligned with Clang's `-mllvm -cold-callsite-rel-freq=0` while leaving `-O0`, `-Ocold`,
+/// `-Os`/`-Oz`, `@cold`, and `@inline(never)` unaffected.
+priv fn libllvm_apply_cli_options(l: Llvm) {
+    let argv = LibllvmCliArgv {
+        a0: std.ffi.cstr_static("blood").as_ptr(),
+        a1: std.ffi.cstr_static("-cold-callsite-rel-freq=0").as_ptr(),
+        end: 0u64,
+    }
+    provide { LlvmC } { LlvmC.parse_cli(l.parse_cli, 2i32, mut argv, Option<LibllvmPtr>.None) }
 }
 
 /// Per-tier metadata shared across scheduling, tracing, `PassBuilderOptions`, and codegen so

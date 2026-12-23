@@ -84,7 +84,7 @@ test "elf staticlib: target predicates, tool selection policy, keep list and arg
     let thin_plan = LinkPlan { knobs: LinkKnobs { lto: LtoMode.Thin }, ..base_plan.clone() }
     assert elf_staticlib_needs_lto_prelink(thin_plan)
     assert elf_staticlib_lto_prelink_argv(thin_plan, "r.rsp", "-prelink.o") == [
-        "--rsp-quoting=posix", "-r", "--lto-O3", "-mllvm", "-relocation-model=pic", "@r.rsp", "-o", "./-prelink.o",
+        "--rsp-quoting=posix", "-r", "--lto-O3", "-mllvm", "-relocation-model=pic", "-mllvm", LLVM_COLD_CALLSITE_REL_FREQ_ZERO.clone(), "@r.rsp", "-o", "./-prelink.o",
     ]
     let full_os = LinkPlan {
         knobs: LinkKnobs { lto: LtoMode.Full, opt: .Some(OptLevel.Os), thinlto_jobs: .Some(4u64) },
@@ -94,7 +94,7 @@ test "elf staticlib: target predicates, tool selection policy, keep list and arg
     }
     assert elf_staticlib_needs_lto_prelink(full_os)
     assert elf_staticlib_lto_prelink_argv(full_os, "r.rsp", "prelink.o") == [
-        "--rsp-quoting=posix", "-r", "--lto-O2", "-mllvm", "-relocation-model=pic",
+        "--rsp-quoting=posix", "-r", "--lto-O2", "-mllvm", "-relocation-model=pic", "-mllvm", LLVM_COLD_CALLSITE_REL_FREQ_ZERO.clone(),
         "-mllvm", "-mattr=+v8.2a,+dotprod", "@r.rsp", "-o", "prelink.o",
     ]
     let thin_tuned = LinkPlan {
@@ -103,12 +103,12 @@ test "elf staticlib: target predicates, tool selection policy, keep list and arg
         ..base_plan.clone()
     }
     assert elf_staticlib_lto_prelink_argv(thin_tuned, "r.rsp", "@prelink.o") == [
-        "--rsp-quoting=posix", "-r", "--lto-O1", "-mllvm", "-relocation-model=pic",
+        "--rsp-quoting=posix", "-r", "--lto-O1", "-mllvm", "-relocation-model=pic", "-mllvm", LLVM_COLD_CALLSITE_REL_FREQ_ZERO.clone(),
         "--thinlto-jobs=$THINLTO_MAX_JOBS", "-mllvm", "-mcpu=x86-64-v3", "@r.rsp", "-o", "./@prelink.o",
     ]
     let thin_oz = LinkPlan { knobs: LinkKnobs { lto: LtoMode.Thin, opt: .Some(OptLevel.Oz), thinlto_jobs: .Some(0u64) }, ..base_plan }
     assert elf_staticlib_lto_prelink_argv(thin_oz, "r.rsp", "prelink.o") == [
-        "--rsp-quoting=posix", "-r", "--lto-O2", "-mllvm", "-relocation-model=pic", "@r.rsp", "-o", "prelink.o",
+        "--rsp-quoting=posix", "-r", "--lto-O2", "-mllvm", "-relocation-model=pic", "-mllvm", LLVM_COLD_CALLSITE_REL_FREQ_ZERO.clone(), "@r.rsp", "-o", "prelink.o",
     ]
     assert elf_staticlib_localize_argv("k.list", "raw.o", "loc.o") == ["--keep-global-symbols=k.list", "raw.o", "loc.o"]
     assert elf_staticlib_localize_argv("k.list", "@raw.o", "-loc.o") == ["--keep-global-symbols=k.list", "./@raw.o", "./-loc.o"]

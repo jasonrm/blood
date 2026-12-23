@@ -402,9 +402,16 @@ priv struct BackingSpecScan {
 }
 
 /// Record a forwarded driver/backend/plugin flag at `flags[i]` and return how many argv entries
-/// (`1` or `2`) were consumed.
+/// (`1` or `2`) were consumed. Blood's own canonical Release pair
+/// `-mllvm -cold-callsite-rel-freq=0` stays eligible (and folds into `ordered_flags` so prebuilt
+/// backing objects key distinctly); every other forwarded flag fails closed.
 priv fn emit_backing_scan_forwarded(mut scan: BackingSpecScan, flags: [str], i: u64, f: str) -> u64 {
     let n = flags.len()
+    if f == "-mllvm" && i + 1u64 < n && flags[i + 1u64] == blood.drive_core.LLVM_COLD_CALLSITE_REL_FREQ_ZERO {
+        scan.ordered_flags.push(f.clone())
+        scan.ordered_flags.push(flags[i + 1u64].clone())
+        return 2u64
+    }
     scan.has_unsupported_flag = true
     if f == "-Xclang"
         && i + 3u64 < n
