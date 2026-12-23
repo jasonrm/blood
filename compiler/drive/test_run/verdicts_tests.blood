@@ -3541,16 +3541,16 @@ test "K2 verdicts: missing search dirs keep caching and skip reasons are recorde
         assert k2_verdicts_native_skip(v_off, "pkg") is .None
         let v_skip = k2_verdicts_open("$dir/v_skip", "", .ReadWrite, blood.zero_hash(), blood.zero_hash())
         let first_one: K2NativeSkip = .MissingFile { path: "first.h" }
-        k2_verdicts_record_native_skip(mut v_skip, "pkg", first_one)
+        k2_verdicts_record_native_skip(mut v_skip, "pkg", move first_one)
         let first_text = k2_verdicts_native_skip(v_skip, "pkg") ?? ""
         assert first_text.contains("first.h")
         let second_one: K2NativeSkip = .Unreadable { path: "second.h" }
-        k2_verdicts_record_native_skip(mut v_skip, "pkg", second_one)
+        k2_verdicts_record_native_skip(mut v_skip, "pkg", move second_one)
         let second_text = k2_verdicts_native_skip(v_skip, "pkg") ?? ""
         assert second_text == first_text && !second_text.contains("second.h")
 
         if std.os.target_os() >= 2u8 { return }
-        // 10. Pre-upgrade v1 native-memo sidecars (old row key or v1 framing) are ignored.
+        // 10. Pre-upgrade v2 native-memo sidecars (old row key or v2 framing) are ignored.
         let v1_memo_dir = "$dir/native-memo-v1"
         let stale_hdr = "$root/inc/present.h"
         assert kv_touch_stamp(stale_hdr, "200102030405")?
@@ -3569,8 +3569,8 @@ test "K2 verdicts: missing search dirs keep caching and skip reasons are recorde
         let stale_seed = std.bytes.of_str("stale")
         let stale_digest = blood.digest("test.k2.native-memo.v1-stale", stale_seed.view_of())
         let stale_entries: Vec<K2CcMemo> = [K2CcMemo { generation: seed_entries[0].generation, content: stale_digest }]
-        let .Some(v1_framed) = k2_pack_enveloped("b2.drive.k2-verdict.native-memo.v1", stale_entries) else { assert false; return }
-        let v1_row_key = blood.digest("b2.drive.k2-verdict.native-memo.v1", v1_row_bytes.view_of())
+        let .Some(v1_framed) = k2_pack_enveloped("b2.drive.k2-verdict.native-memo.v2", stale_entries) else { assert false; return }
+        let v1_row_key = blood.digest("b2.drive.k2-verdict.native-memo.v2", v1_row_bytes.view_of())
         let v1_memo_path = k2_native_memo_path(v1_memo_dir, v1_row_key)
         std.sys.Fs.write(v1_memo_path, v1_framed)?
         std.sys.Fs.write(v2_memo_path, v1_framed)?
@@ -3587,5 +3587,115 @@ test "K2 verdicts: missing search dirs keep caching and skip reasons are recorde
         }
         assert cycle_skip is .SymlinkCycle { .. }
         assert k2_native_fingerprint(K2NativeRow { include_dirs: ["$dir/cycle"] }) is .None
+    }
+}
+
+priv fn kv_make_sparse(path: str, len: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    try { std.sys.Fs.truncate(fd, len)? } catch {
+        e => { std.sys.Fs.close_quiet(move fd); fail e }
+    }
+    std.sys.Fs.close(move fd)?
+}
+
+test "K2 verdicts: library-only dirs stay flat, unsafe search prefixes fail closed, and skip notes drop home prefix" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "k2-verdict-flat-lib")?
+        defer { std.os.remove_all(dir) ?? () }
+        let memo = K2NativeMemo {}
+
+        // 1. Library-only search dirs stay flat: direct files fingerprint, nested dirs are ignored.
+        std.os.mkdir_all("$dir/lib_only/node_modules/pkg")?
+        std.sys.Fs.write("$dir/lib_only/libfoo.a", std.bytes.of_str("archive-one"))?
+        std.sys.Fs.write("$dir/lib_only/node_modules/pkg/nested.txt", std.bytes.of_str("nested-one"))?
+        kv_make_sparse("$dir/lib_only/node_modules/pkg/huge.bin", K2_VERDICT_READ_LIMIT + 1u64)?
+        let flat_row = K2NativeRow { lib_dirs: ["$dir/lib_only"] }
+        let .Some(fp0) = k2_native_fingerprint(flat_row) else { assert false; return }
+        assert k2_native_fingerprint(K2NativeRow { ld_flags: ["-L$dir/lib_only"] }) is .Some(_)
+        assert k2_native_fingerprint(K2NativeRow { ld_flags: ["-Wl,-rpath,$dir/lib_only"] }) is .Some(_)
+        std.sys.Fs.write("$dir/lib_only/node_modules/pkg/nested.txt", std.bytes.of_str("nested-two"))?
+        std.os.mkdir_all("$dir/lib_only/extra_subdir")?
+        std.sys.Fs.write("$dir/lib_only/extra_subdir/x.txt", std.bytes.of_str("extra"))?
+        assert k2_native_fingerprint(flat_row) == .Some(fp0)
+        std.sys.Fs.remove_tree("$dir/lib_only/extra_subdir")?
+        assert k2_native_fingerprint(flat_row) == .Some(fp0)
+        std.sys.Fs.write("$dir/lib_only/libfoo.a", std.bytes.of_str("archive-two"))?
+        let .Some(fp1) = k2_native_fingerprint(flat_row) else { assert false; return }
+        assert fp1 != fp0
+
+        // 2. A directory listed as both include and library dir is fingerprinted recursively.
+        std.sys.Fs.remove("$dir/lib_only/node_modules/pkg/huge.bin")?
+        let dual_row = K2NativeRow { include_dirs: ["$dir/lib_only"], lib_dirs: ["$dir/lib_only"] }
+        let .Some(dual_before) = k2_native_fingerprint(dual_row) else { assert false; return }
+        std.sys.Fs.write("$dir/lib_only/node_modules/pkg/nested.txt", std.bytes.of_str("nested-three"))?
+        let .Some(dual_after) = k2_native_fingerprint(dual_row) else { assert false; return }
+        assert dual_after != dual_before
+
+        // 3. A direct oversized file in a flat library dir still fails closed with TooLarge.
+        std.os.mkdir_all("$dir/lib_big")?
+        kv_make_sparse("$dir/lib_big/libhuge.a", K2_VERDICT_READ_LIMIT + 1u64)?
+        let big_out = k2_native_fingerprint_outcome(K2NativeRow { lib_dirs: ["$dir/lib_big"] }, "", false, false, mut memo)
+        let big_skip = match big_out {
+            .Skip { why } => why,
+            .Ok { .. } => { assert false; return }
+        }
+        assert big_skip is .TooLarge { .. }
+
+        // 4. `-isystem-after` and `=`/`-`/`@`/`$` search-dir prefixes fail closed.
+        assert k2_native_fingerprint_outcome(K2NativeRow { c_flags: ["-isystem-after", "$dir/missing"] }, "", false, false, mut memo) is .Skip { why: .InvalidDirs }
+        assert k2_native_fingerprint_outcome(K2NativeRow { c_flags: ["-isystem-after$dir/missing"] }, "", false, false, mut memo) is .Skip { why: .InvalidDirs }
+        assert k2_native_fingerprint_outcome(K2NativeRow { include_dirs: ["=/sysroot/inc"] }, "", false, false, mut memo) is .Skip { why: .InvalidDirs }
+        assert k2_native_fingerprint_outcome(K2NativeRow { include_dirs: ["-foo"] }, "", false, false, mut memo) is .Skip { why: .InvalidDirs }
+        assert k2_native_fingerprint_outcome(K2NativeRow { include_dirs: ["@rsp"] }, "", false, false, mut memo) is .Skip { why: .InvalidDirs }
+        assert k2_native_fingerprint_outcome(K2NativeRow { include_dirs: ["$$ORIGIN/inc"] }, "", false, false, mut memo) is .Skip { why: .InvalidDirs }
+        assert k2_native_fingerprint_outcome(K2NativeRow { lib_dirs: ["=usr/lib"] }, "", false, false, mut memo) is .Skip { why: .InvalidDirs }
+        assert k2_native_fingerprint_outcome(K2NativeRow { lib_dirs: ["-L"] }, "", false, false, mut memo) is .Skip { why: .InvalidDirs }
+        assert k2_native_fingerprint_outcome(K2NativeRow { lib_dirs: ["@rsp"] }, "", false, false, mut memo) is .Skip { why: .InvalidDirs }
+        assert k2_native_fingerprint_outcome(K2NativeRow { lib_dirs: ["$$ORIGIN/lib"] }, "", false, false, mut memo) is .Skip { why: .InvalidDirs }
+        assert k2_native_fingerprint_outcome(K2NativeRow { units: [blood.drive_core.NativeUnitGroup { include_dirs: ["=/sysroot/u"] }] }, "", false, false, mut memo) is .Skip { why: .InvalidDirs }
+
+        // 5. Skip labels and notes drop internal home keys; raw keys still deduplicate separately.
+        assert k2_native_skip_label("home:0:pkg/ui") == "pkg/ui"
+        assert k2_native_skip_label("home:12:") == "."
+        assert k2_native_skip_label("home:3:<none>") == "."
+        assert k2_native_skip_label("home:0:a:b") == "a:b"
+        assert k2_native_skip_label("<none>") == "."
+        assert k2_native_skip_label("") == "."
+        assert k2_native_skip_label("app") == "app"
+        let note_skip: K2NativeSkip = .MissingFile { path: "x.h" }
+        let label_note = k2_native_skip_note("home:0:pkg/ui", note_skip)
+        assert label_note.starts_with("note: test verdict cache disabled for pkg/ui: ") && !label_note.contains("home:")
+        let dot_note = k2_native_skip_note("home:0:", note_skip)
+        assert dot_note.starts_with("note: test verdict cache disabled for .: ")
+        let v_skip2 = k2_verdicts_open("$dir/v_skip2", "", .ReadWrite, blood.zero_hash(), blood.zero_hash())
+        let raw_one: K2NativeSkip = .MissingFile { path: "one.h" }
+        k2_verdicts_record_native_skip(mut v_skip2, "home:0:pkg/ui", move raw_one)
+        let raw_two: K2NativeSkip = .MissingFile { path: "two.h" }
+        k2_verdicts_record_native_skip(mut v_skip2, "home:1:pkg/ui", move raw_two)
+        let raw_three: K2NativeSkip = .MissingFile { path: "three.h" }
+        k2_verdicts_record_native_skip(mut v_skip2, "home:0:pkg/ui", move raw_three)
+        let raw_a = k2_verdicts_native_skip(v_skip2, "home:0:pkg/ui") ?? ""
+        let raw_b = k2_verdicts_native_skip(v_skip2, "home:1:pkg/ui") ?? ""
+        assert raw_a.contains("one.h") && !raw_a.contains("three.h")
+        assert raw_b.contains("two.h")
+
+        if std.os.target_os() >= 2u8 { return }
+        // 6. Flat library dirs skip symlinked subdirectories and nested loops, but direct dangling symlinks fail closed.
+        kf_make_symlink("$dir/lib_only/node_modules", "$dir/lib_only/node_modules/loop")?
+        kf_make_symlink("$dir/lib_only/node_modules", "$dir/lib_only/dir_link")?
+        assert k2_native_fingerprint(flat_row) is .Some(_)
+        std.sys.Fs.write("$dir/ext_lib.a", std.bytes.of_str("ext-one"))?
+        kf_make_symlink("$dir/ext_lib.a", "$dir/lib_only/liblink.a")?
+        let .Some(link_before) = k2_native_fingerprint(flat_row) else { assert false; return }
+        std.sys.Fs.write("$dir/ext_lib.a", std.bytes.of_str("ext-two"))?
+        let .Some(link_after) = k2_native_fingerprint(flat_row) else { assert false; return }
+        assert link_after != link_before
+        std.sys.Fs.remove("$dir/ext_lib.a")?
+        let dangling = k2_native_fingerprint_outcome(flat_row, "", false, false, mut memo)
+        let dangling_skip = match dangling {
+            .Skip { why } => why,
+            .Ok { .. } => { assert false; return }
+        }
+        assert dangling_skip is .Unreadable { .. }
     }
 }

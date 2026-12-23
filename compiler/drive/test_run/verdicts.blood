@@ -16,10 +16,10 @@ const K2_VERDICT_DOMAIN: str = "b2.drive.k2-verdict.v3"
 const K2_VERDICT_KEY_DOMAIN: str = "b2.drive.k2-verdict.key.v5"
 const K2_VERDICT_CONTEXT_DOMAIN: str = "b2.drive.k2-verdict.context.v7"
 const K2_VERDICT_PURE_CONTEXT_DOMAIN: str = "b2.drive.k2-verdict.pure-context.v2"
-const K2_VERDICT_NATIVE_DOMAIN: str = "b2.drive.k2-verdict.native.v5"
+const K2_VERDICT_NATIVE_DOMAIN: str = "b2.drive.k2-verdict.native.v6"
 const K2_VERDICT_CC_MEMO_DOMAIN: str = "b2.drive.k2-verdict.cc-memo.v5"
 /// Bump whenever K2_VERDICT_NATIVE_DOMAIN changes; cached per-file digests are keyed by it.
-const K2_VERDICT_NATIVE_MEMO_DOMAIN: str = "b2.drive.k2-verdict.native-memo.v2"
+const K2_VERDICT_NATIVE_MEMO_DOMAIN: str = "b2.drive.k2-verdict.native-memo.v3"
 const K2_VERDICT_FILE_LIMIT: u64 = 1048576
 /// Byte ceiling for a per-row native file-stamp memo (fits `K2_VERDICT_TREE_FILES` entries plus framing).
 const K2_VERDICT_NATIVE_MEMO_LIMIT: u64 = 4_194_304
@@ -148,19 +148,37 @@ fn k2_verdicts_record_native(mut verdicts: K2Verdicts, move pkg: str, print: Opt
     }
 }
 
-priv fn k2_verdicts_record_native_skip(mut verdicts: K2Verdicts, move pkg: str, skip: K2NativeSkip) needs { std.os.Libc } {
+/// Human-facing label for a raw verdict package key (`k2_pkg_home_key`): `"home:<idx>:<root>"`
+/// prints as `<root>` (or `"."` when empty or `<none>`), and empty or `<none>` print as `"."`.
+priv fn k2_native_skip_label(pkg: str) -> str {
+    if pkg.starts_with("home:") {
+        let root = k2_pkg_home_root(pkg)
+        if root == "" || root == "<none>" { return "." }
+        return root
+    }
+    if pkg == "" || pkg == "<none>" { return "." }
+    pkg.clone()
+}
+
+/// One sanitized stderr note for a skipped native fingerprint, naming the package's label.
+priv fn k2_native_skip_note(pkg: str, skip: K2NativeSkip) -> str {
+    let why_text = skip.summary()
+    let note = "note: test verdict cache disabled for ${k2_native_skip_label(pkg)}: $why_text"
+    k2_sanitize_terminal_text(move note, false)
+}
+
+priv fn k2_verdicts_record_native_skip(mut verdicts: K2Verdicts, move pkg: str, move skip: K2NativeSkip) needs { std.os.Libc } {
     let prev = std.mem.replace<K2Verdicts>(mut verdicts, .Off)
     match move prev {
         .Off => ()
         .On(store) => {
             if !store.native_skips.contains_str(pkg) {
-                let why_text = skip.summary()
-                let note = "note: test verdict cache disabled for $pkg: $why_text"
                 let announce = !(store.access is .RevokeOnly { .. }) && !blood.drive_core.env_is_one("BLOOD_NO_VERDICT_CACHE")
-                store.native_skips.insert(move pkg, skip.clone())
+                let note = if announce { k2_native_skip_note(pkg, skip) } else { "" }
+                store.native_skips.insert(move pkg, move skip)
                 if announce {
                     provide { std.sys.SystemStdio } {
-                        std.sys.Stdio.eprintln(k2_sanitize_terminal_text(move note, false))
+                        std.sys.Stdio.eprintln(note)
                     }
                 }
             }
@@ -835,7 +853,7 @@ fn k2_push_flag_dirs(mut dirs: Vec<str>, flags: Vec<str>) -> bool {
     let i: u64 = 0
     while i < flags.len() {
         let f = flags[i]
-        if f == "-I-" || f.starts_with("-I=") || f.starts_with("-iquote=") || f.starts_with("-isystem=") || f.starts_with("-idirafter=") {
+        if f == "-I-" || f.starts_with("-I=") || f.starts_with("-iquote=") || f.starts_with("-isystem=") || f.starts_with("-idirafter=") || f.starts_with("-isystem-after") {
             return false
         }
         if f == "-I" || f == "-iquote" || f == "-isystem" || f == "-idirafter" {
@@ -859,6 +877,8 @@ fn k2_push_flag_dirs(mut dirs: Vec<str>, flags: Vec<str>) -> bool {
     true
 }
 
+/// Rejects empty, sysroot-prefixed (`=`), flag-like (`-`), response-file (`@`), and variable (`$`)
+/// entries before deduplicating into `dirs`.
 fn k2_push_ld_dir(mut dirs: Vec<str>, dir: str) -> bool {
     if dir == "" || dir.starts_with("=") || dir.starts_with("-") || dir.starts_with("@") || dir.starts_with("$") {
         return false
@@ -941,33 +961,48 @@ fn k2_push_ld_flag_dirs(mut dirs: Vec<str>, flags: Vec<str>) -> bool {
     true
 }
 
-/// Every directory whose files can shape `row`'s C compile or native link: declared
-/// `include_dirs`, parent directories of `c_sources` (for sibling `#include "local.h"` headers),
-/// `-I` and include search directories in flat and per-unit `c_flags`, per-unit `include_dirs`,
-/// `lib_dirs`, and `-L` / `-Wl,-rpath` directories in `ld_flags`.
-fn k2_native_dirs(row: K2NativeRow) -> Option<Vec<str>> {
-    let dirs: Vec<str> = []
+priv struct K2NativeDirPlan {
+    include_dirs: Vec<str>
+    lib_dirs: Vec<str>
+    c_parents: Set<str>
+}
+
+/// Validated search directories for one native row: recursively fingerprinted include and
+/// sibling-header directories (`include_dirs`, `c_sources` parents, `-I` flags, per-unit
+/// `include_dirs`), plus library-only directories (`lib_dirs` and `-L`/`-Wl,-rpath` flags) kept
+/// disjoint from them.
+priv fn k2_native_dirs_plan(row: K2NativeRow) -> Option<K2NativeDirPlan> {
+    let include_dirs: Vec<str> = []
+    let c_parents: Set<str> = Set.new()
     let flavor = std.path.host_flavor()
     for dir in row.include_dirs {
-        if !k2_push_unique_dir(mut dirs, dir) { return .None }
+        if !k2_push_ld_dir(mut include_dirs, dir) { return .None }
     }
     for src in row.c_sources {
         let parent: str = try { std.path.parent_in(flavor, src)? } catch { NotFound {} => return .None }
         let dir = if parent == "" { "." } else { parent }
-        if !k2_push_unique_dir(mut dirs, dir) { return .None }
+        if !k2_push_unique_dir(mut include_dirs, dir) { return .None }
+        let _ = c_parents.insert(move dir)
     }
-    if !k2_push_flag_dirs(mut dirs, row.c_flags) { return .None }
+    if !k2_push_flag_dirs(mut include_dirs, row.c_flags) { return .None }
     for u in row.units {
         for dir in u.include_dirs {
-            if !k2_push_unique_dir(mut dirs, dir) { return .None }
+            if !k2_push_ld_dir(mut include_dirs, dir) { return .None }
         }
-        if !k2_push_flag_dirs(mut dirs, u.c_flags) { return .None }
+        if !k2_push_flag_dirs(mut include_dirs, u.c_flags) { return .None }
     }
+    let raw_libs: Vec<str> = []
     for dir in row.lib_dirs {
-        if !k2_push_unique_dir(mut dirs, dir) { return .None }
+        if !k2_push_ld_dir(mut raw_libs, dir) { return .None }
     }
-    if !k2_push_ld_flag_dirs(mut dirs, row.ld_flags) { return .None }
-    .Some(dirs)
+    if !k2_push_ld_flag_dirs(mut raw_libs, row.ld_flags) { return .None }
+    let include_set: Set<str> = Set.new()
+    for dir in include_dirs { let _ = include_set.insert_str_view(dir) }
+    let lib_dirs: Vec<str> = []
+    for dir in move raw_libs {
+        if !include_set.contains_str(dir) { lib_dirs.push(move dir) }
+    }
+    .Some(K2NativeDirPlan { include_dirs: move include_dirs, lib_dirs: move lib_dirs, c_parents: move c_parents })
 }
 
 @derive(Copy, Eq, std.Hash)
@@ -1063,15 +1098,19 @@ fn k2_native_walk_record(mut walk: K2NativeWalk, key: K2NativeFileKey, entry: K2
 }
 
 /// The fingerprint of `row`: its link spelling, every C source and prebuilt object by real-file
-/// identity (`FileId` + `mtime`) and content, and every directory and file under its include,
-/// sibling-header, `-I` and library directories by real-file identity and content (following
-/// symlinks safely with cycle/depth guards and non-blocking bounded regular-file reads so
-/// `#pragma once` symlink retargeting and `__TIMESTAMP__` mtime edits always invalidate). Zero
-/// when nothing is linked; `None` when an input cannot be read, which remembers nothing.
-/// Absent (`NotFound`) top-level include or library search directories other than `c_sources`
-/// parents record a distinct absent sentinel, so creating one later invalidates without disabling
-/// caching; [[k2_native_fingerprint_outcome]] returns a structured `K2NativeSkip` instead of
-/// `None` when an input cannot be fingerprinted.
+/// identity (`FileId` + `mtime`) and content, and every file under its include and sibling-header
+/// directories (recursively, including `-I` flags) or library-only search directories (`lib_dirs`,
+/// `-L`, `--library-path`, `-Wl,-rpath`, and `-Wl,-rpath-link` not also used as include directories or
+/// `c_sources` parents) by real-file identity and content (following symlinks safely with
+/// cycle/depth guards and non-blocking bounded regular-file reads so `#pragma once` symlink
+/// retargeting and `__TIMESTAMP__` mtime edits always invalidate). Library-only search directories
+/// are fingerprinted strictly flat: direct regular files and symlinks to regular files only,
+/// ignoring subdirectories such as `node_modules`, while direct dangling symlinks and non-regular
+/// entries still fail closed. Zero when nothing is linked; `None` when an input cannot be read,
+/// which remembers nothing. Absent (`NotFound`) top-level include or library search directories
+/// other than `c_sources` parents record a distinct absent sentinel, so creating one later
+/// invalidates without disabling caching; [[k2_native_fingerprint_outcome]] returns a structured
+/// `K2NativeSkip` instead of `None` when an input cannot be fingerprinted.
 ///
 /// Always rewalks directories and opens/`fstat`s every file occurrence; reuses only settled
 /// `(dev, ino, len, mtime, ctime)` file-content digests loaded from `memo` or persisted under
@@ -1091,19 +1130,12 @@ priv fn k2_native_fingerprint_outcome(row: K2NativeRow, memo_dir: str, read_memo
     if k2_native_row_is_empty(row) {
         return .Ok { hash: blood.zero_hash() }
     }
-    let .Some(dirs) = k2_native_dirs(row) else { return .Skip { why: .InvalidDirs } }
+    let .Some(plan) = k2_native_dirs_plan(row) else { return .Skip { why: .InvalidDirs } }
     let spelled = K2NativeRow { print: blood.zero_hash(), ..row.clone() }
     let out: Vec<u8> = []
     bind.Pack.pack(spelled, mut out.items)
-    if row.c_sources.len() == 0 && row.native_objs.len() == 0 && dirs.len() == 0 {
+    if row.c_sources.len() == 0 && row.native_objs.len() == 0 && plan.include_dirs.len() == 0 && plan.lib_dirs.len() == 0 {
         return .Ok { hash: blood.digest(K2_VERDICT_NATIVE_DOMAIN, out.view_of()) }
-    }
-    let flavor = std.path.host_flavor()
-    let c_parents: Set<str> = Set.new()
-    for src in row.c_sources {
-        let parent: str = try { std.path.parent_in(flavor, src)? } catch { NotFound {} => return .Skip { why: .InvalidDirs } }
-        let dir = if parent == "" { "." } else { parent }
-        let _ = c_parents.insert(move dir)
     }
     let row_key = blood.digest(K2_VERDICT_NATIVE_MEMO_DOMAIN, out.view_of())
     let read_disk = read_memo && memo_dir != "" && !std.os.windows()
@@ -1128,27 +1160,14 @@ priv fn k2_native_fingerprint_outcome(row: K2NativeRow, memo_dir: str, read_memo
         }
     }
     let budget: u64 = K2_VERDICT_TREE_FILES
-    for dir in dirs {
-        let ancestors: Vec<std.sys.FileId> = []
-        let dir_st: std.sys.Stat = match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(dir))) {
-            .Ok(st) => st,
-            .Err(err) => {
-                if err.kind is std.sys.IoKind.NotFound && !c_parents.contains_str(dir) {
-                    out.push(0u8)
-                    bind.Pack.pack(dir, mut out.items)
-                    continue
-                }
-                let why: K2NativeSkip = if err.kind is std.sys.IoKind.NotFound {
-                    .MissingFile { path: dir.clone() }
-                } else {
-                    .Unreadable { path: dir.clone() }
-                }
-                return .Skip { why }
-            }
+    for dir in plan.include_dirs {
+        let allow_missing = !plan.c_parents.contains_str(dir)
+        if k2_fingerprint_search_dir(mut out, dir, true, allow_missing, mut budget, mut memo, mut walk, mut chunk, mut hasher) is .Some(skip) {
+            return .Skip { why: skip }
         }
-        if !(dir_st.kind is .Dir) { return .Skip { why: .NotDir { path: dir.clone() } } }
-        out.push(1u8)
-        if k2_fingerprint_dir(mut out, dir, dir_st, 0, mut budget, mut ancestors, mut memo, mut walk, mut chunk, mut hasher) is .Some(skip) {
+    }
+    for dir in plan.lib_dirs {
+        if k2_fingerprint_search_dir(mut out, dir, false, true, mut budget, mut memo, mut walk, mut chunk, mut hasher) is .Some(skip) {
             return .Skip { why: skip }
         }
     }
@@ -1261,10 +1280,33 @@ priv fn k2_fingerprint_tree(mut out: Vec<u8>, dir: str, depth: u64, mut budget: 
     if depth > K2_VERDICT_TREE_DEPTH { return .Some(.TooDeep { path: dir.clone() }) }
     let .Some(dir_st) = (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(dir))).ok() else { return .Some(.Unreadable { path: dir.clone() }) }
     if !(dir_st.kind is .Dir) { return .Some(.NotDir { path: dir.clone() }) }
-    k2_fingerprint_dir(mut out, dir, dir_st, depth, mut budget, mut ancestors, mut memo, mut walk, mut chunk, mut hasher)
+    k2_fingerprint_dir(mut out, dir, dir_st, depth, true, mut budget, mut ancestors, mut memo, mut walk, mut chunk, mut hasher)
 }
 
-priv fn k2_fingerprint_dir(mut out: Vec<u8>, dir: str, dir_st: std.sys.Stat, depth: u64, mut budget: u64, mut ancestors: Vec<std.sys.FileId>, mut memo: K2NativeMemo, mut walk: K2NativeWalk, mut chunk: std.bytes.Bytes, mut hasher: std.hash.Blake3) -> Option<K2NativeSkip> needs { std.os.Libc, std.sys.Fs } {
+priv fn k2_fingerprint_search_dir(mut out: Vec<u8>, dir: str, recursive: bool, allow_missing: bool, mut budget: u64, mut memo: K2NativeMemo, mut walk: K2NativeWalk, mut chunk: std.bytes.Bytes, mut hasher: std.hash.Blake3) -> Option<K2NativeSkip> needs { std.os.Libc, std.sys.Fs } {
+    let dir_st: std.sys.Stat = match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(dir))) {
+        .Ok(st) => st,
+        .Err(err) => {
+            if err.kind is std.sys.IoKind.NotFound && allow_missing {
+                out.push(0u8)
+                bind.Pack.pack(dir, mut out.items)
+                return .None
+            }
+            let why: K2NativeSkip = if err.kind is std.sys.IoKind.NotFound {
+                .MissingFile { path: dir.clone() }
+            } else {
+                .Unreadable { path: dir.clone() }
+            }
+            return .Some(why)
+        }
+    }
+    if !(dir_st.kind is .Dir) { return .Some(.NotDir { path: dir.clone() }) }
+    out.push(if recursive { 1u8 } else { 2u8 })
+    let ancestors: Vec<std.sys.FileId> = []
+    k2_fingerprint_dir(mut out, dir, dir_st, 0, recursive, mut budget, mut ancestors, mut memo, mut walk, mut chunk, mut hasher)
+}
+
+priv fn k2_fingerprint_dir(mut out: Vec<u8>, dir: str, dir_st: std.sys.Stat, depth: u64, recursive: bool, mut budget: u64, mut ancestors: Vec<std.sys.FileId>, mut memo: K2NativeMemo, mut walk: K2NativeWalk, mut chunk: std.bytes.Bytes, mut hasher: std.hash.Blake3) -> Option<K2NativeSkip> needs { std.os.Libc, std.sys.Fs } {
     if depth > K2_VERDICT_TREE_DEPTH { return .Some(.TooDeep { path: dir.clone() }) }
     if !(dir_st.kind is .Dir) { return .Some(.NotDir { path: dir.clone() }) }
     let .Some(dir_fid) = dir_st.file_id() else { return .Some(.Unreadable { path: dir.clone() }) }
@@ -1278,7 +1320,7 @@ priv fn k2_fingerprint_dir(mut out: Vec<u8>, dir: str, dir_st: std.sys.Stat, dep
     bind.Pack.pack(dir_fid.dev, mut out.items)
     bind.Pack.pack(dir_fid.high, mut out.items)
     bind.Pack.pack(dir_fid.low, mut out.items)
-    bind.Pack.pack(kept.len(), mut out.items)
+    if recursive { bind.Pack.pack(kept.len(), mut out.items) }
     for (name, kind) in kept {
         let path = blood.drive_core.path_join_sep(dir, name)
         if budget == 0 { return .Some(.TooWide { path }) }
@@ -1289,14 +1331,21 @@ priv fn k2_fingerprint_dir(mut out: Vec<u8>, dir: str, dir_st: std.sys.Stat, dep
         } else {
             kind
         }
-        bind.Pack.pack(path, mut out.items)
         if target_kind is .Dir {
+            if !recursive { continue }
+            bind.Pack.pack(path, mut out.items)
             out.push(1u8)
             if k2_fingerprint_tree(mut out, path, depth + 1, mut budget, mut ancestors, mut memo, mut walk, mut chunk, mut hasher) is .Some(skip) {
                 return .Some(skip)
             }
         } else if target_kind is .File {
-            out.push(0u8)
+            if recursive {
+                bind.Pack.pack(path, mut out.items)
+                out.push(0u8)
+            } else {
+                out.push(1u8)
+                bind.Pack.pack(path, mut out.items)
+            }
             let stamp = match k2_stamp_regular(path, mut memo, mut walk, mut chunk, mut hasher) {
                 .Ok(stamp) => stamp,
                 .Err(skip) => return .Some(skip),
@@ -1306,6 +1355,7 @@ priv fn k2_fingerprint_dir(mut out: Vec<u8>, dir: str, dir_st: std.sys.Stat, dep
             return .Some(.NotRegular { path })
         }
     }
+    if !recursive { out.push(0u8) }
     ancestors.truncate(saved_len)
     Option<K2NativeSkip>.None
 }
@@ -1367,7 +1417,7 @@ fn k2_verdict_probe(mut disk: blood.drive_core.Disk, mut h: K2TestHost, mut nati
                     }
                     .Skip { why } => {
                         k2_verdicts_record_native(mut h.verdicts, pkg.clone(), Option<blood.Hash>.None, Option<K2NativeRow>.None)
-                        k2_verdicts_record_native_skip(mut h.verdicts, move pkg, why)
+                        k2_verdicts_record_native_skip(mut h.verdicts, move pkg, move why)
                         Option<blood.Hash>.None
                     }
                 }
