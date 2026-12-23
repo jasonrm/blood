@@ -535,7 +535,7 @@ priv fn nt_miss(src: str, names: blood.Names) -> (str, str, str) {
 
 test "provide names the unknown layer when only its owner exists" {
     let names = spec_names(["std.sys.Stdio", "std.sys.Stdio.Live"])
-    for item in ["std.sys.Stdio.Real", "std.sys.Stdio = std.sys.Stdio.Real", "std.sys.Stdio.Real(1)"] {
+    for item in ["std.sys.Stdio.Real", "std.sys.Stdio = std.sys.Stdio.Real"] {
         let (name, message, span) = nt_miss("namespace t; fn main() { provide { $item } { () } }", names)
         assert name == "std.sys.Stdio.Real" && span == name
         assert message == "unknown layer `std.sys.Stdio.Real` in `provide`"

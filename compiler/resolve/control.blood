@@ -677,19 +677,10 @@ pub fn control_is_arena(c: Ctx, scope: Scope, item: blood.SurfaceArg, at: blood.
 /// provider must bind the whole path, so report the spelling while we still have it.
 priv fn provider_expr(mut c: Ctx, scope: Scope, value: blood.SurfaceExprId) -> std.meta.Expr fails { blood.Rejected, blood.Unsupported } {
     let e = expr(mut c, scope, value)?
-    let at = c.s.exprs[value.index()].span
-    let parts = match c.d.exprs[e.id] {
-        .EnumInit { .. } | .Field { .. } => segments(c.s, value) ?? return e
-        .Call { has_member: true, .. } => {
-            let .DotCall { recv, member, member_hi, .. } = c.s.exprs[value.index()].kind else { return e }
-            let path = segments(c.s, recv) ?? return e
-            path.push(member.clone())
-            at = dot_callee_span(c, recv, member, member_hi, at, path.len(), path.len())
-            path
-        }
-        _ => return e
-    }
+    if !(c.d.exprs[e.id] is .EnumInit || c.d.exprs[e.id] is .Field) { return e }
+    let parts = segments(c.s, value) ?? return e
     if level_of(c, scope, parts[0]) is .Some { return e }
+    let at = c.s.exprs[value.index()].span
     let name = std.text.join(parts, ".")
     let near = near_bound(c, name)
     let message = "unknown layer `$name` in `provide`"
