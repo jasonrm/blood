@@ -290,6 +290,7 @@
     {
       overlays.default = final: _prev: {
         inherit (mkPackages final) blood;
+        buildBloodPackage = final.callPackage ./nix/build-blood-package.nix { };
       };
 
       packages = forAllSystems (system: mkPackages nixpkgs.legacyPackages.${system});
@@ -302,6 +303,47 @@
         in
         {
           blood = assert pkgs.blood.drvPath == blood.drvPath; blood;
+
+          buildBloodPackage = pkgs.buildBloodPackage {
+            pname = "blood-builder-smoke";
+            version = "0.1.0";
+            src = pkgs.runCommand "blood-builder-smoke-src" { } ''
+              mkdir -p "$out"
+              cat > "$out/package.blood" <<'EOF'
+              Package {
+                  name: "smoke"
+                  version: "0.1.0"
+                  entry: "smoke.main"
+              }
+              EOF
+              cat > "$out/main.blood" <<'EOF'
+              namespace smoke
+
+              pub fn answer() -> str {
+                  "ok\n"
+              }
+
+              pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+                  std.sys.Stdio.write_out(answer())?
+              }
+
+              test "checks answer" {
+                  assert answer() == "ok\n"
+              }
+              EOF
+            '';
+            postCheck = ''
+              touch "$TMPDIR/blood-checked"
+            '';
+            doInstallCheck = true;
+            installCheckPhase = ''
+              runHook preInstallCheck
+              test -f "$TMPDIR/blood-checked"
+              out_text=$("$out/bin/blood-builder-smoke")
+              test "$out_text" = "ok"
+              runHook postInstallCheck
+            '';
+          };
         }
       );
 
