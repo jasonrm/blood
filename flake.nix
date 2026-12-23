@@ -65,7 +65,8 @@
 
       toolchainFor =
         pkgs:
-        llvmToolsFor pkgs
+        [ pkgs.gitMinimal ]
+        ++ llvmToolsFor pkgs
         ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
           pkgs.clangStdenv.cc.bintools
         ];
@@ -100,6 +101,7 @@
             dontBuild = true;
             dontStrip = true;
             dontFixup = stdenv.hostPlatform.isDarwin;
+            strictDeps = true;
 
             nativeBuildInputs = lib.optionals stdenv.hostPlatform.isLinux [
               pkgs.autoPatchelfHook
@@ -136,10 +138,12 @@
                 inherit pname version passthru;
                 src = bloodSrc;
 
+                strictDeps = true;
+
                 nativeBuildInputs =
                   [ compiler ]
                   ++ llvmTools
-                  ++ lib.optionals final [ pkgs.makeWrapper ];
+                  ++ lib.optionals final [ pkgs.makeBinaryWrapper ];
 
                 dontConfigure = true;
 
@@ -154,10 +158,11 @@
 
                   (
                     cd "$TMPDIR/bootstrap-ws"
-                    BLOOD_STD_STORE=0 \
+                    BLOOD_LTO=thin \
+                      BLOOD_STD_STORE=0 \
                       BLOOD_OBJ_CACHE=0 \
                       BLOOD_DIRECT_LD=0 \
-                      BLOOD_CC="${stdenv.cc}/bin/clang" \
+                      BLOOD_CC="${lib.getExe stdenv.cc}" \
                       blood --db "$TMPDIR/boot-db" build blood.drive.main -o "$TMPDIR/out-bin/blood"
                   )
 
@@ -176,9 +181,15 @@
                 '';
 
                 meta = {
-                  description = "Self-hosting systems programming language";
+                  description = "Systems programming language with incremental checks, effects and ownership";
+                  longDescription = ''
+                    Blood is a pre-alpha systems programming language that compiles to
+                    native code and WebAssembly.
+                  '';
                   homepage = "https://github.com/anomalyco/blood";
+                  changelog = "https://github.com/anomalyco/blood/releases/tag/v${version}";
                   license = lib.licenses.mit;
+                  sourceProvenance = with lib.sourceTypes; [ fromSource ];
                   platforms = supportedSystems;
                   mainProgram = "blood";
                 };
@@ -192,7 +203,7 @@
                     (
                       cd "$TMPDIR/bootstrap-ws"
                       BLOOD_STD_STORE=0 BLOOD_OBJ_CACHE=0 BLOOD_DIRECT_LD=0 \
-                        BLOOD_CC="${stdenv.cc}/bin/clang" \
+                        BLOOD_CC="${lib.getExe stdenv.cc}" \
                         "$out/bin/blood" build --std-store "$out/share/blood/std-store"
                     )
                     test -s "$out/share/blood/std-store/sysroot.k2"
@@ -202,6 +213,7 @@
 
                 postFixup = ''
                   wrapProgram "$out/bin/blood" \
+                    --set-default BLOOD_CC "${lib.getExe stdenv.cc}" \
                     --suffix PATH : "${lib.makeBinPath runtimeTools}"
                 '';
 

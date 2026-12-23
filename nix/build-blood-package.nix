@@ -85,6 +85,8 @@ let
           name = "${pname}-${version}-blood-deps";
           inherit src;
 
+          strictDeps = true;
+
           nativeBuildInputs = [
             blood
             git
@@ -152,6 +154,7 @@ clangStdenv.mkDerivation (
   baseArgs
   // {
     inherit doCheck;
+    strictDeps = args.strictDeps or true;
     dontConfigure = args.dontConfigure or true;
 
     nativeBuildInputs = [ blood ] ++ (args.nativeBuildInputs or [ ]);
@@ -165,7 +168,7 @@ clangStdenv.mkDerivation (
       export BLOOD_OUT="$TMPDIR/blood-out"
       export BLOOD_OBJ_CACHE=0
       export BLOOD_DIRECT_LD=0
-      export BLOOD_CC="${clangStdenv.cc}/bin/clang"
+      export BLOOD_CC="${lib.getExe clangStdenv.cc}"
       mkdir -p "$HOME" "$XDG_CACHE_HOME" "$BLOOD_OUT/bin"
 
       ${
