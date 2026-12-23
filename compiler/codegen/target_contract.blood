@@ -1,13 +1,13 @@
 /// Closed target identity and declarative runtime contract over `TARGET_PROFILES`.
 ///
 /// While `LlvmTarget` indexes the 18 machine-layout rows of `TARGET_PROFILES` and `ParsedTarget`
-/// pairs one with a `ParsedEnv`, `TargetId` enumerates the 20 supported `(LlvmTarget, ParsedEnv)`
+/// pairs one with a `ParsedEnv`, `TargetId` enumerates the supported `(LlvmTarget, ParsedEnv)`
 /// pairs directly (separating Linux GNU from Linux musl while leaving unsupported combinations
 /// unrepresentable). Every `TargetSpec` couples its `TargetProfile` with a closed `TargetRuntime`
 /// sum type and `Fp16Mode`, using pure `Copy` values and zero-allocation lookups.
 namespace compiler;
 
-/// Closed identifier for each of Blood's 20 supported `(LlvmTarget, ParsedEnv)` targets.
+/// Closed identifier for each of Blood's supported `(LlvmTarget, ParsedEnv)` targets.
 @derive(std.Eq, std.Ord, std.Hash, std.Show, bind.Pack, Copy)
 pub enum TargetId {
     Aarch64MacOs,
@@ -30,6 +30,7 @@ pub enum TargetId {
     Aarch64Watchos,
     Aarch64WatchosSimulator,
     Aarch64Android,
+    Thumbv7emNoneEabihf,
 }
 
 /// The C library family providing POSIX runtime symbols.
@@ -150,8 +151,8 @@ priv fn windows_spec(id: TargetId, target: LlvmTarget) -> TargetSpec {
     }
 }
 
-/// Declarative table of all 20 supported target specifications, projected from `TARGET_PROFILES`.
-pub const TARGET_SPECS: [TargetSpec; 20] = [
+/// Declarative table of all supported target specifications, projected from `TARGET_PROFILES`.
+pub const TARGET_SPECS: [TargetSpec; 21] = [
     posix_spec(TargetId.Aarch64MacOs, LlvmTarget.Aarch64MacOs, PosixLibc.Darwin, TlsDialect.Default),
     posix_spec(TargetId.X86_64MacOs, LlvmTarget.X86_64MacOs, PosixLibc.Darwin, TlsDialect.Default),
     posix_spec(TargetId.X86_64LinuxGnu, LlvmTarget.X86_64Linux, PosixLibc.Gnu, TlsDialect.Default),
@@ -172,6 +173,7 @@ pub const TARGET_SPECS: [TargetSpec; 20] = [
     posix_spec(TargetId.Aarch64Watchos, LlvmTarget.Aarch64Watchos, PosixLibc.Darwin, TlsDialect.Default),
     posix_spec(TargetId.Aarch64WatchosSimulator, LlvmTarget.Aarch64WatchosSimulator, PosixLibc.Darwin, TlsDialect.Default),
     posix_spec(TargetId.Aarch64Android, LlvmTarget.Aarch64Android, PosixLibc.Bionic, TlsDialect.Default),
+    TargetSpec { id: TargetId.Thumbv7emNoneEabihf, layout: target_profile(LlvmTarget.Thumbv7emNoneEabihf), runtime: TargetRuntime.Freestanding, fp16: Fp16Mode.FreestandingI32 },
 ]
 
 @budget(max_heap_allocs: 0)
@@ -197,6 +199,7 @@ priv fn target_id_index(id: TargetId) -> u64 {
         TargetId.Aarch64Watchos => 17u64,
         TargetId.Aarch64WatchosSimulator => 18u64,
         TargetId.Aarch64Android => 19u64,
+        TargetId.Thumbv7emNoneEabihf => 20u64,
     }
 }
 
@@ -231,6 +234,7 @@ pub fn compiler.target_id_from_parsed(pt: ParsedTarget) -> Option<TargetId> {
         (LlvmTarget.Aarch64Watchos, ParsedEnv.Darwin) => .Some(TargetId.Aarch64Watchos),
         (LlvmTarget.Aarch64WatchosSimulator, ParsedEnv.Darwin) => .Some(TargetId.Aarch64WatchosSimulator),
         (LlvmTarget.Aarch64Android, ParsedEnv.Android) => .Some(TargetId.Aarch64Android),
+        (LlvmTarget.Thumbv7emNoneEabihf, ParsedEnv.Eabihf) => .Some(TargetId.Thumbv7emNoneEabihf),
         _ => .None,
     }
 }
@@ -266,6 +270,7 @@ pub fn compiler.target_spec_for_llvm(t: LlvmTarget) -> TargetSpec {
         LlvmTarget.Aarch64Watchos => TargetId.Aarch64Watchos,
         LlvmTarget.Aarch64WatchosSimulator => TargetId.Aarch64WatchosSimulator,
         LlvmTarget.Aarch64Android => TargetId.Aarch64Android,
+        LlvmTarget.Thumbv7emNoneEabihf => TargetId.Thumbv7emNoneEabihf,
     }
     target_spec(id)
 }
@@ -307,7 +312,8 @@ pub fn TargetId.env(id: TargetId) -> ParsedEnv {
         TargetRuntime.Posix { libc: PosixLibc.Musl, .. } => ParsedEnv.Musl,
         TargetRuntime.Posix { libc: PosixLibc.Bionic, .. } => ParsedEnv.Android,
         TargetRuntime.Windows { crt: WindowsCrt.Msvc } => ParsedEnv.Msvc,
-        TargetRuntime.WasiP1 | TargetRuntime.Freestanding => ParsedEnv.Wasm,
+        TargetRuntime.WasiP1 => ParsedEnv.Wasm,
+        TargetRuntime.Freestanding => if id is TargetId.Thumbv7emNoneEabihf { ParsedEnv.Eabihf } else { ParsedEnv.Wasm },
     }
 }
 

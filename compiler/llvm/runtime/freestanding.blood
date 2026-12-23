@@ -97,17 +97,20 @@ priv fn freestanding_rt_ir(rt: RtInput, target: LlvmTarget, pages: FreestandingP
     let link = rt_visibility(rt.mode)
     let out = str_cap_seed(64000u64, "source_filename = \"blood\"\n; Freestanding ${triple} runtime\n")
     out.push("target datalayout = \"${layout}\"\ntarget triple = \"${triple}\"\n\n")
-    push_freestanding_intrinsics(mut out, pages)
+    push_freestanding_intrinsics(mut out, pages, target)
     push_freestanding_globals(mut out, target, rt.mode, link, rt.arena_capacity_bytes, frame, host_exports, pages)
     push_freestanding_allocator(mut out, target, link, host_exports, pages)
-    push_freestanding_libc_primitives(mut out, link)
-    push_freestanding_rtsys_stubs(mut out, link)
+    push_freestanding_libc_primitives(mut out, link, target)
+    push_freestanding_rtsys_stubs(mut out, link, target)
     push_state_helpers(mut out, link, state_cells(), StateHelperOptions { with_set: true, process: false, attach_arena: false }, target)
     out.push("\n")
-    push_freestanding_traps_and_fail(mut out, link, RtTrapOptions { unchecked: rt.unchecked_bounds, library: false, ignore_site: false })
+    push_freestanding_traps_and_fail(mut out, link, RtTrapOptions { unchecked: rt.unchecked_bounds, library: false, ignore_site: false }, target)
     let arena_release = emit_rt_arena_release_decl(mut out, rt)
     push_freestanding_cell_and_arena(mut out, target, link, rt.mode, frame, arena_release)
-    push_freestanding_unwind_and_jobs(mut out, link)
+    push_freestanding_unwind_and_jobs(mut out, link, target)
+    if target_is_bare_metal(target) {
+        push_thumb_aeabi_and_atomic_builtins(mut out, link)
+    }
     let suffix = target_cpu_attr_suffix(rt.target_attrs)
     out.push("\nattributes #0 = { nounwind \"no-builtins\" \"frame-pointer\"=\"non-leaf\" \"less-precise-fpmad\"=\"false\" \"no-infs-fp-math\"=\"false\" \"no-nans-fp-math\"=\"false\" \"unsafe-fp-math\"=\"false\"${suffix} }\nattributes #1 = { cold noreturn nounwind \"no-builtins\" }\n")
     out
@@ -131,7 +134,7 @@ priv const FREESTANDING_MEM_INTRINSIC_DECLS: [FreestandingIntrinsicDecl; 3] = [
     FreestandingIntrinsicDecl { sym: "@llvm.memset.p0.i32", decl: "declare void @llvm.memset.p0.i32(ptr nocapture writeonly, i8, i32, i1 immarg)" },
 ]
 
-priv fn push_freestanding_intrinsics(mut out: str, pages: FreestandingPageSource) {
+priv fn push_freestanding_intrinsics(mut out: str, pages: FreestandingPageSource, target: LlvmTarget) {
     for i in 0..pages.intrinsics.len() {
         out.push(pages.intrinsics[i].decl)
         out.push("\n")
@@ -140,7 +143,8 @@ priv fn push_freestanding_intrinsics(mut out: str, pages: FreestandingPageSource
         out.push(FREESTANDING_CORE_INTRINSIC_DECLS[i].decl)
         out.push("\n")
     }
-    out.push("$DECL_UADD_OVF_I64\n$DECL_UMUL_OVF_I64\n$DECL_ASSUME\n$DECL_TLS_ADDR\n$DECL_TRAP\n")
+    let tls_decl = if target_has_tls(target) { "$DECL_TLS_ADDR\n" } else { "" }
+    out.push("$DECL_UADD_OVF_I64\n$DECL_UMUL_OVF_I64\n$DECL_ASSUME\n${tls_decl}$DECL_TRAP\n")
     out.push("$DECL_MEMCPY\n$DECL_MEMMOVE\n$DECL_MEMSET\n")
     for i in 0..FREESTANDING_MEM_INTRINSIC_DECLS.len() {
         out.push(FREESTANDING_MEM_INTRINSIC_DECLS[i].decl)
@@ -216,13 +220,14 @@ priv fn push_freestanding_globals(mut out: str, target: LlvmTarget, mode: RtMode
 /// Emit the freestanding bump/segregated-fit allocator globals and private `errno` slot using `tls`
 /// (from [[rt_tls_model]]; defaults to `"thread_local"` for the `wasm32-wasip1`-only fallback).
 priv fn push_freestanding_alloc_globals(mut out: str, pages: FreestandingPageSource, tls: str = "thread_local") {
+    let tls_pfx = if tls == "" { "" } else { "${tls} " }
     out.push(pages.global_decls)
     out.push("@__blood_wasm_start = private global i32 0, align 4\n")
     out.push("@__blood_wasm_bump = private global i32 0, align 4\n")
     out.push("@__blood_wasm_top_free = private global i32 0, align 4\n")
     out.push("@__blood_wasm_bins = private global [54 x i32] zeroinitializer, align 4\n")
     out.push("@__blood_wasm_bmap = private global i64 0, align 8\n")
-    out.push("@__blood_wasm_errno = private ${tls} global i32 0, align 4\n")
+    out.push("@__blood_wasm_errno = private ${tls_pfx}global i32 0, align 4\n")
 }
 
 /// Boundary-tag segregated-fit helpers over 16-byte-aligned blocks (`MIN_BLOCK = 32`).
@@ -405,19 +410,31 @@ priv fn push_freestanding_allocator(mut out: str, target: LlvmTarget, link: str,
     push_freestanding_alloc_libc(mut out, link)
 }
 
-priv fn push_freestanding_libc_primitives(mut out: str, link: str) {
+priv fn push_freestanding_libc_primitives(mut out: str, link: str, target: LlvmTarget = LlvmTarget.Wasm32Unknown) {
     push_ir_fn(mut out, "define ${link}i128 @__multi3(i128 %a, i128 %b) #0", [
         ("entry", ["%alo = trunc i128 %a to i64", "%ash = lshr i128 %a, 64", "%ahi = trunc i128 %ash to i64", "%blo = trunc i128 %b to i64", "%bsh = lshr i128 %b, 64", "%bhi = trunc i128 %bsh to i64", "%x0 = and i64 %alo, 4294967295", "%y0 = and i64 %blo, 4294967295", "%p00 = mul nuw i64 %y0, %x0", "%p00h = lshr i64 %p00, 32", "%p00l = and i64 %p00, 4294967295", "%x1 = lshr i64 %alo, 32", "%p10 = mul nuw i64 %y0, %x1", "%t1 = add nuw i64 %p00h, %p10", "%t1h = lshr i64 %t1, 32", "%t1l = and i64 %t1, 4294967295", "%y1 = lshr i64 %blo, 32", "%p01 = mul nuw i64 %y1, %x0", "%t2 = add nuw i64 %t1l, %p01", "%t2s = shl i64 %t2, 32", "%rlo = or i64 %t2s, %p00l", "%t2h = lshr i64 %t2, 32", "%p11 = mul nuw i64 %y1, %x1", "%zlo = zext i64 %rlo to i128", "%ab = mul i64 %ahi, %blo", "%ba = mul i64 %bhi, %alo", "%h0 = add i64 %p11, %ab", "%h1 = add i64 %h0, %ba", "%h2 = add i64 %h1, %t1h", "%rhi = add i64 %h2, %t2h", "%zhi = zext i64 %rhi to i128", "%shi = shl nuw i128 %zhi, 64", "%res = or i128 %shi, %zlo", "ret i128 %res"]),
     ])
-    push_ir_fn(mut out, "define ${link}ptr @memcpy(ptr %dst, ptr nocapture readonly %src, i32 %n) #0", [
-        ("entry", ["call void @llvm.memcpy.p0.p0.i32(ptr %dst, ptr %src, i32 %n, i1 false)", "ret ptr %dst"]),
-    ])
-    push_ir_fn(mut out, "define ${link}ptr @memmove(ptr %dst, ptr nocapture readonly %src, i32 %n) #0", [
-        ("entry", ["call void @llvm.memmove.p0.p0.i32(ptr %dst, ptr %src, i32 %n, i1 false)", "ret ptr %dst"]),
-    ])
-    push_ir_fn(mut out, "define ${link}ptr @memset(ptr %dst, i32 %c, i32 %n) #0", [
-        ("entry", ["%b = trunc i32 %c to i8", "call void @llvm.memset.p0.i32(ptr %dst, i8 %b, i32 %n, i1 false)", "ret ptr %dst"]),
-    ])
+    if target_is_bare_metal(target) {
+        push_ir_fn(mut out, "define ${link}ptr @memcpy(ptr %dst, ptr nocapture readonly %src, i32 %n) #0", [
+            ("entry", ["call void @__aeabi_memcpy(ptr %dst, ptr %src, i32 %n)", "ret ptr %dst"]),
+        ])
+        push_ir_fn(mut out, "define ${link}ptr @memmove(ptr %dst, ptr nocapture readonly %src, i32 %n) #0", [
+            ("entry", ["call void @__aeabi_memmove(ptr %dst, ptr %src, i32 %n)", "ret ptr %dst"]),
+        ])
+        push_ir_fn(mut out, "define ${link}ptr @memset(ptr %dst, i32 %c, i32 %n) #0", [
+            ("entry", ["call void @__aeabi_memset(ptr %dst, i32 %n, i32 %c)", "ret ptr %dst"]),
+        ])
+    } else {
+        push_ir_fn(mut out, "define ${link}ptr @memcpy(ptr %dst, ptr nocapture readonly %src, i32 %n) #0", [
+            ("entry", ["call void @llvm.memcpy.p0.p0.i32(ptr %dst, ptr %src, i32 %n, i1 false)", "ret ptr %dst"]),
+        ])
+        push_ir_fn(mut out, "define ${link}ptr @memmove(ptr %dst, ptr nocapture readonly %src, i32 %n) #0", [
+            ("entry", ["call void @llvm.memmove.p0.p0.i32(ptr %dst, ptr %src, i32 %n, i1 false)", "ret ptr %dst"]),
+        ])
+        push_ir_fn(mut out, "define ${link}ptr @memset(ptr %dst, i32 %c, i32 %n) #0", [
+            ("entry", ["%b = trunc i32 %c to i8", "call void @llvm.memset.p0.i32(ptr %dst, i8 %b, i32 %n, i1 false)", "ret ptr %dst"]),
+        ])
+    }
     push_ir_fn(mut out, "define ${link}i32 @strlen(ptr nocapture readonly %s) readonly #0", [
         ("entry", ["br label %loop"]),
         ("loop", ["%i = phi i32 [ 0, %entry ], [ %next, %step ]", "%p = getelementptr inbounds i8, ptr %s, i32 %i", "%b = load i8, ptr %p, align 1", "%z = icmp eq i8 %b, 0", "br i1 %z, label %done, label %step"]),
@@ -573,10 +590,10 @@ pub fn push_windows_f16_libcalls(mut out: str) {
 
 /// No-op 32-bit C stdio/locale stubs so freestanding images and standalone WASI weak-fallback
 /// links resolve without libc. The freestanding runtime itself never calls `@fflush(null)`.
-priv fn push_freestanding_libc_stubs(mut out: str, link: str, write_stubs: FreestandingWriteStubs) {
+priv fn push_freestanding_libc_stubs(mut out: str, link: str, write_stubs: FreestandingWriteStubs, target: LlvmTarget = LlvmTarget.Wasm32Unknown) {
     out.push("define ${link}ptr @getenv(ptr nocapture readonly %name) #0 {\nentry:\n  ret ptr null\n}\n")
     push_ir_fn(mut out, "define ${link}ptr @__errno_location() #0", [
-        ("entry", ["%p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_wasm_errno)", "ret ptr %p"]),
+        ("entry", [tls_addr_inst("%p", "@__blood_wasm_errno", target), "ret ptr %p"]),
     ])
     out.push("define ${link}i32 @printf(ptr nocapture readonly %fmt, ...) #0 {\nentry:\n  ret i32 0\n}\n")
     out.push("define ${link}i32 @dprintf(i32 %fd, ptr nocapture readonly %fmt, ...) #0 {\nentry:\n  ret i32 0\n}\n")
@@ -614,7 +631,7 @@ priv fn push_freestanding_libc_stubs(mut out: str, link: str, write_stubs: Frees
     ])
 }
 
-priv fn push_freestanding_rtsys_stubs(mut out: str, link: str) {
+priv fn push_freestanding_rtsys_stubs(mut out: str, link: str, target: LlvmTarget) {
     push_ir_fn(mut out, "define ${link}i32 @clock_gettime(i32 %clk, ptr %ts) #0", [
         ("entry", ["%has = icmp ne ptr %ts, null", "br i1 %has, label %fill, label %done"]),
         ("fill", ["store i64 0, ptr %ts, align 8", "%nsp = getelementptr inbounds i8, ptr %ts, i32 8", "store i64 0, ptr %nsp, align 8", "br label %done"]),
@@ -625,7 +642,7 @@ priv fn push_freestanding_rtsys_stubs(mut out: str, link: str) {
     out.push("define ${link}i32 @munmap(i64 %a, i64 %b) #0 {\nentry:\n  ret i32 -1\n}\n")
     out.push("define ${link}i32 @madvise(i64 %a, i64 %b, i32 %adv) #0 {\nentry:\n  ret i32 0\n}\n")
     out.push("define ${link}i64 @dlsym(i64 %h, ptr nocapture readonly %name) #0 {\nentry:\n  ret i64 0\n}\n")
-    push_freestanding_libc_stubs(mut out, link, FreestandingWriteStubs.Included)
+    push_freestanding_libc_stubs(mut out, link, FreestandingWriteStubs.Included, target)
     out.push("define ${link}void @_exit(i32 %code) noreturn #0 {\nentry:\n  call void @__blood_wasm_record_trap(i32 255, ptr @.rt_site) #1\n  unreachable\n}\n")
     out.push("define ${link}i32 @pthread_create(ptr %t, ptr %a, ptr %s, ptr %arg) #0 {\nentry:\n  ret i32 11\n}\n")
     out.push("define ${link}i32 @pthread_join(ptr %t, ptr %r) #0 {\nentry:\n  ret i32 22\n}\n")
@@ -644,7 +661,7 @@ priv fn push_freestanding_rtsys_stubs(mut out: str, link: str) {
     out.push("define ${link}i32 @sched_getaffinity(i32 %pid, i64 %bytes, i64 %mask) #0 {\nentry:\n  ret i32 -1\n}\n\n")
 }
 
-priv fn push_freestanding_traps_and_fail(mut out: str, link: str, trap_opts: RtTrapOptions) {
+priv fn push_freestanding_traps_and_fail(mut out: str, link: str, trap_opts: RtTrapOptions, target: LlvmTarget) {
     out.push("define ${link}void @__blood_blame(ptr %party, ptr %fn_name, i32 %expr_id) cold noinline #0 {\nentry:\n  ret void\n}\n\n")
     push_ir_fn(mut out, "define private void @__blood_wasm_record_trap_id(i32 %kind, i32 %fn_id, i32 %expr_id) #1", [
         ("entry", ["store volatile i32 %kind, ptr @__blood_last_trap, align 4", "%p1 = getelementptr inbounds { i32, i32, ptr, i32 }, ptr @__blood_last_trap, i32 0, i32 1", "store volatile i32 %expr_id, ptr %p1, align 4", "%p2 = getelementptr inbounds { i32, i32, ptr, i32 }, ptr @__blood_last_trap, i32 0, i32 2", "store volatile i32 %fn_id, ptr %p2, align 4", "%p3 = getelementptr inbounds { i32, i32, ptr, i32 }, ptr @__blood_last_trap, i32 0, i32 3", "store volatile i32 0, ptr %p3, align 4", "call void @__blood_wasm_reset_clone_stack()", "call void @llvm.trap()", "unreachable"]),
@@ -658,7 +675,7 @@ priv fn push_freestanding_traps_and_fail(mut out: str, link: str, trap_opts: RtT
         ("ascii", ["%len32 = call i32 @strlen(ptr %fn_name)", "store volatile i32 %kind, ptr @__blood_last_trap, align 4", "%p1 = getelementptr inbounds { i32, i32, ptr, i32 }, ptr @__blood_last_trap, i32 0, i32 1", "store volatile i32 %expr_id, ptr %p1, align 4", "%p2 = getelementptr inbounds { i32, i32, ptr, i32 }, ptr @__blood_last_trap, i32 0, i32 2", "store volatile ptr %fn_name, ptr %p2, align 4", "%p3 = getelementptr inbounds { i32, i32, ptr, i32 }, ptr @__blood_last_trap, i32 0, i32 3", "store volatile i32 %len32, ptr %p3, align 4", "call void @__blood_wasm_reset_clone_stack()", "call void @llvm.trap()", "unreachable"]),
     ])
     push_rt_trap(mut out, link, trap_opts)
-    out.push("define ${link}void @__blood_fail_report() cold noreturn noinline #0 {\nentry:\n$FAIL_TRACE_GEPS  %len = load i32, ptr %lenp, align 4\n  %has = icmp ugt i32 %len, 0\n  br i1 %has, label %first, label %fallback\nfirst:\n  %e = load { ptr, i1 }, ptr %sites, align 4\n  %site = extractvalue { ptr, i1 } %e, 0\n  call void @__blood_wasm_record_trap(i32 255, ptr %site) #1\n  unreachable\nfallback:\n  call void @__blood_wasm_record_trap(i32 255, ptr @.rt_site) #1\n  unreachable\n}\n\n")
+    out.push("define ${link}void @__blood_fail_report() cold noreturn noinline #0 {\nentry:\n${fail_trace_geps_for(target)}  %len = load i32, ptr %lenp, align 4\n  %has = icmp ugt i32 %len, 0\n  br i1 %has, label %first, label %fallback\nfirst:\n  %e = load { ptr, i1 }, ptr %sites, align 4\n  %site = extractvalue { ptr, i1 } %e, 0\n  call void @__blood_wasm_record_trap(i32 255, ptr %site) #1\n  unreachable\nfallback:\n  call void @__blood_wasm_record_trap(i32 255, ptr @.rt_site) #1\n  unreachable\n}\n\n")
     let names = trap_names()
     let ovf_d: u64 = for i in 0..names.len() { if names[i] == "integer_overflow" { break i + 1 } } else { 1 }
     for i in 0..names.len() {
@@ -684,13 +701,13 @@ priv fn push_freestanding_traps_and_fail(mut out: str, link: str, trap_opts: RtT
 /// pulling it in for a branch they can never take. Otherwise (WASI, where `@free` is always linked)
 /// `%ch` is freed directly. Not `noinline`, so ThinLTO folds this helper to zero bytes in modules
 /// that never schedule clones.
-priv fn push_freestanding_reset_clone_stack(mut out: str, free_mode: FreestandingCloneFree) {
+priv fn push_freestanding_reset_clone_stack(mut out: str, free_mode: FreestandingCloneFree, target: LlvmTarget = LlvmTarget.Wasm32Unknown) {
     out.push("; Clear the TLS clone stack before @llvm.trap() so a host catching WebAssembly.RuntimeError\n; and calling another export never sees @__blood_cloning true, stale pending slots, or a leaked heap spill.\n")
     let blocks: Vec<(str, Vec<str>)> = [
-        ("entry", ["%cl_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_clone_len)", "%cg_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_cloning)", "%ch_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_clone_head)", "%cc_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_clone_cap)", "%ch = load ptr, ptr %ch_p, align 4", "store i64 0, ptr %cl_p, align 8", "store i1 false, ptr %cg_p, align 1", "store ptr null, ptr %ch_p, align 4", "store i64 0, ptr %cc_p, align 8", "%c_heap = icmp ne ptr %ch, null", "br i1 %c_heap, label %clone_free, label %clone_kept"]),
+        ("entry", [tls_addr_inst("%cl_p", "@__blood_clone_len", target), tls_addr_inst("%cg_p", "@__blood_cloning", target), tls_addr_inst("%ch_p", "@__blood_clone_head", target), tls_addr_inst("%cc_p", "@__blood_clone_cap", target), "%ch = load ptr, ptr %ch_p, align 4", "store i64 0, ptr %cl_p, align 8", "store i1 false, ptr %cg_p, align 1", "store ptr null, ptr %ch_p, align 4", "store i64 0, ptr %cc_p, align 8", "%c_heap = icmp ne ptr %ch, null", "br i1 %c_heap, label %clone_free, label %clone_kept"]),
     ]
     if free_mode is FreestandingCloneFree.Indirect {
-        blocks.push(("clone_free", ["%rel_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_clone_heap_free)", "%rel = load ptr, ptr %rel_p, align 4", "%has_rel = icmp ne ptr %rel, null", "br i1 %has_rel, label %do_free, label %clone_kept"]))
+        blocks.push(("clone_free", [tls_addr_inst("%rel_p", "@__blood_clone_heap_free", target), "%rel = load ptr, ptr %rel_p, align 4", "%has_rel = icmp ne ptr %rel, null", "br i1 %has_rel, label %do_free, label %clone_kept"]))
         blocks.push(("do_free", ["call void %rel(ptr %ch)", "br label %clone_kept"]))
     } else {
         blocks.push(("clone_free", ["call void @free(ptr %ch)", "br label %clone_kept"]))
@@ -701,14 +718,15 @@ priv fn push_freestanding_reset_clone_stack(mut out: str, free_mode: Freestandin
 
 priv fn push_freestanding_cell_and_arena(mut out: str, target: LlvmTarget, link: str, mode: RtMode, frame: FreestandingExportFrame, arena_release: Option<UnitSym>) {
     let tls = rt_tls_model(mode, target)
+    let tls_pfx = if tls == "" { "" } else { "${tls} " }
     push_rt_global_def(mut out, mode, target, link, "@__blood_dead_head", "null")
-    out.push("@__blood_dead_len = private ${tls} global i64 0, align 8\n")
-    out.push("@__blood_dead_cap = private ${tls} global i64 0, align 8\n")
-    out.push("@__blood_dead_inline = private ${tls} global [${CELL_DROP_INLINE_CAP} x { [3 x i64], ptr }] zeroinitializer, align 8\n")
+    out.push("@__blood_dead_len = private ${tls_pfx}global i64 0, align 8\n")
+    out.push("@__blood_dead_cap = private ${tls_pfx}global i64 0, align 8\n")
+    out.push("@__blood_dead_inline = private ${tls_pfx}global [${CELL_DROP_INLINE_CAP} x { [3 x i64], ptr }] zeroinitializer, align 8\n")
     // Keep explicit `align 1`: `RT_SIGS` records `align: 0` for `@__blood_draining`.
-    out.push("@__blood_draining = ${link}${tls} global i1 false, align 1\n")
+    out.push("@__blood_draining = ${link}${tls_pfx}global i1 false, align 1\n")
     push_ir_fn(mut out, "define ${link}void @__blood_schedule_drop(ptr nonnull %hdr, ptr nonnull %dispose) noinline #0", [
-        ("entry", ["%tls_head = call ptr @llvm.threadlocal.address.p0(ptr @__blood_dead_head)", "%tls_len = call ptr @llvm.threadlocal.address.p0(ptr @__blood_dead_len)", "%tls_cap = call ptr @llvm.threadlocal.address.p0(ptr @__blood_dead_cap)", "%tls_inline = call ptr @llvm.threadlocal.address.p0(ptr @__blood_dead_inline)", "%tls_draining = call ptr @llvm.threadlocal.address.p0(ptr @__blood_draining)", "%dead = alloca [3 x i64], align 8", "%rec = load [3 x i64], ptr %hdr, align 8", "%heap = load ptr, ptr %tls_head, align 4", "%dlen = load i64, ptr %tls_len, align 8", "%dcap = load i64, ptr %tls_cap, align 8", "%use_inline = icmp eq i64 %dcap, 0", "%cur = select i1 %use_inline, ptr %tls_inline, ptr %heap", "%eff_cap = select i1 %use_inline, i64 ${CELL_DROP_INLINE_CAP}, i64 %dcap", "%full = icmp uge i64 %dlen, %eff_cap", "br i1 %full, label %grow, label %push"]),
+        ("entry", [tls_addr_inst("%tls_head", "@__blood_dead_head", target), tls_addr_inst("%tls_len", "@__blood_dead_len", target), tls_addr_inst("%tls_cap", "@__blood_dead_cap", target), tls_addr_inst("%tls_inline", "@__blood_dead_inline", target), tls_addr_inst("%tls_draining", "@__blood_draining", target), "%dead = alloca [3 x i64], align 8", "%rec = load [3 x i64], ptr %hdr, align 8", "%heap = load ptr, ptr %tls_head, align 4", "%dlen = load i64, ptr %tls_len, align 8", "%dcap = load i64, ptr %tls_cap, align 8", "%use_inline = icmp eq i64 %dcap, 0", "%cur = select i1 %use_inline, ptr %tls_inline, ptr %heap", "%eff_cap = select i1 %use_inline, i64 ${CELL_DROP_INLINE_CAP}, i64 %dcap", "%full = icmp uge i64 %dlen, %eff_cap", "br i1 %full, label %grow, label %push"]),
         ("grow", ["%doubled = shl i64 %dcap, 1", "%new_cap = select i1 %use_inline, i64 ${CELL_DROP_SPILL_CAP}, i64 %doubled", "%ov = icmp ule i64 %new_cap, %dcap", "%too_big = icmp ugt i64 %new_cap, 67108863", "%bad = or i1 %ov, %too_big", "br i1 %bad, label %oom, label %alloc"]),
         ("alloc", ["%bytes = shl nuw i64 %new_cap, 5", "%b32 = trunc i64 %bytes to i32", "%fresh = call ptr @malloc(i32 %b32)", "%null = icmp eq ptr %fresh, null", "br i1 %null, label %oom, label %copy_hdr"]),
         ("oom", ["call void @__blood_trap_arena_out_of_memory(ptr @.rt_site) #1", "unreachable"]),
@@ -727,14 +745,14 @@ priv fn push_freestanding_cell_and_arena(mut out: str, target: LlvmTarget, link:
         ("done", ["ret void"]),
     ])
     push_ir_fn(mut out, "define ${link}noalias nonnull ptr @__blood_cell_alloc(i64 %size, i64 %align, ptr %site) #0", [
-        ("entry", ["%site_z = icmp eq ptr %site, null", "%eff_site = select i1 %site_z, ptr @.rt_site, ptr %site", "%wslot = alloca ptr, align 4", "%tls_allocs = call ptr @llvm.threadlocal.address.p0(ptr @__blood_heap_allocs)", "%tls_deadline = call ptr @llvm.threadlocal.address.p0(ptr @__blood_heap_deadline)", "%count = load i64, ptr %tls_allocs, align 8", "%limit = load i64, ptr %tls_deadline, align 8", "%over = icmp uge i64 %count, %limit", "br i1 %over, label %budget, label %alloc"]),
+        ("entry", ["%site_z = icmp eq ptr %site, null", "%eff_site = select i1 %site_z, ptr @.rt_site, ptr %site", "%wslot = alloca ptr, align 4", tls_addr_inst("%tls_allocs", "@__blood_heap_allocs", target), tls_addr_inst("%tls_deadline", "@__blood_heap_deadline", target), "%count = load i64, ptr %tls_allocs, align 8", "%limit = load i64, ptr %tls_deadline, align 8", "%over = icmp uge i64 %count, %limit", "br i1 %over, label %budget, label %alloc"]),
         ("budget", ["call void @__blood_trap_heap_budget_exceeded(ptr %eff_site) #1", "unreachable"]),
         ("alloc", ["%sz_z = icmp eq i64 %size, 0", "%sz = select i1 %sz_z, i64 1, i64 %size", "%wide = icmp ugt i64 %align, 16", "br i1 %wide, label %aligned, label %plain"]),
         ("plain", ["%s_hi = icmp ugt i64 %sz, 2147483647", "%s32 = trunc i64 %sz to i32", "%s_arg = select i1 %s_hi, i32 -1, i32 %s32", "%pm = call ptr @malloc(i32 %s_arg)", "br label %got"]),
         ("aligned", ["store ptr null, ptr %wslot, align 4", "%a_hi = icmp ugt i64 %align, 2147483647", "%a32 = trunc i64 %align to i32", "%a_arg = select i1 %a_hi, i32 -1, i32 %a32", "%as_hi = icmp ugt i64 %sz, 2147483647", "%as32 = trunc i64 %sz to i32", "%as_arg = select i1 %as_hi, i32 -1, i32 %as32", "%rc = call i32 @posix_memalign(ptr nonnull %wslot, i32 %a_arg, i32 %as_arg)", "%pa = load ptr, ptr %wslot, align 4", "br label %got"]),
         ("got", ["%p = phi ptr [ %pm, %plain ], [ %pa, %aligned ]", "%null = icmp eq ptr %p, null", "br i1 %null, label %fail, label %ok"]),
         ("fail", ["call void @__blood_trap_arena_out_of_memory(ptr %eff_site) #1", "unreachable"]),
-        ("ok", cell_alloc_ok_insts()),
+        ("ok", cell_alloc_ok_insts(target)),
     ])
     push_ir_fn(mut out, "define ${link}void @__blood_cell_free(ptr %p) #0", [
         ("entry", ["call void @free(ptr %p)", "ret void"]),
@@ -742,15 +760,15 @@ priv fn push_freestanding_cell_and_arena(mut out: str, target: LlvmTarget, link:
     let clone_shift: u64 = clone_stack_entry_shift(4u64)
     let clone_max_cap: u64 = clone_stack_max_cap(4u64)
     push_clone_stack_globals(mut out, tls, 4u64, true)
-    out.push("@__blood_clone_heap_free = private ${tls} global ptr null, align 4\n")
+    out.push("@__blood_clone_heap_free = private ${tls_pfx}global ptr null, align 4\n")
     push_ir_fn(mut out, "define ${link}void @__blood_schedule_clone(ptr nonnull %slot, ptr nonnull %clone_fn) noinline #0", [
-        ("entry", ["%tls_head = call ptr @llvm.threadlocal.address.p0(ptr @__blood_clone_head)", "%tls_len = call ptr @llvm.threadlocal.address.p0(ptr @__blood_clone_len)", "%tls_cap = call ptr @llvm.threadlocal.address.p0(ptr @__blood_clone_cap)", "%tls_inline = call ptr @llvm.threadlocal.address.p0(ptr @__blood_clone_inline)", "%tls_cloning = call ptr @llvm.threadlocal.address.p0(ptr @__blood_cloning)", "%busy = load i1, ptr %tls_cloning, align 1", "br i1 %busy, label %enqueue, label %start_drain"]),
+        ("entry", [tls_addr_inst("%tls_head", "@__blood_clone_head", target), tls_addr_inst("%tls_len", "@__blood_clone_len", target), tls_addr_inst("%tls_cap", "@__blood_clone_cap", target), tls_addr_inst("%tls_inline", "@__blood_clone_inline", target), tls_addr_inst("%tls_cloning", "@__blood_cloning", target), "%busy = load i1, ptr %tls_cloning, align 1", "br i1 %busy, label %enqueue, label %start_drain"]),
         ("enqueue", ["%heap = load ptr, ptr %tls_head, align 4", "%clen = load i64, ptr %tls_len, align 8", "%ccap = load i64, ptr %tls_cap, align 8", "%use_inline = icmp eq i64 %ccap, 0", "%cur = select i1 %use_inline, ptr %tls_inline, ptr %heap", "%eff_cap = select i1 %use_inline, i64 ${CELL_DROP_INLINE_CAP}, i64 %ccap", "%full = icmp uge i64 %clen, %eff_cap", "br i1 %full, label %grow, label %push"]),
         ("start_drain", ["store i1 true, ptr %tls_cloning, align 1", "call void %clone_fn(ptr nonnull %slot)", "br label %pop"]),
         ("grow", ["%doubled = shl i64 %ccap, 1", "%new_cap = select i1 %use_inline, i64 ${CELL_DROP_SPILL_CAP}, i64 %doubled", "%ov = icmp ule i64 %new_cap, %ccap", "%too_big = icmp ugt i64 %new_cap, ${clone_max_cap}", "%bad = or i1 %ov, %too_big", "br i1 %bad, label %oom, label %alloc"]),
         ("alloc", ["%bytes = shl nuw i64 %new_cap, ${clone_shift}", "%b32 = trunc i64 %bytes to i32", "%fresh = call ptr @malloc(i32 %b32)", "%null = icmp eq ptr %fresh, null", "br i1 %null, label %oom, label %copy_hdr"]),
         ("oom", ["call void @__blood_trap_arena_out_of_memory(ptr @.rt_site) #1", "unreachable"]),
-        ("copy_hdr", ["%tls_hfree = call ptr @llvm.threadlocal.address.p0(ptr @__blood_clone_heap_free)", "store ptr @free, ptr %tls_hfree, align 4", "%copy_b = shl nuw i64 %clen, ${clone_shift}", "%has_cp = icmp ne i64 %copy_b, 0", "br i1 %has_cp, label %do_copy, label %copy_done"]),
+        ("copy_hdr", [tls_addr_inst("%tls_hfree", "@__blood_clone_heap_free", target), "store ptr @free, ptr %tls_hfree, align 4", "%copy_b = shl nuw i64 %clen, ${clone_shift}", "%has_cp = icmp ne i64 %copy_b, 0", "br i1 %has_cp, label %do_copy, label %copy_done"]),
         ("do_copy", ["%cb32 = trunc i64 %copy_b to i32", "call void @llvm.memcpy.p0.p0.i32(ptr nonnull align 4 %fresh, ptr nonnull align 4 %cur, i32 %cb32, i1 false)", "br label %copy_done"]),
         ("copy_done", ["br i1 %use_inline, label %grow_store, label %free_old"]),
         ("free_old", ["call void @free(ptr %cur)", "br label %grow_store"]),
@@ -762,7 +780,7 @@ priv fn push_freestanding_cell_and_arena(mut out: str, target: LlvmTarget, link:
         ("free_stack", ["call void @free(ptr %f_heap)", "store ptr null, ptr %tls_head, align 4", "store i64 0, ptr %tls_cap, align 8", "br label %clear"]),
         ("clear", ["store i1 false, ptr %tls_cloning, align 1", "ret void"]),
     ])
-    push_freestanding_reset_clone_stack(mut out, FreestandingCloneFree.Indirect)
+    push_freestanding_reset_clone_stack(mut out, FreestandingCloneFree.Indirect, target)
     push_ir_fn(mut out, "define ${link}void @__blood_cell_drop(ptr %slot, ptr %dispose) alwaysinline #0", [
         ("entry", ["%crec = alloca [3 x i64], align 8", "%h = load ptr, ptr %slot, align 4", "%null = icmp eq ptr %h, null", "br i1 %null, label %done, label %free"]),
         ("free", ["%ha32 = ptrtoint ptr %h to i32", "%ha64 = zext i32 %ha32 to i64", "%cr0 = insertvalue [3 x i64] zeroinitializer, i64 %ha64, 0", "store [3 x i64] %cr0, ptr %crec, align 8", "call void @__blood_schedule_drop(ptr nonnull %crec, ptr %dispose)", "br label %done"]),
@@ -770,10 +788,10 @@ priv fn push_freestanding_cell_and_arena(mut out: str, target: LlvmTarget, link:
     ])
     push_rt_global_def(mut out, mode, target, link, "@__blood_arena_drops", "null")
     push_ir_fn(mut out, "define ${link}void @__blood_arena_link_drop(ptr %node, i64 %wm, ptr %data, i64 %len, ptr %drop_fn) #0", [
-        ("entry", ["%tls_drops = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_drops)", "%head = load ptr, ptr %tls_drops, align 4", "store ptr %head, ptr %node, align 4", "%f1 = getelementptr inbounds %ArenaDropNode, ptr %node, i64 0, i32 1", "store i64 %wm, ptr %f1, align 8", "%f2 = getelementptr inbounds %ArenaDropNode, ptr %node, i64 0, i32 2", "store ptr %data, ptr %f2, align 4", "%f3 = getelementptr inbounds %ArenaDropNode, ptr %node, i64 0, i32 3", "store i64 %len, ptr %f3, align 8", "%f4 = getelementptr inbounds %ArenaDropNode, ptr %node, i64 0, i32 4", "store ptr %drop_fn, ptr %f4, align 4", "store ptr %node, ptr %tls_drops, align 4", "ret void"]),
+        ("entry", [tls_addr_inst("%tls_drops", "@__blood_arena_drops", target), "%head = load ptr, ptr %tls_drops, align 4", "store ptr %head, ptr %node, align 4", "%f1 = getelementptr inbounds %ArenaDropNode, ptr %node, i64 0, i32 1", "store i64 %wm, ptr %f1, align 8", "%f2 = getelementptr inbounds %ArenaDropNode, ptr %node, i64 0, i32 2", "store ptr %data, ptr %f2, align 4", "%f3 = getelementptr inbounds %ArenaDropNode, ptr %node, i64 0, i32 3", "store i64 %len, ptr %f3, align 8", "%f4 = getelementptr inbounds %ArenaDropNode, ptr %node, i64 0, i32 4", "store ptr %drop_fn, ptr %f4, align 4", "store ptr %node, ptr %tls_drops, align 4", "ret void"]),
     ])
     push_ir_fn(mut out, "define ${link}void @__blood_arena_restore(i64 %wm) noinline #0", [
-        ("entry", ["%tls_drops = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_drops)", "%tls_wm = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)", "br label %loop"]),
+        ("entry", [tls_addr_inst("%tls_drops", "@__blood_arena_drops", target), tls_addr_inst("%tls_wm", "@__blood_arena_wm", target), "br label %loop"]),
         ("loop", ["%cur = load ptr, ptr %tls_drops, align 4", "%empty = icmp eq ptr %cur, null", "br i1 %empty, label %done, label %chk"]),
         ("chk", ["%wmp = getelementptr inbounds %ArenaDropNode, ptr %cur, i64 0, i32 1", "%nwm = load i64, ptr %wmp, align 8", "%pop = icmp uge i64 %nwm, %wm", "br i1 %pop, label %run, label %done"]),
         ("run", ["%prev = load ptr, ptr %cur, align 4", "store ptr %prev, ptr %tls_drops, align 4", "%dp = getelementptr inbounds %ArenaDropNode, ptr %cur, i64 0, i32 2", "%data = load ptr, ptr %dp, align 4", "%lp = getelementptr inbounds %ArenaDropNode, ptr %cur, i64 0, i32 3", "%len = load i64, ptr %lp, align 8", "%fp = getelementptr inbounds %ArenaDropNode, ptr %cur, i64 0, i32 4", "%fn = load ptr, ptr %fp, align 4", "call void %fn(ptr %data, i64 %len)", "br label %loop"]),
@@ -784,17 +802,17 @@ priv fn push_freestanding_cell_and_arena(mut out: str, target: LlvmTarget, link:
         Option.None => ["store ptr null, ptr %base_p, align 4", "store i64 0, ptr %wm_p, align 8", "call void @free(ptr %base)", "br label %done"]
     }
     push_ir_fn(mut out, "define ${link}void @__blood_arena_foreign_exit() noinline #0", [
-        ("entry", ["%base_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_base)", "%wm_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)", "%base = load ptr, ptr %base_p, align 4", "%none = icmp eq ptr %base, null", "br i1 %none, label %done, label %free_block"]),
+        ("entry", [tls_addr_inst("%base_p", "@__blood_arena_base", target), tls_addr_inst("%wm_p", "@__blood_arena_wm", target), "%base = load ptr, ptr %base_p, align 4", "%none = icmp eq ptr %base, null", "br i1 %none, label %done, label %free_block"]),
         ("free_block", free_block),
         ("done", ["ret void"]),
     ])
     if frame is FreestandingExportFrame.Tracked {
-        out.push("@__blood_export_frame = ${link}${tls} global ptr null, align 8\n")
+        out.push("@__blood_export_frame = ${link}${tls_pfx}global ptr null, align 8\n")
         push_ir_fn(mut out, "define ${link}void @__blood_export_enter(ptr %f, ptr %owned, i64 %wm) #0", [
-            ("entry", ["%hp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_frame)", "%prev = load ptr, ptr %hp, align 4", "store ptr %prev, ptr %f, align 4", "%f3 = getelementptr inbounds [$EXPORT_FRAME_WORDS x i64], ptr %f, i64 0, i64 3", "store i64 %wm, ptr %f3, align 8", "%f4 = getelementptr inbounds [$EXPORT_FRAME_WORDS x i64], ptr %f, i64 0, i64 4", "store ptr %owned, ptr %f4, align 4", "store ptr %f, ptr %hp, align 4", "ret void"]),
+            ("entry", [tls_addr_inst("%hp", "@__blood_export_frame", target), "%prev = load ptr, ptr %hp, align 4", "store ptr %prev, ptr %f, align 4", "%f3 = getelementptr inbounds [$EXPORT_FRAME_WORDS x i64], ptr %f, i64 0, i64 3", "store i64 %wm, ptr %f3, align 8", "%f4 = getelementptr inbounds [$EXPORT_FRAME_WORDS x i64], ptr %f, i64 0, i64 4", "store ptr %owned, ptr %f4, align 4", "store ptr %f, ptr %hp, align 4", "ret void"]),
         ])
         push_ir_fn(mut out, "define ${link}void @__blood_export_leave(ptr %f) #0", [
-            ("entry", ["%hp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_frame)", "%prev = load ptr, ptr %f, align 4", "store ptr %prev, ptr %hp, align 4", "ret void"]),
+            ("entry", [tls_addr_inst("%hp", "@__blood_export_frame", target), "%prev = load ptr, ptr %f, align 4", "store ptr %prev, ptr %hp, align 4", "ret void"]),
         ])
     } else {
         out.push("define ${link}void @__blood_export_enter(ptr %f, ptr %owned, i64 %wm) #0 {\nentry:\n  ret void\n}\n")
@@ -802,16 +820,16 @@ priv fn push_freestanding_cell_and_arena(mut out: str, target: LlvmTarget, link:
     }
 }
 
-priv fn push_freestanding_unwind_and_jobs(mut out: str, link: str) {
+priv fn push_freestanding_unwind_and_jobs(mut out: str, link: str, target: LlvmTarget) {
     push_ir_fn(mut out, "define ${link}void @blood_rt_run_job(i64 %code, i64 %env) #0", [
-        ("entry", ["%c32 = trunc i64 %code to i32", "%e32 = trunc i64 %env to i32", "%fp = inttoptr i32 %c32 to ptr", "%ep = inttoptr i32 %e32 to ptr", "%wmp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)", "%wm = load i64, ptr %wmp, align 8", "%r = call fastcc i8 %fp(ptr %ep)", "%dp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_drops)", "%dh = load ptr, ptr %dp, align 4", "%has = icmp ne ptr %dh, null", "br i1 %has, label %restore, label %fast"]),
+        ("entry", ["%c32 = trunc i64 %code to i32", "%e32 = trunc i64 %env to i32", "%fp = inttoptr i32 %c32 to ptr", "%ep = inttoptr i32 %e32 to ptr", tls_addr_inst("%wmp", "@__blood_arena_wm", target), "%wm = load i64, ptr %wmp, align 8", "%r = call fastcc i8 %fp(ptr %ep)", tls_addr_inst("%dp", "@__blood_arena_drops", target), "%dh = load ptr, ptr %dp, align 4", "%has = icmp ne ptr %dh, null", "br i1 %has, label %restore, label %fast"]),
         ("restore", ["call void @__blood_arena_restore(i64 %wm)", "ret void"]),
         ("fast", ["store i64 %wm, ptr %wmp, align 8", "ret void"]),
     ])
-    // Freestanding wasm32 is single-threaded: mark each open scope cancelled up to `%stop` and
+    // Freestanding single-threaded targets: mark each open scope cancelled up to `%stop` and
     // unlink it without spinning on `live`.
     push_ir_fn(mut out, "define ${link}void @__blood_scope_unwind(ptr %stop) cold noinline #0", [
-        ("entry", ["%sp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_active_scope)", "br label %next"]),
+        ("entry", [tls_addr_inst("%sp", "@__blood_active_scope", target), "br label %next"]),
         ("next", ["%n = load ptr, ptr %sp, align 4", "%none = icmp eq ptr %n, null", "%at_stop = icmp eq ptr %n, %stop", "%halt = or i1 %none, %at_stop", "br i1 %halt, label %done, label %cancel"]),
         ("cancel", ["%ncp = getelementptr inbounds [3 x i64], ptr %n, i64 0, i64 1", "%ca_w = load i64, ptr %ncp, align 8", "%ca32 = trunc i64 %ca_w to i32", "%ca = inttoptr i32 %ca32 to ptr", "%ca_ok = icmp ne ptr %ca, null", "br i1 %ca_ok, label %set_c, label %pop"]),
         ("set_c", ["store atomic i64 1, ptr %ca seq_cst, align 8", "br label %pop"]),

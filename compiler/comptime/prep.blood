@@ -325,7 +325,7 @@ pub fn prepare_module_with_sites(
     orig_n_fns: u64,
     orig_fn_indices: Vec<u64>,
 ) -> PreparedModule fails { PrepFault } {
-    if target.target_os is Option.Some(os) && os > 3u8 {
+    if target.target_os is Option.Some(os) && os > 4u8 {
         fail PrepFault.InvalidTargetOs(os)
     }
     let memo = compiler.abi_memo_at(m, target.ptr_width)

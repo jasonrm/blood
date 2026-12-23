@@ -253,7 +253,7 @@ pub fn Semaphore.acquire_timeout(s: Semaphore, n: u64, timeout: std.time.Duratio
     let timeout_ns: u64 = timeout.ns.to_u64();
     // On native targets, capture the monotonic deadline before the first lock-free attempt so
     // preemption or CAS contention during that attempt counts against the caller's budget.
-    if std.perf.steps() == 0u64 && std.os.target_os() != 3u8 {
+    if std.perf.steps() == 0u64 && std.os.target_os() < 3u8 {
         let start: u64 = std.rt.monotonic_ns();
         let deadline: u64 = std.rt.add_sat_u64(start, timeout_ns);
         if s.try_acquire(n) { return true }
@@ -264,7 +264,7 @@ pub fn Semaphore.acquire_timeout(s: Semaphore, n: u64, timeout: std.time.Duratio
         return sem_wait_timed_vm(s, n, timeout_ns)
     }
     // On WASM, `park_u32_timeout` returns immediately and `monotonic_ns` stays 0.
-    if std.os.target_os() == 3u8 { return false }
+    if std.os.target_os() >= 3u8 { return false }
     let start: u64 = std.rt.monotonic_ns();
     let deadline: u64 = std.rt.add_sat_u64(start, timeout_ns);
     sem_wait_timed_native(s, n, deadline)

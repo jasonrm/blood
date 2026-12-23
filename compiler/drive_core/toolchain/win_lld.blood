@@ -349,7 +349,7 @@ priv fn win_target_cpu_arch(target: Target) -> Option<std.os.CpuArch> {
     match target.arch() {
         compiler.TargetArch.Aarch64 => .Some(std.os.CpuArch.Aarch64)
         compiler.TargetArch.X86_64 => .Some(std.os.CpuArch.X86_64)
-        compiler.TargetArch.Wasm32 => .None
+        compiler.TargetArch.Wasm32 | compiler.TargetArch.Thumbv7em => .None
     }
 }
 

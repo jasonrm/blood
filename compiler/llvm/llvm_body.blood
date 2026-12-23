@@ -7,7 +7,7 @@ pub struct FnCtx { f: BirFunction, target: LlvmTarget, abi: FnAbi, ownership: Fn
 pub fn body_reg_ty(c: FnCtx, r: u32) -> u32 { c.f.reg_types[r.to_u64()] }
 
 /// Emits `std.rt.frame_address()` directly at its LLVM call site into `dst_ssa` so it reads
-/// the caller's own live frame on x86-64/AArch64 (and `0` on `wasm32`), even when the caller
+/// the caller's own live frame on x86-64/AArch64 (and `0` on wasm32 and Thumb), even when the caller
 /// is cold or counted and skips leaf mirroring.
 priv fn emit_frame_address(mut e: Emit, mut fe: FnEmitter, target: LlvmTarget, dst_ssa: str) {
     match target_profile(target).arch {
@@ -18,14 +18,16 @@ priv fn emit_frame_address(mut e: Emit, mut fe: FnEmitter, target: LlvmTarget, d
             emit_ir0(mut e.out, fe, fa_ir, n)
             emit_ir1(mut e.out, fe, "  ~0 = ptrtoint ptr %fa_~n to i64\n", n, dst_ssa)
         }
-        .Wasm32 => {
+        .Wasm32 | .Thumbv7em => {
             emit_ir1(mut e.out, fe, "  ~0 = add i64 0, 0\n", 0, dst_ssa)
         }
     }
 }
 
 priv fn rt_singleton_tls_word(mode: RtMode, target: LlvmTarget, tls: bool) -> str {
-    if !tls { "" } else { "${rt_tls_model(mode, target)} " }
+    if !tls { return "" }
+    let w = rt_tls_model(mode, target)
+    if w == "" { "" } else { "${w} " }
 }
 
 /// A unit's own declaration for the singleton `s` it reads, at `mode` on `target`. The runtime
@@ -41,7 +43,7 @@ pub fn rt_cell_global_for(mode: RtMode, target: LlvmTarget, s: RtSingleton) -> s
     let tl = rt_singleton_tls_word(mode, target, row.tls)
     let head = "${row.sym} = "
     let tail = "global [${row.bytes} x i8]"
-    if mode is RtMode.Shared || target_is_wasm(target) {
+    if mode is RtMode.Shared || target_is_wasm(target) || target_is_freestanding(target) {
         "${head}external ${tl}${tail}, align ${row.align}\n"
     } else {
         "${head}external dso_local ${tl}${tail}, align ${row.align}\n"
@@ -241,7 +243,7 @@ pub fn push_scalar_op(mut e: Emit, mut fe: FnEmitter, c: FnCtx, m: BirModule, op
                         fe.traps.sites.push(decl_row("@llvm.aarch64.isb", "declare void @llvm.aarch64.isb(i32) nounwind"))
                         inst_push(mut e.out, fe, "  call void @llvm.aarch64.isb(i32 15)")
                     }
-                    .Wasm32 => ()
+                    .Wasm32 | .Thumbv7em => ()
                 }
                 let t = llvm_ty(m, mut e.memo, ty)
                 emit_ir3(mut e.out, fe, "  ~0 = select i1 true, ~1 ~2, ~1 ~2\n", 0, d, t, s)
@@ -327,7 +329,12 @@ pub fn push_control_op(mut e: Emit, mut fe: FnEmitter, c: FnCtx, scan: CheckScan
         BirOp.TargetOs { dst } => {
             let tag = target_os_tag(c.target)
             match m.types[body_reg_ty(c, dst).to_u64()] {
-                BirTypeNode.Enum { def } => push_make_enum(mut e.out, mut fe, c, m, mut e.memo, dst, def, tag.to_u32(), [])?
+                BirTypeNode.Enum { def } => {
+                    let idx = body_enum_row(e.memo.abi, def)?
+                    // compat: expires: 2027-01-22 (#2044) delete once seed.json pins std.os.Os with None
+                    let eff_tag = if tag == 4u8 && m.enums[idx].variants.len() < 5u64 { 3u8 } else { tag }
+                    push_make_enum(mut e.out, mut fe, c, m, mut e.memo, dst, def, eff_tag.to_u32(), [])?
+                }
                 _ => inst_ir2(mut e.out, fe, "  ~0 = add i8 0, ~1", reg_ssa(fe, dst), ir_id("", tag.to_u64()))
             }
         }

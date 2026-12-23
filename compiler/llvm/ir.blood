@@ -61,6 +61,11 @@ pub struct IrFnDef {
     link_section: Option<str> = Option.None
 }
 
+/// Whether a shard aligns looping function entries to a 64-byte cache line (`Minimal` on
+/// bare-metal flash-constrained targets like Cortex-M).
+@derive(Copy)
+pub enum FnLoopAlign { CacheLine, Minimal }
+
 /// How a shard places a definition: ordinary `-O3` code, or the `cold minsize` budget a
 /// CLI/UX/service namespace spends on size. One home for the attribute text so a definition's
 /// placement is stated once; a `@cold` definition already says `cold`, so it adds `minsize` alone.
@@ -78,12 +83,12 @@ priv fn push_ir_placement(mut out: str, placement: FnPlacement, cold: bool) {
 /// (`cold minsize`), and `align 64` (`sh_addralign = 64`) when the body loops, so a hot loop
 /// never straddles a cache line across unrelated edits. A `@cold` body is not hot, so it keeps the
 /// default alignment. An `available_externally` copy is never placed: it emits no code.
-priv fn push_ir_fn_def(mut out: str, d: IrFnDef, placed: bool, placement: FnPlacement) {
+priv fn push_ir_fn_def(mut out: str, d: IrFnDef, placed: bool, placement: FnPlacement, loop_align_mode: FnLoopAlign = FnLoopAlign.CacheLine) {
     out.push("define "); out.push(ir_linkage_word(d.linkage)); out.push("fastcc "); out.push(d.ret); out.push(" "); out.push(d.sym); out.push("("); out.push(d.params); out.push(") "); out.push(d.attrs)
     if d.cold { out.push("cold noinline ") }
     if placed && !(d.linkage is IrLinkage.AvailableExternally) {
         push_ir_placement(mut out, placement, d.cold)
-        if d.looped && !d.cold { out.push("align 64 ") }
+        if d.looped && !d.cold && (loop_align_mode is FnLoopAlign.CacheLine) { out.push("align 64 ") }
     }
     if d.attr_group == 0u16 { out.push("#0") } else { out.push("#"); out.push_u64(d.attr_group.to_u64()) }
     if d.link_section is Option.Some(sec) {
@@ -95,9 +100,9 @@ priv fn push_ir_fn_def(mut out: str, d: IrFnDef, placed: bool, placement: FnPlac
     out.push(d.body)
 }
 
-priv fn ir_fn_text(d: IrFnDef, placed: bool, placement: FnPlacement) -> str {
+priv fn ir_fn_text(d: IrFnDef, placed: bool, placement: FnPlacement, loop_align_mode: FnLoopAlign = FnLoopAlign.CacheLine) -> str {
     let out: str = ""
-    push_ir_fn_def(mut out, d, placed, placement)
+    push_ir_fn_def(mut out, d, placed, placement, loop_align_mode)
     out
 }
 
@@ -291,6 +296,11 @@ pub fn text_def_row(sym: str, move text: str, local: bool) -> EmitRow {
 /// hot loop never straddles a cache line across unrelated edits. A straight-line body takes the
 /// default alignment: a blanket 64-byte entry cost 677 KB of `int3` padding.
 pub fn loop_align(looped: bool) -> str { if looped { "align 64 " } else { "" } }
+
+/// Target-aware variant of [[loop_align]]: omits `align 64` on bare-metal targets to save flash.
+pub fn loop_align_for(looped: bool, target: LlvmTarget) -> str {
+    if looped && !target_is_bare_metal(target) { "align 64 " } else { "" }
+}
 
 /// A declaration of `sym` its writer states: a compiler-owned runtime function or intrinsic
 /// ([[DeclKind.RuntimeFn]]), a user `extern` function ([[DeclKind.UserFn]]), an `@c_symbol`
@@ -914,6 +924,7 @@ pub fn shard_layout(target: LlvmTarget) -> str {
         LlvmTarget.X86_64Windows => "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
         LlvmTarget.Aarch64Windows => "e-m:w-p270:32:32-p271:32:32-p272:64:64-p:64:64-i32:32-i64:64-i128:128-n32:64-S128-Fn32",
         LlvmTarget.Wasm32Unknown | LlvmTarget.Wasm32Wasi => "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20",
+        LlvmTarget.Thumbv7emNoneEabihf => "e-m:e-p:32:32-Fi8-i64:64-v128:64:128-a:0:32-n32-S64",
     }
 }
 
@@ -945,13 +956,14 @@ pub fn shard_finish(assembly: ShardAssembly, cfg: ShardConfig) -> str fails { Bo
     for i in 0..nf { tags.push((i << 2u64) | 1u64) }
     for i in 0..ng { tags.push((i << 2u64) | 2u64) }
     tags.sort_by(|a: u64, b: u64| -> Ordering { std.text.cmp(shard_tag_key(a, rkeys, fkeys, gkeys), shard_tag_key(b, rkeys, fkeys, gkeys)) })
+    let loop_align_mode = if target_is_bare_metal(target) { FnLoopAlign.Minimal } else { FnLoopAlign.CacheLine }
     let out = str_cap_seed(cap, "source_filename = \"blood\"\ntarget datalayout = \""); out.push(layout); out.push("\"\ntarget triple = \""); out.push(cfg.target); out.push("\"\n")
     for i in 0..tags.len() {
         let tag = tags[i]
         let kind = tag & 3u64
         let idx = tag >> 2u64
         if kind == 1u64 {
-            push_ir_fn_def(mut out, fvals[idx], true, shard_placement(fkeys[idx]))
+            push_ir_fn_def(mut out, fvals[idx], true, shard_placement(fkeys[idx]), loop_align_mode)
         } else if kind == 2u64 {
             push_ir_glue_def(mut out, gvals[idx])
         } else {

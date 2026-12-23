@@ -48,7 +48,7 @@ namespace compiler;
 /// still call `@__blood_trap_guard_reset()` but omit the `_setjmp` boundary. A freestanding/wasm
 /// library traps with `unreachable` and has no host process.
 pub fn cdylib_firewall(mode: RtMode, target: LlvmTarget) -> bool {
-    mode is RtMode.Library && !target_is_wasm(target)
+    mode is RtMode.Library && !target_is_wasm(target) && !target_is_freestanding(target)
 }
 
 /// The `jmp_buf` every guarded `--cdylib` `@export` / `@c_fn` wrapper reserves (`signal_safe`
@@ -143,9 +143,9 @@ pub fn write_thread_arena_dtor(mut out: str, link: str, target: LlvmTarget) {
 /// `@export` during unwind cannot clobber the outer trap code or message. Marks the nonzero branch
 /// cold (`1:10000`, inline so callers outside function units need no reserved `!0`/`!1` metadata)
 /// so LLVM does not speculatively hoist `@__blood_in_trap`'s TLS lookup onto the trap-free path.
-pub fn write_trap_guard_reset(mut out: str, link: str) {
-    ensure_in_trap_global(mut out)
-    out.push("define ${link}void @__blood_trap_guard_reset() nounwind #0 {\nentry:\n  %cp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_trap_code)\n  %c = load i32, ptr %cp, align 4\n  %has = icmp ne i32 %c, 0\n  br i1 %has, label %check_in_trap, label %done, !prof ${COLD_PROF_WEIGHTS}\ncheck_in_trap:\n  %itp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_in_trap)\n  %it = load i8, ptr %itp, align 1\n  %in_unwind = icmp ne i8 %it, 0\n  br i1 %in_unwind, label %done, label %clear\nclear:\n  store i32 0, ptr %cp, align 4\n  %ep = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_err)\n  store i8 0, ptr %ep, align 1\n  br label %done\ndone:\n  ret void\n}\n\n")
+pub fn write_trap_guard_reset(mut out: str, link: str, target: LlvmTarget = LlvmTarget.X86_64Linux) {
+    ensure_in_trap_global(mut out, target)
+    out.push("define ${link}void @__blood_trap_guard_reset() nounwind #0 {\nentry:\n${tls_addr_ir("%cp", "@__blood_trap_code", target)}  %c = load i32, ptr %cp, align 4\n  %has = icmp ne i32 %c, 0\n  br i1 %has, label %check_in_trap, label %done, !prof ${COLD_PROF_WEIGHTS}\ncheck_in_trap:\n${tls_addr_ir("%itp", "@__blood_in_trap", target)}  %it = load i8, ptr %itp, align 1\n  %in_unwind = icmp ne i8 %it, 0\n  br i1 %in_unwind, label %done, label %clear\nclear:\n  store i32 0, ptr %cp, align 4\n${tls_addr_ir("%ep", "@__blood_export_err", target)}  store i8 0, ptr %ep, align 1\n  br label %done\ndone:\n  ret void\n}\n\n")
 }
 
 /// The C entry-point surface an embedding host resolves by name, emitted once per `--cdylib`:
@@ -160,9 +160,9 @@ pub fn write_embed_api(mut out: str, target: LlvmTarget) {
     let dll = embed_dll(target)
     out.push("define ${dll}i32 @blood_thread_enter() nounwind #0 {\nentry:\n  call void @__blood_arena_thread_attach()\n  ret i32 0\n}\n\n")
     out.push("define ${dll}void @blood_thread_leave() nounwind #0 {\nentry:\n  call void @__blood_arena_foreign_exit()\n  ret void\n}\n\n")
-    out.push("define ${dll}i32 @blood_last_trap_code() nounwind #0 {\nentry:\n  %cp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_trap_code)\n  %c = load i32, ptr %cp, align 4\n  ret i32 %c\n}\n\n")
-    out.push("define ${dll}ptr @blood_last_trap_msg() nounwind #0 {\nentry:\n  %ep = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_err)\n  ret ptr %ep\n}\n\n")
-    out.push("define ${dll}i32 @blood_cdylib_last_trap() nounwind #0 {\nentry:\n  %cp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_trap_code)\n  %c = load i32, ptr %cp, align 4\n  %any = icmp ne i32 %c, 0\n  %r = zext i1 %any to i32\n  ret i32 %r\n}\n\n")
+    out.push("define ${dll}i32 @blood_last_trap_code() nounwind #0 {\nentry:\n${tls_addr_ir("%cp", "@__blood_trap_code", target)}  %c = load i32, ptr %cp, align 4\n  ret i32 %c\n}\n\n")
+    out.push("define ${dll}ptr @blood_last_trap_msg() nounwind #0 {\nentry:\n${tls_addr_ir("%ep", "@__blood_export_err", target)}  ret ptr %ep\n}\n\n")
+    out.push("define ${dll}i32 @blood_cdylib_last_trap() nounwind #0 {\nentry:\n${tls_addr_ir("%cp", "@__blood_trap_code", target)}  %c = load i32, ptr %cp, align 4\n  %any = icmp ne i32 %c, 0\n  %r = zext i1 %any to i32\n  ret i32 %r\n}\n\n")
 }
 
 /// Every `--cdylib` runtime piece above in one place, called from the runtime unit after
@@ -499,7 +499,7 @@ pub fn write_cdylib_run_job(mut out: str, link: str, target: LlvmTarget, pal: u6
         _ => ()
     }
     ensure_rt_decl(mut out, "@llvm.memcpy.p0.p0.i64", DECL_MEMCPY)
-    ensure_in_trap_global(mut out)
+    ensure_in_trap_global(mut out, target)
     let trap_word = std.rt.TLS_JOB_TRAP_CODE / 8u64
     let fallback = std.rt.TRAP_ASSERTION_FAILED.to_u64()
     let owned_sentinel: str = export_frame_sentinel_ir(pal, EXPORT_FRAME_ARENA_OWNED)

@@ -15,7 +15,7 @@
 /// - **Keys:** `K`'s `Hash` and `Eq` have to agree and to answer the same every time. A run compares keys while
 ///   the table is locked, so `Eq` must not call into the same table, and a trap in it poisons the table. The
 ///   hash is `std.Map`'s and gives no protection from keys an attacker chose.
-/// - **Wasm:** nobody else runs there who could end a wait, so a call that would wait fails with
+/// - **Wasm and bare metal:** nobody else runs there who could end a wait, so a call that would wait fails with
 ///   [[std.tasks.Cancelled]] at once.
 ///
 /// A `SingleFlight` is a `linear` handle that may cross tasks: borrow it in a `fork`, or take one more with
@@ -249,8 +249,8 @@ priv fn Flight.wait<K: std.Portable + std.Shareable, V: std.Portable + std.Share
             }
         }
         if !waits { fail std.tasks.Cancelled {} }
-        // On Wasm nobody else runs who could end the wait.
-        continue(!(std.os.target() is .Wasm) && std.rt.park_cancel(bell, seen, slice))
+        // On Wasm and bare metal nobody else runs who could end the wait.
+        continue(std.os.target_os() < 3u8 && std.rt.park_cancel(bell, seen, slice))
     }
 }
 

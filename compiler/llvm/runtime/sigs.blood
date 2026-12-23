@@ -571,6 +571,24 @@ pub const FAIL_TRACE_QUIET_FIELD: u64 = 7
 
 pub const FAIL_TRACE_GEPS: str = "  %tr = call ptr @llvm.threadlocal.address.p0(ptr @__blood_fail)\n%dropp = getelementptr inbounds %FailTrace, ptr %tr, i64 0, i32 0\n%lenp = getelementptr inbounds %FailTrace, ptr %tr, i64 0, i32 1\n%sites = getelementptr inbounds %FailTrace, ptr %tr, i64 0, i32 2, i64 0\n%unwindp = getelementptr inbounds %FailTrace, ptr %tr, i64 0, i32 3\n%nsp = getelementptr inbounds %FailTrace, ptr %tr, i64 0, i32 4\n%supp = getelementptr inbounds %FailTrace, ptr %tr, i64 0, i32 5, i64 0\n%sdp = getelementptr inbounds %FailTrace, ptr %tr, i64 0, i32 6\n%quietp = getelementptr inbounds %FailTrace, ptr %tr, i64 0, i32 $FAIL_TRACE_QUIET_FIELD\n"
 
+/// Target-aware variant of [[FAIL_TRACE_GEPS]]: avoids `@llvm.threadlocal.address.p0` on no-TLS
+/// bare-metal targets.
+pub fn fail_trace_geps_for(target: LlvmTarget) -> str {
+    if target_has_tls(target) { return FAIL_TRACE_GEPS }
+    "${tls_addr_ir("%tr", "@__blood_fail", target)}%dropp = getelementptr inbounds %FailTrace, ptr %tr, i64 0, i32 0\n%lenp = getelementptr inbounds %FailTrace, ptr %tr, i64 0, i32 1\n%sites = getelementptr inbounds %FailTrace, ptr %tr, i64 0, i32 2, i64 0\n%unwindp = getelementptr inbounds %FailTrace, ptr %tr, i64 0, i32 3\n%nsp = getelementptr inbounds %FailTrace, ptr %tr, i64 0, i32 4\n%supp = getelementptr inbounds %FailTrace, ptr %tr, i64 0, i32 5, i64 0\n%sdp = getelementptr inbounds %FailTrace, ptr %tr, i64 0, i32 6\n%quietp = getelementptr inbounds %FailTrace, ptr %tr, i64 0, i32 $FAIL_TRACE_QUIET_FIELD\n"
+}
+
+/// Address of a runtime TLS global as `%dst`: uses `@llvm.threadlocal.address.p0` when the target
+/// supports TLS, or a zero-offset `getelementptr inbounds i8` on no-TLS bare-metal targets.
+pub fn tls_addr_ir(dst: str, sym: str, target: LlvmTarget) -> str {
+    "  ${tls_addr_inst(dst, sym, target)}\n"
+}
+
+/// Instruction form of [[tls_addr_ir]] without leading indentation or trailing newline.
+priv fn tls_addr_inst(dst: str, sym: str, target: LlvmTarget) -> str {
+    "$dst = ${rt_tls_addr_call(RtMode.Program, target, sym)}"
+}
+
 /// Byte capacity of `@__blood_export_err`, the per-thread trap message buffer for exported calls.
 pub const EXPORT_ERR_BYTES: u64 = 1024
 
@@ -784,6 +802,7 @@ pub enum UnitRtKind { NamedType, RuntimeFn, ExternalGlobal }
 /// ELF `.so` with initial-exec TLS needs static TLS space the loader may not have left. COFF
 /// and Wasm stay plain `thread_local` (COFF has no initial-exec model, Wasm is single-threaded).
 pub fn rt_tls_model(mode: RtMode, target: LlvmTarget) -> str {
+    if !target_has_tls(target) { return "" }
     if target_is_coff(target) || target_is_wasm(target) { return "thread_local" }
     match mode {
         RtMode.Program | RtMode.HostExport => "thread_local(initialexec)"
@@ -863,11 +882,13 @@ pub fn rt_decl_emit_key(row: UnitRtDecl) -> str {
 }
 
 /// The LLVM IR call expression yielding the `ptr` to runtime thread-local `sym` at `mode`/`target`:
-/// either `call ptr @__blood_tls_addr_<stem>()` (Mach-O `RtMode.Shared`) or
+/// a zero-offset GEP for bare-metal globals, `call ptr @__blood_tls_addr_<stem>()` (Mach-O `RtMode.Shared`) or
 /// `call ptr @llvm.threadlocal.address.p0(ptr <sym>)`.
 pub fn rt_tls_addr_call(mode: RtMode, target: LlvmTarget, sym: str) -> str {
     if rt_tls_uses_accessor(mode, target) {
         "call ptr ${rt_tls_accessor_sym(sym)}()"
+    } else if !target_has_tls(target) {
+        "getelementptr inbounds i8, ptr $sym, i64 0"
     } else {
         "call ptr @llvm.threadlocal.address.p0(ptr $sym)"
     }
@@ -892,7 +913,10 @@ pub fn rt_export_tls_row(mode: RtMode, target: LlvmTarget, sym: str) -> Option<E
 priv fn rt_global_line(mode: RtMode, target: LlvmTarget, sym: str, link_pfx: str, ty: str, storage: RtStorage, init_sfx: str, align: u64) -> str {
     let kind = match storage {
         RtStorage.Global => "global"
-        RtStorage.Tls => "${rt_tls_model(mode, target)} global"
+        RtStorage.Tls => {
+            let tls = rt_tls_model(mode, target)
+            if tls == "" { "global" } else { "$tls global" }
+        }
         RtStorage.Constant => "constant"
         RtStorage.String => "unnamed_addr constant"
     }

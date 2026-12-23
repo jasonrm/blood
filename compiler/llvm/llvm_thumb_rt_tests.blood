@@ -1,0 +1,177 @@
+/// Outside-judge verification for the bare-metal ARM Cortex-M (`thumbv7em-none-eabihf`) runtime:
+/// no-TLS invariants, linker-script heap bounds, weak non-recursive ARM EABI memory routines,
+/// single-core PRIMASK-guarded 64-bit atomics, and real `clang` `-O0`/`-O3` compilation when the
+/// host toolchain supports the ARM target.
+namespace compiler;
+
+priv fn thumb_rt_input(mode: RtMode, target: str = "thumbv7em-unknown-none-eabihf") -> RtInput {
+    RtInput {
+        target: target.clone(),
+        arena_capacity_bytes: 65536,
+        unchecked_bounds: false,
+        apple_objc: false,
+        mode,
+    }
+}
+
+priv fn thumb_rt_fn(ir: str, header: str) -> str {
+    let start = try { ir.find(header)? } catch { NotFound {} => return "" }
+    let end = try { ir.find_from("\n}\n", start)? } catch { NotFound {} => ir.len() }
+    ir[start..end].clone()
+}
+
+priv fn thumb_run_checked(bin: str, args: Vec<str>) needs { std.os.Libc } fails { std.os.Errno, std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command(bin)
+    for a in args { std.sys.arg(mut cmd, a) }
+    let out = provide { std.sys.SystemProcess } { std.sys.Process.run_status(cmd)? }
+    if !(out.status is std.sys.Exit.Code { code: 0 }) {
+        std.os.print("command failed: $bin\n")?
+        std.os.print(out.stderr)?
+        fail std.sys.Nonzero { output: out }
+    }
+}
+
+priv fn thumb_clang_supports_target(cc: str, dir: str) -> bool needs { std.os.Libc } {
+    let probe = "$dir/probe.c"
+    try { shard_test_write(probe, "void __blood_probe(void) {}\n")? } catch { std.os.Errno { .. } => return false }
+    let cmd = std.sys.command(cc)
+    for a in ["--target=thumbv7em-none-eabihf", "-mcpu=cortex-m4", "-c", probe, "-o", "$dir/probe.o"] {
+        std.sys.arg(mut cmd, a)
+    }
+    try {
+        let out = provide { std.sys.SystemProcess } { std.sys.Process.run_status(cmd)? }
+        out.status is std.sys.Exit.Code { code: 0 }
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+test "runtime addressing preserves hosted TLS and uses plain globals on Thumb" {
+    let sym = "@__blood_arena_base"
+    assert rt_tls_addr_call(.Program, .Thumbv7emNoneEabihf, sym) == "getelementptr inbounds i8, ptr @__blood_arena_base, i64 0"
+    assert rt_tls_addr_call(.Program, .X86_64Linux, sym) == "call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_base)"
+    assert rt_tls_addr_call(.Shared, .Aarch64MacOs, sym) == "call ptr @__blood_tls_addr_arena_base()"
+}
+
+test "thumbv7em runtime omits TLS, wasm attrs, and recursive mem intrinsics" {
+    for mode in [RtMode.Program, RtMode.Library] {
+        let ir = unit_rt_ir(thumb_rt_input(mode))?
+        assert !ir.contains("thread_local")
+        assert !ir.contains("@llvm.threadlocal.address")
+        assert !ir.contains("__aeabi_read_tp")
+        assert !ir.contains("wasm-export-name")
+        assert ir.contains("@__blood_heap_start")
+        assert ir.contains("@__blood_heap_end")
+        assert ir.contains("target datalayout = \"e-m:e-p:32:32-Fi8-i64:64-v128:64:128-a:0:32-n32-S64\"")
+
+        for sym in [
+            "@__aeabi_memcpy", "@__aeabi_memcpy4", "@__aeabi_memcpy8",
+            "@__aeabi_memmove", "@__aeabi_memmove4", "@__aeabi_memmove8",
+            "@__aeabi_memset", "@__aeabi_memset4", "@__aeabi_memset8",
+            "@__aeabi_memclr", "@__aeabi_memclr4", "@__aeabi_memclr8",
+            "@__atomic_load_8", "@__atomic_store_8", "@__atomic_exchange_8",
+            "@__atomic_compare_exchange_8",
+            "@__atomic_fetch_add_8", "@__atomic_fetch_sub_8",
+            "@__atomic_fetch_and_8", "@__atomic_fetch_or_8", "@__atomic_fetch_xor_8",
+        ] {
+            assert ir.contains("${sym}(")
+        }
+
+        let link = rt_visibility(mode)
+        for mem_hdr in [
+            "define ${link}ptr @memcpy(",
+            "define ${link}ptr @memmove(",
+            "define ${link}ptr @memset(",
+            "define weak ${link}void @__aeabi_memcpy(",
+            "define weak ${link}void @__aeabi_memcpy4(",
+            "define weak ${link}void @__aeabi_memcpy8(",
+            "define weak ${link}void @__aeabi_memmove(",
+            "define weak ${link}void @__aeabi_memmove4(",
+            "define weak ${link}void @__aeabi_memmove8(",
+            "define weak ${link}void @__aeabi_memset(",
+            "define weak ${link}void @__aeabi_memset4(",
+            "define weak ${link}void @__aeabi_memset8(",
+            "define weak ${link}void @__aeabi_memclr(",
+            "define weak ${link}void @__aeabi_memclr4(",
+            "define weak ${link}void @__aeabi_memclr8(",
+        ] {
+            let body = thumb_rt_fn(ir, mem_hdr)
+            assert body != ""
+            assert !body.contains("@llvm.memcpy")
+            assert !body.contains("@llvm.memmove")
+            assert !body.contains("@llvm.memset")
+        }
+
+        let memset_body = thumb_rt_fn(ir, "define ${link}ptr @memset(")
+        assert memset_body.contains("call void @__aeabi_memset(ptr %dst, i32 %n, i32 %c)")
+        assert !ir.contains(" global  global")
+        assert !ir.contains("  global")
+    }
+}
+
+test "thumbv7em runtime rejects Shared and mismatched targets" {
+    assert try { let _ = unit_rt_ir(thumb_rt_input(RtMode.Shared))?; false } catch { BodyGap { .. } => true }
+    assert try { let _ = thumb_rt_input(RtMode.Program, "wasm32-unknown-unknown").emit_thumb_rt_ir()?; false } catch { BodyGap { .. } => true }
+    let short_ir = thumb_rt_input(RtMode.Program, "thumbv7em-none-eabihf").emit_thumb_rt_ir()?
+    assert short_ir.contains("@__blood_heap_start")
+    assert !short_ir.contains("thread_local")
+}
+
+test "thumbv7em clang compiles rt.ll at -O0 and -O3" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        if cc == "" { return }
+        let dir = std.os.temp_dir("/tmp", "blood-thumb-rt-judge")?
+        if !thumb_clang_supports_target(cc, dir) {
+            std.os.remove_all(dir)?
+            return
+        }
+        for (tag, mode) in [("prog", RtMode.Program), ("lib", RtMode.Library)] {
+            let ir = unit_rt_ir(thumb_rt_input(mode))?
+            shard_test_write("$dir/rt_$tag.ll", ir)?
+            thumb_run_checked(cc, ["--target=thumbv7em-none-eabihf", "-mcpu=cortex-m4", "-Werror", "-Wno-override-module", "-x", "ir", "-O0", "-c", "$dir/rt_$tag.ll", "-o", "$dir/rt_${tag}_o0.o"])?
+            thumb_run_checked(cc, ["--target=thumbv7em-none-eabihf", "-mcpu=cortex-m4", "-Werror", "-Wno-override-module", "-x", "ir", "-O3", "-c", "$dir/rt_$tag.ll", "-o", "$dir/rt_${tag}_o3.o"])?
+        }
+        std.os.remove_all(dir)?
+    }
+}
+
+test "thumbv7em skips align 64 and emits section attributes on functions and consts" {
+    let f = IrFnDef {
+        sym: "@isr",
+        linkage: IrLinkage.Hidden,
+        ret: "void",
+        params: "",
+        decl_params: "",
+        attrs: "",
+        dbg: "",
+        allocas: Vec.new(),
+        body: "  ret void\n}\n",
+        looped: true,
+        link_section: Option.Some(".isr_vector"),
+    }
+    let bm_text = ir_fn_text(f.clone(), true, FnPlacement.Normal, FnLoopAlign.Minimal)
+    assert bm_text.contains("#0 section \".isr_vector\"")
+    assert !bm_text.contains("align 64")
+    let host_text = ir_fn_text(f, true, FnPlacement.Normal, FnLoopAlign.CacheLine)
+    assert host_text.contains("align 64 #0 section \".isr_vector\"")
+
+    let c_in = ConstUnitInput {
+        target: "thumbv7em-unknown-none-eabihf",
+        sym: unit_sym("@__blood_vec")?,
+        zeroed: false,
+        ty: 0u32,
+        types: [BirTypeNode.Scalar { scalar: BirScalar.U32 }],
+        structs: [],
+        enums: [],
+        align: 4u64,
+        bytes: [1u8, 0u8, 0u8, 0u8],
+        ptrs: [],
+        side: [],
+        strings: [],
+    }
+    let rows = unit_const_rows_section(c_in, "", Option.Some(".isr_vector"))?
+    let txt = rows_text(rows)
+    assert txt.contains(", section \".isr_vector\", align 4")
+    assert txt.contains("@llvm.used = appending global [1 x ptr] [ptr @__blood_vec], section \"llvm.metadata\"")
+}

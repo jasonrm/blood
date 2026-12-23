@@ -3231,7 +3231,7 @@ pub fn std.Vec.read_from_fd_upto(mut v: Vec<u8>, fd: std.os.Fd, max_bytes: u64) 
 /// any other error leaves `v` unchanged. POSIX only: fails `ENOSYS` before reserving on Windows and
 /// WASM (see [[std.os.recv_from_slice]]).
 pub fn std.Vec.recv_from_fd(mut v: Vec<u8>, fd: std.os.Fd, probe: u64) -> std.sys.DatagramInfo needs { std.os.Libc } fails { std.os.Errno } {
-    if std.os.target_os() == 2u8 || std.os.target_os() == 3u8 {
+    if std.os.target_os() == 2u8 || std.os.target_os() >= 3u8 {
         fail std.os.Errno { code: std.os.ENOSYS }
     };
     let start: u64 = v.items.len();

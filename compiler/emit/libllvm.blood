@@ -852,10 +852,15 @@ priv fn Llvm.make_machine(l: Llvm, o: ObjOptions) -> u64 needs { LlvmC } fails {
     // A target feature clang was given as a flag (`-msimd128`) and LLVM names (`+simd128`).
     if o.features != "" { LlvmC.vs(l.opts_features, opts, o.features) }
     LlvmC.vi(l.opts_level, opts, libllvm_codegen_level(o.level))
-    // PIC (2) everywhere but WebAssembly: a wasm module's addresses are relative already, so the
-    // default/static mode (0) is the one that emits no GOT and no relocation records for it.
-    let is_wasm = cc_parsed_target(o.triple) is Option.Some(pt) && pt.is_wasm()
-    LlvmC.vi(l.opts_reloc, opts, if is_wasm { 0 } else { 2 })
+    // Default/static (0) on WebAssembly, Static (1) on bare-metal ELF, and PIC (2) on hosted
+    // targets: wasm addresses are relative already, and bare-metal ELF has no GOT or dynamic loader.
+    let pt_opt = cc_parsed_target(o.triple)
+    let reloc: i32 = match pt_opt {
+        Option.Some(pt) if pt.is_wasm() => 0
+        Option.Some(pt) if pt.is_bare_metal() => 1
+        _ => 2
+    }
+    LlvmC.vi(l.opts_reloc, opts, reloc)
     LlvmC.vi(l.opts_model, opts, 3)
     let tm = LlvmC.machine(l.machine, t, o.triple, opts)
     LlvmC.v1(l.opts_free, opts)

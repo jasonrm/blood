@@ -18,6 +18,7 @@ The compiler reads every target from `TARGET_PROFILES` in
 | `windows-arm64` | `aarch64-pc-windows-msvc` | `exe`, `cdylib`, `dylib`, `ir` | Experimental, cross-compile only (ABI checks only) |
 | `wasm32-unknown` | `wasm32-unknown-unknown` | `exe`, `cdylib`, `ir` | Tested in CI (`ui-preview`); needs `wasm-ld` |
 | `wasm32-wasi` | `wasm32-wasip1` | `exe`, `cdylib`, `ir` | Cross-compile (no syscalls linked); needs `wasm-ld` |
+| `thumbv7em-none-eabihf` | `thumbv7em-unknown-none-eabihf` | `exe`, `staticlib`, `ir` | Bare-metal Cortex-M4F/M7F (no OS, no libc); needs `ld.lld` and linker script |
 | `ios-arm64` | `arm64-apple-ios17.4` | `staticlib`, `ir` | Cross-compile on macOS (Xcode SDK) |
 | `ios-sim-arm64` | `arm64-apple-ios17.4-simulator` | `staticlib`, `ir` | Cross-compile on macOS (Xcode SDK) |
 | `maccatalyst-arm64` | `arm64-apple-ios17.4-macabi` | `staticlib`, `ir` | Cross-compile on macOS (Xcode SDK) |
@@ -38,7 +39,7 @@ The compiler reads every target from `TARGET_PROFILES` in
 
 ## Notes
 
-- `staticlib` works only for arm64 Apple and Linux ELF (glibc/musl) targets.
+- `staticlib` works only for arm64 Apple, Linux ELF (glibc/musl), and `thumbv7em-unknown-none-eabihf` targets.
 - Linux musl builds isolate `c_sources` via `-nostdlibinc -isystem` (`musl-dev`, native musl, or `BLOOD_MUSL_SYSROOT`); `--emit ir` stays host-free.
 - Apple app targets (iOS, Mac Catalyst, tvOS, visionOS, watchOS) link only `--emit staticlib` (`--emit ir` also works).
 - `dylib` (`--emit dylib`) is a hot-reload image paired with a native `--export-rt` host built by the same Blood version.

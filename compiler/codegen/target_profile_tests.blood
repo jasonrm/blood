@@ -18,3 +18,95 @@ test "c_target_int_bits gives size_t the pointer width on every TARGET_PROFILES 
         assert c_target_int_bits(profile.target, .Size) == ptr_bytes(profile.ptr_width) * 8
     }
 }
+
+test "thumbv7em-none-eabihf profile invariants and predicates" {
+    assert TARGET_PROFILES.len == 19
+    let p = target_profile(LlvmTarget.Thumbv7emNoneEabihf)
+    assert p == TARGET_PROFILES[18]
+    assert p.target is LlvmTarget.Thumbv7emNoneEabihf
+    assert p.arch is TargetArch.Thumbv7em
+    assert p.arch.llvm_name() == "thumbv7em"
+    assert p.os is TargetOsKind.None
+    assert p.ptr_width is PtrWidth.B32
+    assert p.c_abi is CAbi.Aapcs32Vfp
+    assert p.c_narrow_int_ext is CNarrowIntExt.SignZeroExt
+    assert p.c_bool_ext is CBoolExt.ZeroExt
+    assert p.obj_format is ObjFormat.Elf
+    assert p.weak_strategy is WeakStrategy.ElfComdat
+    assert p.blame_section is BlameSection.Omitted
+    assert p.blame_section_name() == ""
+    assert p.errno is ErrnoKind.GlibcLocation
+    assert p.endian is Endian.Little
+    assert p.spelling() == "thumbv7em-none-eabihf"
+    assert p.triple() == "thumbv7em-unknown-none-eabihf"
+    assert p.exe_ext() == ""
+    assert p.dylib_ext() == ".so"
+    assert p.test_bin_ext() == ".bin"
+    assert p.uses_comdat()
+    assert p.os_tag() == 4u8
+    assert target_os_tag(LlvmTarget.Thumbv7emNoneEabihf) == 4u8
+    assert target_ptr_width(LlvmTarget.Thumbv7emNoneEabihf) is PtrWidth.B32
+    assert apple_sdk(TargetOsKind.None) is .None
+    assert !apple_os_runs_on_mac(TargetOsKind.None)
+    assert triple_default_env(TargetOsKind.None) is ParsedEnv.Eabihf
+    assert triple_env_matches(TargetOsKind.None, ParsedEnv.Eabihf)
+    assert !triple_env_matches(TargetOsKind.None, ParsedEnv.Gnu)
+    assert !triple_env_matches(TargetOsKind.None, ParsedEnv.Wasm)
+    assert !triple_env_matches(TargetOsKind.Linux, ParsedEnv.Eabihf)
+    assert !triple_env_matches(TargetOsKind.Unknown, ParsedEnv.Eabihf)
+
+    assert p.is_freestanding() && target_is_freestanding(LlvmTarget.Thumbv7emNoneEabihf)
+    assert p.is_bare_metal() && target_is_bare_metal(LlvmTarget.Thumbv7emNoneEabihf)
+    assert !p.has_tls() && !target_has_tls(LlvmTarget.Thumbv7emNoneEabihf)
+    assert !p.is_darwin() && !p.is_windows() && !p.is_wasm() && !p.is_apple_app() && !p.is_apple_arm64()
+    assert !target_is_arm64(LlvmTarget.Thumbv7emNoneEabihf)
+
+    for row in TARGET_PROFILES {
+        let is_thumb = row.target is LlvmTarget.Thumbv7emNoneEabihf
+        assert row.is_bare_metal() == is_thumb
+        assert target_is_bare_metal(row.target) == is_thumb
+        assert row.has_tls() == !is_thumb
+        assert target_has_tls(row.target) == !is_thumb
+        let want_free = is_thumb || (row.target is LlvmTarget.Wasm32Unknown)
+        assert row.is_freestanding() == want_free
+        assert target_is_freestanding(row.target) == want_free
+    }
+}
+
+test "thumbv7em-none-eabihf triple parsing accepts canonical spellings and rejects mismatches" {
+    for spell in ["thumbv7em-none-eabihf", "thumbv7em-unknown-none-eabihf", " thumbv7em-none-eabihf "] {
+        assert target_from_name_or_triple(spell) is .Some(parsed)
+            && parsed.target is LlvmTarget.Thumbv7emNoneEabihf
+            && parsed.env is ParsedEnv.Eabihf
+            && parsed.triple() == "thumbv7em-unknown-none-eabihf"
+        assert target_from_triple(spell) is .Some(LlvmTarget.Thumbv7emNoneEabihf)
+    }
+    let bad: Vec<str> = [
+        "thumbv7em-none-eabi",
+        "thumbv7em-unknown-none-eabi",
+        "thumbv7em-linux-gnu",
+        "aarch64-none-eabihf",
+        "thumbv7em-apple-none-eabihf",
+        "thumbv7em-pc-none-eabihf",
+        "thumbv7em-redhat-none-eabihf",
+        "thumbv7m-none-eabihf",
+        "x86_64-none-eabihf",
+        "wasm32-none-eabihf",
+        "thumbv7em-none-gnu",
+        "thumbv7em-none-msvc",
+        "thumbv7em-unknown-unknown",
+        "thumbv7em-redhat-linux-gnu",
+        "thumbv7em-eabihf",
+        "thumbv7em-none-eabihf-extra",
+    ]
+    for text in bad {
+        assert target_from_name_or_triple(text) is .None
+        assert target_from_triple(text) is .None
+    }
+}
+
+test "simd_isa_for stays Generic and dotprod stays false for thumbv7em-none-eabihf" {
+    assert simd_isa_for(LlvmTarget.Thumbv7emNoneEabihf, []) is SimdIsa.Generic
+    assert simd_isa_for(LlvmTarget.Thumbv7emNoneEabihf, ["-mcpu=cortex-m4", "-mfpu=fpv4-sp-d16"]) is SimdIsa.Generic
+    assert !target_has_dotprod(LlvmTarget.Thumbv7emNoneEabihf, TargetCpuAttrs { cpu: "cortex-m4", features: "+dotprod" })
+}

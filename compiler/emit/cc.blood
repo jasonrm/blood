@@ -66,7 +66,7 @@ priv fn cc_pre_target_flags_resolved(purpose: blood.drive_core.EmitPurpose, targ
     let out = emit_cc_flags_for_resolved(purpose, target, resolved, lto)
     if cc_target_resolved(target) is Option.Some { value: pt } {
         for f in coff_target_flags(pt.profile()) { out.push(f.clone()) }
-        if pt.is_elf() { out.push("-fPIC") }
+        if pt.is_elf() && !pt.is_bare_metal() { out.push("-fPIC") }
     }
     out
 }
@@ -298,12 +298,13 @@ pub fn link_spec_for_kind_with_support(spec: NativeLinkSpec, kind: blood.drive_c
     if !(kind is blood.drive_core.LinkKind.CDylib) || spec.c_sources.len() == 0 { return spec.clone() }
     let Option.Some { value: pt } = cc_target_resolved(target) else { return spec.clone() }
     if pt.is_coff() || pt.is_wasm() { return spec.clone() }
+    let add_pic = pt.is_elf() && !pt.is_bare_metal()
     let gnu2 = gnu2_supported && cc_tls_gnu2_needed(kind, target)
     let units = [blood.drive_core.NativeUnitGroup {
         pkg: u.pkg.clone(),
         sources: u.sources.clone(),
         include_dirs: u.include_dirs.clone(),
-        c_flags: cc_cdylib_c_flags(u.c_flags, pt.is_elf(), gnu2),
+        c_flags: cc_cdylib_c_flags(u.c_flags, add_pic, gnu2),
         name: u.name.clone(),
         root: u.root.clone(),
         is_external: u.is_external,
@@ -312,7 +313,7 @@ pub fn link_spec_for_kind_with_support(spec: NativeLinkSpec, kind: blood.drive_c
         inputs: spec.inputs.clone(),
         c_sources: spec.c_sources.clone(),
         include_dirs: spec.include_dirs.clone(),
-        c_flags: cc_cdylib_c_flags(spec.c_flags, pt.is_elf(), gnu2),
+        c_flags: cc_cdylib_c_flags(spec.c_flags, add_pic, gnu2),
         units,
     }
 }

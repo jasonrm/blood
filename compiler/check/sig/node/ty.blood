@@ -381,9 +381,11 @@ pub fn sn_order_holds(deps: blood.Sigs, node: blood.TyNode) -> bool {
     sn_unit_enum_holds(deps, node, blood.STD_SYNC_ORDERING_ORIGIN, ["Relaxed", "Acquire", "Release", "AcqRel", "SeqCst"])
 }
 
-/// Whether `node` names canonical `std.os.Os` (4 unit variants in `@target(os = ...)` tag order).
+/// Whether `node` names canonical `std.os.Os` (5 unit variants in `@target(os = ...)` tag order,
+/// or the seed's 4-variant enum during cutover).
 pub fn sn_target_os_enum_holds(deps: blood.Sigs, node: blood.TyNode) -> bool {
-    sn_unit_enum_holds(deps, node, blood.STD_OS_ORIGIN, ["Linux", "MacOs", "Windows", "Wasm"])
+    sn_unit_enum_holds(deps, node, blood.STD_OS_ORIGIN, ["Linux", "MacOs", "Windows", "Wasm", "None"])
+        || sn_unit_enum_holds(deps, node, blood.STD_OS_ORIGIN, ["Linux", "MacOs", "Windows", "Wasm"]) // compat: expires: 2027-01-22 (#2044) delete once seed.json pins std.os.Os with None
 }
 
 /// Whether `node` is an `i64` or a struct of one `i64` field (`std.time.Timestamp`).

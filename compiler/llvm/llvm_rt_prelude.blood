@@ -101,7 +101,7 @@ priv fn push_trap_and_format_strings(mut out: str, link: str) {
 }
 
 pub fn push_arena_globals(mut out: str, mode: RtMode, target: LlvmTarget, link: str, uses_arena: bool, arena_capacity_bytes: u64) {
-    out.push("${DECL_TLS_ADDR}\n")
+    if target_has_tls(target) { out.push("${DECL_TLS_ADDR}\n") }
     if uses_arena {
         push_rt_global_def(mut out, mode, target, link, "@__blood_arena_base", "null")
         push_rt_global_def(mut out, mode, target, link, "@__blood_arena_wm", "0")
@@ -263,8 +263,8 @@ pub fn push_rt_trap(mut out: str, link: str, opts: RtTrapOptions) {
 pub struct StateCell { slot: u8, symbol: str, tls: bool, read_only: bool, width: u64, owner: StateOwner }
 
 /// A cell's address as `%c<i>`, through `llvm.threadlocal.address` when it is thread-local.
-pub fn push_state_cell(mut out: str, c: StateCell, i: u64) {
-    if c.tls {
+pub fn push_state_cell(mut out: str, c: StateCell, i: u64, target: LlvmTarget = LlvmTarget.X86_64Linux) {
+    if c.tls && target_has_tls(target) {
         out.push("  %c$i = call ptr @llvm.threadlocal.address.p0(ptr ${c.symbol})\n")
     } else {
         out.push("  %c$i = getelementptr inbounds i8, ptr ${c.symbol}, i64 0\n")
@@ -305,12 +305,12 @@ priv fn push_state_helpers(mut out: str, link: str, cells: Vec<StateCell>, opts:
                 ensure_rt_decl(mut out, "@__p__environ", RT_DECL_P_ENVIRON)
                 get_arms.push("  %env_cell = call ptr @__p__environ()\n  %env_ok = icmp ne ptr %env_cell, null\n  %env_src = select i1 %env_ok, ptr %env_cell, ptr @__blood_environ\n")
                 "%env_src"
-            } else if target_is_wasm(target) {
+            } else if target_is_wasm(target) || target_is_freestanding(target) {
                 "@__blood_environ"
             } else { "@environ" }
             get_arms.push("  %env = load volatile ptr, ptr $cell, align $pal\n  %env_addr = ptrtoint ptr %env to i64\n  ret i64 %env_addr\n")
         } else {
-            push_state_cell(mut get_arms, c, i)
+            push_state_cell(mut get_arms, c, i, target)
             if c.width == 0 {
                 if split_ptr32 { get_arms.push("  %v$i = load ptr, ptr %c$i, align $pal\n  %w32_$i = ptrtoint ptr %v$i to i32\n  %w$i = zext i32 %w32_$i to i64\n  ret i64 %w$i\n") }
                 else { get_arms.push("  %v$i = load ptr, ptr %c$i, align $pal\n  %w$i = ptrtoint ptr %v$i to i64\n  ret i64 %w$i\n") }
@@ -324,7 +324,7 @@ priv fn push_state_helpers(mut out: str, link: str, cells: Vec<StateCell>, opts:
                 if sets.len() > 0 { sets.push(" ") }
                 sets.push("i8 $i, label %s$i")
                 set_arms.push("s$i:\n")
-                push_state_cell(mut set_arms, c, i)
+                push_state_cell(mut set_arms, c, i, target)
                 if c.width == 0 {
                     if split_ptr32 { set_arms.push("  %n32_$i = trunc i64 %value to i32\n  %n$i = inttoptr i32 %n32_$i to ptr\n  store ptr %n$i, ptr %c$i, align $pal\n") }
                     else { set_arms.push("  %n$i = inttoptr i64 %value to ptr\n  store ptr %n$i, ptr %c$i, align $pal\n") }
@@ -591,13 +591,20 @@ priv fn push_weak_default_stubs(mut out: str, mode: TrapBodyMode, target: LlvmTa
 /// Per-thread trap re-entrancy guard checked before decoding or formatting a library/host trap.
 /// A nested trap raised while handling or unwinding exits directly with 101.
 priv const IN_TRAP_ENTRY_IR: str = "  %itp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_in_trap)\n  %it = load i8, ptr %itp, align 1\n  %retrap = icmp ne i8 %it, 0\n  br i1 %retrap, label %retrap_exit, label %trap_fresh\nretrap_exit:\n  call void @_exit(i32 101)\n  unreachable\ntrap_fresh:\n"
+
+priv fn in_trap_entry_ir(target: LlvmTarget) -> str {
+    if target_has_tls(target) { return IN_TRAP_ENTRY_IR }
+    let pfx = "  %itp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_in_trap)\n"
+    IN_TRAP_ENTRY_IR.replace(pfx, tls_addr_ir("%itp", "@__blood_in_trap", target))
+}
 priv const IN_TRAP_ENTER_IR: str = "  store i8 1, ptr %itp, align 1\n  store ptr null, ptr %jpa, align 8\n"
 
 /// Define `@__blood_in_trap` once in the runtime module (`0` idle, `1` handling a trap).
 /// `internal thread_local` stays module-local with no static TLS slot in `dlopen`ed libraries.
-pub fn ensure_in_trap_global(mut out: str) {
+pub fn ensure_in_trap_global(mut out: str, target: LlvmTarget = LlvmTarget.X86_64Linux) {
     if !out.contains("@__blood_in_trap =") {
-        out.push("@__blood_in_trap = internal thread_local global i8 0, align 1\n")
+        let tls = if target_has_tls(target) { "thread_local " } else { "" }
+        out.push("@__blood_in_trap = internal ${tls}global i8 0, align 1\n")
     }
 }
 
@@ -619,21 +626,21 @@ priv fn push_trap_handler_head(mut out: str, decl_link: str, fn_link: str, sig: 
     }
     let is_lib = mode is TrapBodyMode.Library
     let lj = if is_lib { longjmp_sym_for(mut out, target) } else { "@_longjmp" }
-    if is_lib { ensure_in_trap_global(mut out) }
+    if is_lib { ensure_in_trap_global(mut out, target) }
     out.push("define ${fn_link}void ${sig} cold noreturn noinline #0 {\nentry:\n")
     if win { out.push("  %ebuf = alloca [512 x i8], align 16\n") }
-    if is_lib { out.push(IN_TRAP_ENTRY_IR) }
+    if is_lib { out.push(in_trap_entry_ir(target)) }
     lj
 }
 
 /// Emit the library/host-export trap-catch branch: optional `%fatal` bypass, `@__blood_export_jmp`
 /// check, `jump:` entry (`IN_TRAP_ENTER_IR`, `@__blood_export_err`, `@__blood_trap_code`), `body`
 /// formatting into `%err`, quiet-depth reset + `@__blood_export_unwind` + `longjmp`, and `die:`.
-priv fn push_trap_catch_ir(mut out: str, spec: TrapCatchSpec) {
+priv fn push_trap_catch_ir(mut out: str, spec: TrapCatchSpec, target: LlvmTarget) {
     if spec.guard is TrapCatchGuard.SkipFatal {
         out.push("  br i1 %fatal, label %die, label %check_jmp\ncheck_jmp:\n")
     }
-    out.push("${spec.jpa_indent}%jpa = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_jmp)\n%jp = load ptr, ptr %jpa, align 8\n%caught = icmp ne ptr %jp, null\nbr i1 %caught, label %jump, label %die\njump:\n${IN_TRAP_ENTER_IR}%err = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_err)\n${spec.tcp_reg} = call ptr @llvm.threadlocal.address.p0(ptr @__blood_trap_code)\nstore i32 ${spec.code}, ptr ${spec.tcp_reg}, align 4\n")
+    out.push("${spec.jpa_indent}${tls_addr_inst("%jpa", "@__blood_export_jmp", target)}\n%jp = load ptr, ptr %jpa, align 8\n%caught = icmp ne ptr %jp, null\nbr i1 %caught, label %jump, label %die\njump:\n${IN_TRAP_ENTER_IR}${tls_addr_inst("%err", "@__blood_export_err", target)}\n${tls_addr_inst(spec.tcp_reg, "@__blood_trap_code", target)}\nstore i32 ${spec.code}, ptr ${spec.tcp_reg}, align 4\n")
     out.push(spec.body)
     out.push("${FAIL_QUIET_ZERO_IR}call void @__blood_export_unwind(ptr %jp)\ncall void ${spec.longjmp}(ptr %jp, i32 1)\nunreachable\ndie:\n  store i8 1, ptr %itp, align 1\n")
 }
@@ -667,7 +674,7 @@ pub fn push_among_handler_for(mut out: str, link: str, library: bool, pal: u64, 
         let jleft_ir: str = if pal == 4 { "%jleft = sub i32 ${EXPORT_ERR_BYTES}, %jpos" } else { "%jleft = sub i64 ${EXPORT_ERR_BYTES}, %jposx" }
         let jtl_ir: str = if pal == 4 { "%jtl = sub i32 ${EXPORT_ERR_BYTES}, %jend" } else { "%jtl = sub i64 ${EXPORT_ERR_BYTES}, %jendx" }
         let body = "br i1 %is_loc_a0, label %j0_loc, label %j0_exp\nj0_loc:\n%m0_l = call i32 (ptr, $szt, ptr, ...) @snprintf(ptr %err, $szt ${EXPORT_ERR_BYTES}, ptr nonnull @.trap_among_loc_exp, ptr nonnull @.trap_str_$d, i32 %fn_len_a0, ptr %fn_name_a0, ptr %loc_ptr_a0)\nbr label %j0_done\nj0_exp:\n%m0_e = call i32 (ptr, $szt, ptr, ...) @snprintf(ptr %err, $szt ${EXPORT_ERR_BYTES}, ptr nonnull @.trap_among_exp, ptr nonnull @.trap_str_$d, i32 %fn_len_a0, ptr %fn_name_a0, i32 %expr_id_a0)\nbr label %j0_done\nj0_done:\n%m0 = phi i32 [ %m0_l, %j0_loc ], [ %m0_e, %j0_exp ]\nbr label %jhead\njhead:\n%ji = phi i32 [ 1, %j0_done ], [ %ji1, %jb_done ]\n%jat = phi i32 [ %m0, %j0_done ], [ %jat1, %jb_done ]\n%jdone = icmp uge i32 %ji, %n\nbr i1 %jdone, label %jtail, label %jbody\njbody:\n%jix = zext i32 %ji to i64\n%jsp = getelementptr inbounds ptr, ptr %sites, i64 %jix\n%js = load ptr, ptr %jsp, align $pal\n%jep = getelementptr inbounds { i32, i32 }, ptr %js, i64 0, i32 1\n%je = load volatile i32, ptr %jep, align 4\n%jlow = icmp ult i32 %jat, ${EXPORT_ERR_JOIN_CAP}\n%jpos = select i1 %jlow, i32 %jat, i32 ${EXPORT_ERR_JOIN_CAP}\n%jposx = zext i32 %jpos to i64\n%jdst = getelementptr inbounds i8, ptr %err, i64 %jposx\n$jleft_ir\n%je_loc = icmp eq i32 %je, $SITE_LOCATED_EXPR\nbr i1 %je_loc, label %jb_loc, label %jb_exp\njb_loc:\n%jlp = getelementptr inbounds { i32, i32, i32 }, ptr %js, i64 0, i32 2\n%jlo = load volatile i32, ptr %jlp, align 4\n%jls = getelementptr i8, ptr %js, i32 %jlo\n%jw_l = call i32 (ptr, $szt, ptr, ...) @snprintf(ptr %jdst, $szt %jleft, ptr nonnull @.trap_among_loc_or, ptr %jls)\nbr label %jb_done\njb_exp:\n%jw_e = call i32 (ptr, $szt, ptr, ...) @snprintf(ptr %jdst, $szt %jleft, ptr nonnull @.trap_among_or, i32 %je)\nbr label %jb_done\njb_done:\n%jw = phi i32 [ %jw_l, %jb_loc ], [ %jw_e, %jb_exp ]\n%jat1 = add i32 %jpos, %jw\n%ji1 = add i32 %ji, 1\nbr label %jhead\njtail:\n%jlast = icmp ult i32 %jat, ${EXPORT_ERR_JOIN_CAP}\n%jend = select i1 %jlast, i32 %jat, i32 ${EXPORT_ERR_JOIN_CAP}\n%jendx = zext i32 %jend to i64\n%jtp = getelementptr inbounds i8, ptr %err, i64 %jendx\n$jtl_ir\n%jt = call i32 (ptr, $szt, ptr, ...) @snprintf(ptr %jtp, $szt %jtl, ptr nonnull @.trap_among_tail)\n"
-        push_trap_catch_ir(mut out, TrapCatchSpec { guard: TrapCatchGuard.Always, jpa_indent: "", tcp_reg: "%tcpa", code: "$d", longjmp: lj, body })
+        push_trap_catch_ir(mut out, TrapCatchSpec { guard: TrapCatchGuard.Always, jpa_indent: "", tcp_reg: "%tcpa", code: "$d", longjmp: lj, body }, target)
     }
     let first = if mode is TrapBodyMode.Library { "die_done" } else { "entry_done" }
     out.push("br i1 %is_loc_a0, label %p0_loc, label %p0_exp\np0_loc:\n")
@@ -724,7 +731,7 @@ priv fn push_trap_body(mut out: str, link: str, mode: TrapBodyMode, target: Llvm
             TrapBodyKind.Common => (TrapCatchGuard.SkipFatal, "%tcpl", "%code")
             TrapBodyKind.Bounds { code } => (TrapCatchGuard.Always, "%tcpb", "$code")
         }
-        push_trap_catch_ir(mut out, TrapCatchSpec { guard, jpa_indent: "  ", tcp_reg, code: code_ir, longjmp: lj, body })
+        push_trap_catch_ir(mut out, TrapCatchSpec { guard, jpa_indent: "  ", tcp_reg, code: code_ir, longjmp: lj, body }, target)
     }
     out.push("br i1 %is_loc_${t}, label %ploc, label %pexp\nploc:\n")
     push_err_fmt_ir(mut out, target, win_loc, "%wl", "ptr nonnull @.trap_${fmt_mid}loc_fmt, ${loc_args}")
@@ -774,8 +781,8 @@ pub fn push_bounds_trap_handler_for(mut out: str, link: str, library: bool, targ
     push_trap_body(mut out, link, mode, target, TrapBodyKind.Bounds { code: trap_code_1based(BirTrapKind.BoundsCheck) })
 }
 
-pub fn push_fail_report(mut out: str, link: str, pal: u64) {
-    out.push("define ${link}void @__blood_fail_report() cold noreturn noinline #0 {\nentry:\n%nl = call i32 (ptr, ...) @printf(ptr nonnull @.str_nl)\n${FAIL_TRACE_GEPS}%len = load i32, ptr %lenp, align 4\nbr label %head\nhead:\n%i = phi i32 [ 0, %entry ], [ %i1, %f_next ]\n%done = icmp uge i32 %i, %len\nbr i1 %done, label %tail, label %body\nbody:\n%ix = zext i32 %i to i64\n%ep = getelementptr inbounds {ptr,i1}, ptr %sites, i64 %ix\n%e = load {ptr,i1}, ptr %ep, align $pal\n%is_raise = extractvalue {ptr,i1} %e, 1\n%step = select i1 %is_raise, ptr @.fail_raise, ptr @.fail_propagate\n%site = extractvalue {ptr,i1} %e, 0\n")
+pub fn push_fail_report(mut out: str, link: str, pal: u64, target: LlvmTarget = LlvmTarget.X86_64Linux) {
+    out.push("define ${link}void @__blood_fail_report() cold noreturn noinline #0 {\nentry:\n%nl = call i32 (ptr, ...) @printf(ptr nonnull @.str_nl)\n${fail_trace_geps_for(target)}%len = load i32, ptr %lenp, align 4\nbr label %head\nhead:\n%i = phi i32 [ 0, %entry ], [ %i1, %f_next ]\n%done = icmp uge i32 %i, %len\nbr i1 %done, label %tail, label %body\nbody:\n%ix = zext i32 %i to i64\n%ep = getelementptr inbounds {ptr,i1}, ptr %sites, i64 %ix\n%e = load {ptr,i1}, ptr %ep, align $pal\n%is_raise = extractvalue {ptr,i1} %e, 1\n%step = select i1 %is_raise, ptr @.fail_raise, ptr @.fail_propagate\n%site = extractvalue {ptr,i1} %e, 0\n")
     push_site_decode_ir(mut out, "fr", "%site")
     out.push("br i1 %is_loc_fr, label %f_loc, label %f_exp\nf_loc:\n%wl = call i32 (ptr, ...) @printf(ptr nonnull @.fail_site_loc_fmt, ptr %step, i32 %fn_len_fr, ptr %fn_name_fr, ptr %loc_ptr_fr)\nbr label %f_next\nf_exp:\n%we = call i32 (ptr, ...) @printf(ptr nonnull @.fail_site_fmt, ptr %step, i32 %fn_len_fr, ptr %fn_name_fr, i32 %expr_id_fr)\nbr label %f_next\nf_next:\n%i1 = add i32 %i, 1\nbr label %head\ntail:\n%dropped = load i64, ptr %dropp, align 8\n%any = icmp ne i64 %dropped, 0\nbr i1 %any, label %say_dropped, label %supp_head\nsay_dropped:\n%wd = call i32 (ptr, ...) @printf(ptr nonnull @.fail_dropped_fmt, i64 %dropped)\nbr label %supp_head\nsupp_head:\n%ns = load i32, ptr %nsp, align 4\nbr label %supp_loop\nsupp_loop:\n%j = phi i32 [ 0, %supp_head ], [ %j1, %sf_next ]\n%supp_done = icmp uge i32 %j, %ns\nbr i1 %supp_done, label %supp_tail, label %supp_body\nsupp_body:\n%sjx = zext i32 %j to i64\n%sjp = getelementptr inbounds {ptr,i1}, ptr %supp, i64 %sjx\n%se = load {ptr,i1}, ptr %sjp, align $pal\n%ssite = extractvalue {ptr,i1} %se, 0\n")
     push_site_decode_ir(mut out, "fs", "%ssite")

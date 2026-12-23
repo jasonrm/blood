@@ -114,7 +114,7 @@ pub const std.rt.MAP_FAILED: u64 = 0xFFFFFFFFFFFFFFFF;
 @overflow(trap)
 priv fn rt_clock_ns(clock: i32) -> i64 {
     if std.os.target_os() == 2u8 { return 0i64 }
-    if std.os.target_os() == 3u8 { return 0i64 }
+    if std.os.target_os() >= 3u8 { return 0i64 }
     provide { std.rt.RtSys } {
         let ts: std.os.Timespec = std.os.Timespec { sec: 0, nsec: 0 }
         let rc: i32 = std.rt.RtSys.clock_gettime(clock, mut ts)

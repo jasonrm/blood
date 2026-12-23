@@ -59,7 +59,9 @@ priv fn prune_fold_core(mut f: BirFunction, types: Vec<BirTypeNode>, on: LlvmTar
                 any = true
                 let ty_idx = if dst.to_u64() < n_regs { f.reg_types[dst.to_u64()].to_u64() } else { types.len() }
                 if ty_idx < types.len() && types[ty_idx] is BirTypeNode.Enum { def } {
-                    f.blocks[bi].insts[ii].op = BirOp.MakeEnum { dst, enum_hash: def, variant_idx: tag.to_u32(), fields: [] }
+                    // compat: expires: 2027-01-22 (#2044) drop clamp once seed.json pins std.os.Os with None
+                    let vidx: u32 = if tag == 4u8 { 3u32 } else { tag.to_u32() }
+                    f.blocks[bi].insts[ii].op = BirOp.MakeEnum { dst, enum_hash: def, variant_idx: vidx, fields: [] }
                 } else {
                     f.blocks[bi].insts[ii].op = BirOp.Const { dst, value: BirLiteral.Scalar { scalar: BirScalar.U8, bits: tag.to_u64() } }
                 }
@@ -271,8 +273,8 @@ priv fn prune_fold(op: BirOp, f: BirFunction, has: Vec<bool>, val: Vec<u64>, sig
 }
 
 priv fn target_os_mask_text(mask: u8) -> str {
-    let names = ["\"linux\"", "\"macos\"", "\"windows\"", "\"wasm\""]
+    let names = ["\"linux\"", "\"macos\"", "\"windows\"", "\"wasm\"", "\"none\""]
     let out: Vec<str> = []
-    for i in 0..4 { if ((mask.to_u64() >> i) & 1) != 0 { out.push(names[i].clone()) } }
+    for i in 0..5 { if ((mask.to_u64() >> i) & 1) != 0 { out.push(names[i].clone()) } }
     std.text.join(out, ", os = ")
 }

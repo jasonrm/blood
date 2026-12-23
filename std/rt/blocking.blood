@@ -747,7 +747,7 @@ pub fn blocking_done_at(page: u64, live: u64) {
 pub fn blocking_done(live: u64) {
     let _ = std.rt.atomic_fetch_add_at<u64>(live, LIVE_DONE, std.sync.Ordering.SeqCst);
     std.sync.fence(std.sync.Ordering.SeqCst);
-    let page: u64 = if std.os.target_os() == 3u8 { 0u64 } else { std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), std.sync.Ordering.Acquire) };
+    let page: u64 = if std.os.target_os() >= 3u8 { 0u64 } else { std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), std.sync.Ordering.Acquire) };
     if page != 0u64 { blocking_wake_waiters_at(page) }
 }
 

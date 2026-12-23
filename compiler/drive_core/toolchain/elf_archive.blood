@@ -172,8 +172,9 @@ priv fn elf_staticlib_lto_prelink_argv(plan: LinkPlan, rsp: str, out: str) -> Ve
     let argv: Vec<str> = ["--rsp-quoting=posix", "-r"]
     let opt_flag = opt_level_lld_flag(plan.knobs.opt ?? OptLevel.O3)
     argv.push("--lto${opt_flag}")
+    let reloc = if plan.target.is_bare_metal() { "-relocation-model=static" } else { "-relocation-model=pic" }
     argv.push("-mllvm")
-    argv.push("-relocation-model=pic")
+    argv.push(reloc)
     if plan.knobs.lto is LtoMode.Thin {
         if plan.knobs.thinlto_jobs is Option.Some(n) && n > 0u64 {
             let capped = if n > THINLTO_MAX_JOBS { THINLTO_MAX_JOBS } else { n }

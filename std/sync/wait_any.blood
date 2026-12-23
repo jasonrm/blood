@@ -136,8 +136,8 @@ priv fn wait_claim(claim_a: u64, tag: u32) -> bool {
 ///   finite deadline): without a descriptor and with no earlier finite deadline or timer, the wait
 ///   parks on its claim word (including when no source is live and `deadline_ns` is
 ///   `Some(std.u64.MAX)`, unlike `None`, which returns at once); with a descriptor, it keeps polling
-///   non-blockingly and naps up to `std.u64.MAX - 1`, yielding once there. On WASM, which cannot
-///   block, a wait with nothing ready answers `None` at once.
+///   non-blockingly and naps up to `std.u64.MAX - 1`, yielding once there. On Wasm and bare metal,
+///   a wait with nothing ready answers `None` at once.
 /// - With no descriptor in the list the waiter parks on its claim word, so every inbox signal,
 ///   channel send or close and native cancel wakes it at once. A list with a descriptor waits in
 ///   the slot's [[std.sys.Poller]] instead. Inboxes and channels wake the system queue through
@@ -352,11 +352,11 @@ priv fn wait_fire(claim_a: u64, firing_a: u64, poll_cell: u64) {
 /// only such descriptors makes the next round nap one slice and poll without waiting, so a
 /// level-ready descriptor nobody waits on cannot spin. Readiness arriving during the nap is
 /// still seen before the deadline is judged. Under VM fibers every poll is non-blocking and
-/// the nap advances virtual time. On WASM, which cannot block, it polls once without waiting.
+/// the nap advances virtual time. On Wasm and bare metal it polls once without waiting.
 priv fn wait_polling(mut s: IoSlot, sources: [WaitSource], dl: Option<u64>, scan: WaitScan) -> WaitOutcome needs { std.sys.Poll } fails { std.sys.IoError } {
-    let wasm = std.os.target_os() == 3u8;
+    let nonblocking = std.os.target_os() >= 3u8;
     let fibers = chan_fibers_on();
-    let mixed = scan.futexy && !wasm && !fibers
+    let mixed = scan.futexy && !nonblocking && !fibers
     let until = wait_min_opt(scan.due, dl)
     let need_clock = until is .Some;
     loop (polled: bool = false, idle: bool = false) {
@@ -370,7 +370,7 @@ priv fn wait_polling(mut s: IoSlot, sources: [WaitSource], dl: Option<u64>, scan
             break .Won { i }
         }
         let expired = match dl { .Some(d) => now >= d, .None => false };
-        if expired || (wasm && polled) {
+        if expired || (nonblocking && polled) {
             // A cancel that landed since the check above still beats the deadline.
             if std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_CANCELLED { break .Cancelled }
             break .NoWinner
@@ -389,7 +389,7 @@ priv fn wait_polling(mut s: IoSlot, sources: [WaitSource], dl: Option<u64>, scan
         } else if poll_cell != 0 {
             wait_mixed_poll(mut s, sources, poll_cell, until, cap)?
         } else {
-            let span: Option<u64> = if wasm { .Some(0) } else if until is .Some(u) { .Some(u.saturating_sub(now)) } else { .None }
+            let span: Option<u64> = if nonblocking { .Some(0) } else if until is .Some(u) { .Some(u.saturating_sub(now)) } else { .None }
             let slice = if span is .Some(rem) && rem < WAIT_IO_SLICE_NS { rem } else { WAIT_IO_SLICE_NS }
             if idle {
                 io_slot_set_parked(s, true)
@@ -536,7 +536,7 @@ priv fn wait_block(s: IoSlot, claim_a: u64, dl: Option<u64>, due_i: u64, due: Op
             }
             if fibers && u == std.u64.MAX { .None } else { .Some(u - now) }
         } else { .None };
-        if std.os.target_os() == 3u8 {
+        if std.os.target_os() >= 3u8 {
             let _ = wait_claim(claim_a, WAIT_TAG_RECHECK)
             continue
         }

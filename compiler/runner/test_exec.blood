@@ -1770,6 +1770,7 @@ pub fn vm_target_os(target: str) -> Option<u8> {
     let fallback = if std.text.contains(target, "linux") { compiler.LlvmTarget.X86_64Linux }
         else if std.text.contains(target, "windows") { compiler.LlvmTarget.X86_64Windows }
         else if std.text.contains(target, "wasm") { compiler.LlvmTarget.Wasm32Unknown }
+        else if std.text.contains(target, "thumbv7em") { compiler.LlvmTarget.Thumbv7emNoneEabihf }
         else { compiler.LlvmTarget.Aarch64MacOs }
     .Some(compiler.target_os_tag(fallback))
 }

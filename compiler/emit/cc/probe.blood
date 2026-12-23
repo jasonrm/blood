@@ -309,6 +309,13 @@ priv fn cc_cross_arch_cpu_override_ok(target: str, ov: str) -> bool {
         compiler.TargetArch.Aarch64 => cc_arm64_cpu_override_ok(ov),
         compiler.TargetArch.X86_64 => cc_x86_64_cpu_override_ok(ov),
         compiler.TargetArch.Wasm32 => emit_cc_cpu_flag_for(target, ov) is .Some(flag) && emit_wasm_feature_attr(flag) is .Some(_),
+        compiler.TargetArch.Thumbv7em => {
+            if ov.starts_with("-") {
+                if ov.starts_with("-mcpu=") { cc_target_cpu_name_valid(ov[6u64..ov.len].clone()) } else { false }
+            } else {
+                cc_target_cpu_name_valid(ov)
+            }
+        }
     }
 }
 
@@ -452,7 +459,7 @@ priv fn cc_probe_native_cpu(cc_path: str, host: blood.drive_core.Target) -> Opti
     let flag: str = match host.arch() {
         compiler.TargetArch.Aarch64 => "-mcpu=native",
         compiler.TargetArch.X86_64 => "-march=native",
-        compiler.TargetArch.Wasm32 => return Option<NativeCpuSpec>.None,
+        compiler.TargetArch.Wasm32 | compiler.TargetArch.Thumbv7em => return Option<NativeCpuSpec>.None,
     }
     let out: Option<std.sys.Output> = provide { std.sys.SystemProcess } {
         try {

@@ -781,7 +781,7 @@ pub fn det_sched_slot() -> u64 {
 /// scheduler out of every binary that never starts a deterministic run.
 @cold
 pub fn det_sched_dispatch(op: u64, slot_a: u64, a0: u64, a1: u64, a2: u64) -> u64 {
-    if std.os.target_os() == 3u8 || std.perf.steps() != 0u64 { return 0u64 }
+    if std.os.target_os() >= 3u8 || std.perf.steps() != 0u64 { return 0u64 }
     if slot_a == 0u64 { return 0u64 }
     let fp: u64 = rt_load_u64(slot_a, DET_TLS_HOOK_FP);
     if fp == 0u64 { return 0u64 }

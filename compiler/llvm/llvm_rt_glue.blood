@@ -28,10 +28,10 @@ priv fn state_cell_slot(fe: FnEmitter, slot: u32) -> Option<StateCell> {
     } else { .None }
 }
 
-/// The cell's address: for a thread-local cell, emitted via `rt_tls_addr_call`
-/// (`llvm.threadlocal.address`, one `%fs:off` once folded, except on Mach-O `RtMode.Shared`, which
-/// calls the host-exported `@__blood_tls_addr_<stem>()` accessor), and the global itself for the
-/// plane's process-wide ones.
+/// The cell's address: the global itself for process-wide cells and targets without TLS.
+/// For thread-local cells on TLS targets, `rt_tls_addr_call` emits `llvm.threadlocal.address`
+/// (one `%fs:off` once folded), except on Mach-O `RtMode.Shared`, which calls the
+/// host-exported `@__blood_tls_addr_<stem>()` accessor.
 priv fn state_cell_addr(mut out: str, mut fe: FnEmitter, cell: StateCell, n: u64) -> str {
     if cell.tls {
         add_rt_sym(mut fe.tls_refs, cell.symbol.clone())
@@ -437,7 +437,7 @@ pub fn push_runtime_op(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, 
             init_value(mut out, mut fe, c, m, mut memo, val, ir_id("%csp_", n), CopyMode.Move)?
         }
         BirOp.Park { op: park_op, addr, expected } => {
-            if target_is_wasm(c.target) { return }
+            if target_is_wasm(c.target) || target_is_freestanding(c.target) { return }
             let n = fresh_tmp(mut fe)
             let a = reg_ssa(fe, addr)
             if target_is_darwin(c.target) {

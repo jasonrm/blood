@@ -86,7 +86,7 @@ pub fn arena_slow(start: u64, bytes: u64, align: u64, oom: bool, site: u64) -> u
     };
     if oom || cap < ARENA_TAIL_BYTES { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, site) }
     let eff: u64 = slab_align(align);
-    if std.os.target_os() != 3u8 && (rt_load_u64(rt_tls_addr<RtTls>(), TLS_FLAGS) & CACHE_SAN_INIT) == 0u64 { let _ = arena_scrub(); };
+    if std.os.target_os() < 3u8 && (rt_load_u64(rt_tls_addr<RtTls>(), TLS_FLAGS) & CACHE_SAN_INIT) == 0u64 { let _ = arena_scrub(); };
     let base: u64 = rt_state_get(STATE_ARENA_BASE);
     let live: u64 = if base == 0u64 { arena_adopt(cap, site) } else { base };
     let mask: u64 = eff - 1u64;
@@ -382,12 +382,12 @@ pub fn arena_grow(live: u64, cap: u64, start: u64, bytes: u64, align: u64) -> u6
 /// [[rt_nocache_enabled]] (and the host probes behind them) are never reached.
 @inline
 priv fn arena_scrub() -> bool {
-    if std.os.target_os() == 3u8 { false } else { rt_scrub_enabled() }
+    if std.os.target_os() >= 3u8 { false } else { rt_scrub_enabled() }
 }
 
 @inline
 priv fn arena_nocache() -> bool {
-    if std.os.target_os() == 3u8 { false } else { rt_nocache_enabled() }
+    if std.os.target_os() >= 3u8 { false } else { rt_nocache_enabled() }
 }
 
 /// A wrapped alignment is detected by the caller's `begin < start`, not an integer trap inside a reader's lock.
@@ -509,7 +509,7 @@ priv fn arena_heap_bytes_add(bytes: u64) {
 
 @overflow(trap)
 priv fn slab_alloc_segment(prev: u64, seg_bytes: u64, segs: u64, prev_used: u64, charge: SlabCharge) -> u64 {
-    if std.os.target_os() != 3u8 && (rt_load_u64(rt_tls_addr<RtTls>(), TLS_FLAGS) & CACHE_SAN_INIT) == 0u64 { let _ = arena_scrub(); };
+    if std.os.target_os() < 3u8 && (rt_load_u64(rt_tls_addr<RtTls>(), TLS_FLAGS) & CACHE_SAN_INIT) == 0u64 { let _ = arena_scrub(); };
     if charge is SlabCharge.Heap { buf_heap_charge(0u64) };
     // Keep TLS arena overflow segments (`SlabCharge.Region`) on the host allocator rather than in
     // the guarded vault; [[arena_release]] frees and scrubs them through [[slab_free]] ->
@@ -667,7 +667,7 @@ pub fn slab_free(head: u64) {
 @cold
 @overflow(trap)
 pub fn slab_scrub_latched() -> bool {
-    if std.os.target_os() == 3u8 {
+    if std.os.target_os() >= 3u8 {
         false
     } else {
         let raw_flags: u64 = rt_load_u64(rt_tls_addr<RtTls>(), TLS_FLAGS);
@@ -711,7 +711,7 @@ pub fn slab_release_segment(cur: u64, cap: u64, flags: u64, scrub: bool) {
     // not arena_block_free, which unmaps mmap-backed per-thread arena blocks on Linux/Android).
     if cur != 0u64
         && (flags & SLAB_FLAG_REGION) == 0u64
-        && std.os.target_os() != 3u8
+        && std.os.target_os() < 3u8
         && std.rt.atomic_load_at<u32>(rt_root_addr<RtRoot>() + ROOT_GUARD_STATE, std.sync.Ordering.Acquire) == GUARD_STATE_READY
         && rt_guard_holds(cur)
     {

@@ -932,7 +932,7 @@ pub fn link_lto_args_for(plan: LinkPlan, lld: LinkLld, mode: LtoMode) -> Vec<str
 /// the compile took, on a native Release image only (never Dev/Test, never WebAssembly, never a
 /// static archive no linker runs on).
 pub fn link_pgo_args_for(plan: LinkPlan, mode: PgoMode) -> Vec<str> {
-    if !(plan.purpose is EmitPurpose.Release) || plan.target.obj_format() is compiler.ObjFormat.Wasm || !link_is_image(plan.kind) { return [] }
+    if !(plan.purpose is EmitPurpose.Release) || plan.target.obj_format() is compiler.ObjFormat.Wasm || plan.target.is_bare_metal() || !link_is_image(plan.kind) { return [] }
     match pgo_clang_flag(mode) {
         Option.Some(flag) => [flag]
         Option.None => []
@@ -947,7 +947,7 @@ pub fn link_pgo_args_for(plan: LinkPlan, mode: PgoMode) -> Vec<str> {
 /// Clang and links `libclang_rt.*`.
 pub fn link_sanitizer_args_for(plan: LinkPlan, sanitizer: compiler.Sanitizer) -> Vec<str> {
     let fmt = plan.target.obj_format()
-    if !sanitizer.requires_clang_link() || fmt is compiler.ObjFormat.Wasm || !link_is_image(plan.kind) { return [] }
+    if !sanitizer.requires_clang_link() || fmt is compiler.ObjFormat.Wasm || plan.target.is_bare_metal() || !link_is_image(plan.kind) { return [] }
     match sanitizer.clang_flag() {
         .Some(flag) => if fmt is compiler.ObjFormat.Elf && link_is_shared(plan.kind) {
             [flag, "-shared-libsan"]
@@ -1862,5 +1862,55 @@ pub fn link_wasm_argv(plan: LinkPlan, inputs: LinkInputs, rsp: str, tmp: str) ->
         if link_optional_lib_name(l) is Option.None { out.push("-l${l}") }
     }
     for x in inputs.ld_flags { out.push(x.clone()) }
+    out
+}
+
+/// Every argument after `ld.lld` for one bare-metal ELF executable link (e.g.
+/// `thumbv7em-none-eabihf`): static linking with `--gc-sections`, deterministic build-id, optional
+/// Release LTO (`--lto-O<n>`, `-relocation-model=static`, `-mcpu`, `-mattr`), `--icf=safe`, and
+/// `--strip-all`, followed by package `-L`, `-l`, and `ld_flags` (omitting compiler-driver
+/// `-nostdlib`). Host PIE CRTs, `-z relro`, and `-lm`/`-ldl`/`-lpthread` are never emitted.
+pub fn link_bare_elf_argv(plan: LinkPlan, inputs: LinkInputs, rsp: str, tmp: str) -> Vec<str> {
+    let out: Vec<str> = ["--rsp-quoting=posix", "@${rsp}", "-o", safe_arg_path(tmp), "--gc-sections", "-Bstatic"]
+    out.push(if plan.debug_symbols { "--build-id=sha1" } else { "--build-id=none" })
+    if plan.purpose is EmitPurpose.Release {
+        if !(plan.knobs.lto is LtoMode.Off) {
+            let opt_flag = opt_level_lld_flag(plan.knobs.opt ?? OptLevel.O3)
+            out.push("--lto${opt_flag}")
+            out.push("-mllvm")
+            out.push("-relocation-model=static")
+            let cpu = std.text.trim(plan.lto_cpu)
+            if cpu != "" && !std.text.eq_ignore_ascii_case(cpu, "native") {
+                out.push("-mllvm")
+                out.push("-mcpu=$cpu")
+            }
+            let feats = std.text.trim(plan.lto_features)
+            if feats != "" {
+                out.push("-mllvm")
+                out.push("-mattr=$feats")
+            }
+            if plan.knobs.lto is LtoMode.Thin {
+                if plan.knobs.thinlto_jobs is Option.Some(n) && n > 0u64 {
+                    let capped = if n > THINLTO_MAX_JOBS { THINLTO_MAX_JOBS } else { n }
+                    out.push("--thinlto-jobs=$capped")
+                }
+                if plan.thinlto_cache_dir is Option.Some(cache_dir) && cache_dir != "" {
+                    out.push("--thinlto-cache-dir=$cache_dir")
+                }
+            }
+        }
+        if !plan.knobs.emit_relocs { out.push("--icf=safe") }
+        let keep_syms = link_effective_keep_syms(plan, plan.knobs, false)
+        if !keep_syms && !plan.knobs.emit_relocs { out.push("--strip-all") }
+    }
+    if plan.knobs.emit_relocs { out.push("--emit-relocs") }
+    for d in inputs.lib_dirs { out.push("-L${d}") }
+    for l in inputs.libs {
+        if link_optional_lib_name(l) is Option.None { out.push("-l${l}") }
+    }
+    for x in inputs.ld_flags {
+        if x == "-nostdlib" { continue }
+        out.push(x.clone())
+    }
     out
 }

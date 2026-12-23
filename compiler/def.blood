@@ -85,20 +85,22 @@ pub struct DefFn {
     link_section: Option<str> = Option<str>.None
 }
 
-/// One `@target(os = ..)` word and the bit it sets in `DefOpSig.target_mask`, keyed by `std.os.Os`.
+/// One `@target(os = ..)` word and the bit it sets in `DefOpSig.target_mask`, keyed by `tag`.
 /// The bit is the stored wire value, not an enum tag ordinal; rows are in printed order.
-pub struct TargetOsWord { os: std.os.Os, word: str, bit: u8 }
+pub struct TargetOsWord { os: std.os.Os, word: str, bit: u8, tag: u8 }
 
 /// The OS words `@target(os = ..)` accepts, in printed order.
-pub const TARGET_OS_WORDS: [TargetOsWord; 4] = [
-    TargetOsWord { os: std.os.Os.Linux, word: "linux", bit: 1u8 },
-    TargetOsWord { os: std.os.Os.MacOs, word: "macos", bit: 2u8 },
-    TargetOsWord { os: std.os.Os.Windows, word: "windows", bit: 4u8 },
-    TargetOsWord { os: std.os.Os.Wasm, word: "wasm", bit: 8u8 },
+pub const TARGET_OS_WORDS: [TargetOsWord; 5] = [
+    TargetOsWord { os: std.os.Os.Linux, word: "linux", bit: 1u8, tag: 0u8 },
+    TargetOsWord { os: std.os.Os.MacOs, word: "macos", bit: 2u8, tag: 1u8 },
+    TargetOsWord { os: std.os.Os.Windows, word: "windows", bit: 4u8, tag: 2u8 },
+    TargetOsWord { os: std.os.Os.Wasm, word: "wasm", bit: 8u8, tag: 3u8 },
+    // compat: expires: 2027-01-22 (#2044) delete once seed.json pins std.os.Os with None
+    TargetOsWord { os: std.os.Os.Wasm, word: "none", bit: 16u8, tag: 4u8 },
 ]
 
 /// The largest written `@target` mask: the OR of every named OS bit. `255` is the all-OS sentinel.
-pub const TARGET_OS_MASK: u8 = TARGET_OS_WORDS[0].bit | TARGET_OS_WORDS[1].bit | TARGET_OS_WORDS[2].bit | TARGET_OS_WORDS[3].bit
+pub const TARGET_OS_MASK: u8 = TARGET_OS_WORDS[0].bit | TARGET_OS_WORDS[1].bit | TARGET_OS_WORDS[2].bit | TARGET_OS_WORDS[3].bit | TARGET_OS_WORDS[4].bit
 
 pub struct DefOpSig {
     name: str
@@ -535,9 +537,9 @@ pub fn test_skip_reason_ok(reason: str) -> bool {
     reason.trim().len() > 0u64
 }
 
-/// The `TARGET_OS_WORDS` bit for a 0..3 OS tag (`0`=linux, `1`=macos, `2`=windows, `3`=wasm).
+/// The `TARGET_OS_WORDS` bit for a 0..4 OS tag (`0`=linux, `1`=macos, `2`=windows, `3`=wasm, `4`=none).
 pub fn target_os_bit(os_tag: u8) -> u8 {
-    if os_tag < 4u8 { 1u8 << os_tag } else { 0u8 }
+    if os_tag < 5u8 { 1u8 << os_tag } else { 0u8 }
 }
 
 /// Nominal variants carry their 16-byte origin; a structural kind cannot accidentally acquire one.

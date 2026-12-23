@@ -9,6 +9,7 @@ pub enum CAbi {
     SysV64,
     Win64,
     Wasm32,
+    Aapcs32Vfp,
 }
 
 /// The C ABI a target crosses calls under, projected directly from `TARGET_PROFILES`.
@@ -17,8 +18,8 @@ pub fn c_abi(t: LlvmTarget) -> CAbi {
     target_profile(t).c_abi
 }
 
-/// The pointer width a C ABI lays its records out at: 4 bytes on Wasm32, 8 bytes on 64-bit targets.
-pub fn c_abi_ptr(a: CAbi) -> PtrWidth { if a is CAbi.Wasm32 { PtrWidth.B32 } else { PtrWidth.B64 } }
+/// The pointer width a C ABI lays its records out at: 4 bytes on Wasm32 and AAPCS32-VFP, 8 bytes on 64-bit targets.
+pub fn c_abi_ptr(a: CAbi) -> PtrWidth { if a is CAbi.Wasm32 || a is CAbi.Aapcs32Vfp { PtrWidth.B32 } else { PtrWidth.B64 } }
 
 /// The ABI's name, for a refusal that says which convention was asked for.
 pub fn c_abi_name(a: CAbi) -> str {
@@ -27,6 +28,7 @@ pub fn c_abi_name(a: CAbi) -> str {
         CAbi.SysV64 => "SysV64"
         CAbi.Win64 => "Win64"
         CAbi.Wasm32 => "Wasm32"
+        CAbi.Aapcs32Vfp => "Aapcs32Vfp"
     }
 }
 
@@ -34,12 +36,13 @@ pub fn c_abi_name(a: CAbi) -> str {
 /// registers; `Wide` a 16-byte aligned record of up to 16 bytes as one `i128` (an even register
 /// pair); `Word` up to 8 bytes in one word; `Pair` up to 16 in two; `Eightbytes` SysV's one or
 /// two `INTEGER`/`SSE` eightbytes; `Scalar` the exact scalar or short vector the record is, or a
-/// Win64 GPR; `Memory` a caller copy behind a plain pointer; and `ByVal` that same copy with a
-/// `byval` attribute the callee reads in place. `ZeroSized` is a record with no bytes in any
-/// register class (size 0, or only SysV `NO_CLASS` eightbytes): it crosses as no argument at all
-/// and returns `void`, never an `i0`.
+/// Win64 GPR / AAPCS32-VFP `<= 4`-byte return; `Coerced` an AAPCS32-VFP composite parameter
+/// (`<= 64` bytes) coerced to `[N x i32]` or `[N x i64]`; `Memory` a caller copy behind a plain
+/// pointer; and `ByVal` that same copy with a `byval` attribute the callee reads in place.
+/// `ZeroSized` is a record with no bytes in any register class (size 0, or only SysV `NO_CLASS`
+/// eightbytes): it crosses as no argument at all and returns `void`, never an `i0`.
 @derive(Copy)
-pub enum CPass { Hfa, Wide, Word, Pair, Eightbytes, Scalar, Memory, ByVal, ZeroSized }
+pub enum CPass { Hfa, Wide, Word, Pair, Eightbytes, Scalar, Coerced, Memory, ByVal, ZeroSized }
 
 /// What a scalar niche enum's dataful field is in registers, beside the enum's own scalar: the
 /// scalar itself (`Int`), an `i1` widened to the byte it is stored as (`Bool`), or a one-field

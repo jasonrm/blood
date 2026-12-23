@@ -136,7 +136,7 @@ priv fn const_rows_in_linkage(input: ConstUnitInput, m: BirModule, mut memo: Emi
 /// `zeroinitializer` to avoid expanding zero tables in mirrored shards.
 priv fn render_typed_int_array_const(bytes: Vec<u8>, ty: u32, types: Vec<BirTypeNode>, target: LlvmTarget) -> Option<(str, str)> {
     match target_profile(target).arch {
-        TargetArch.Aarch64 | TargetArch.X86_64 | TargetArch.Wasm32 => ()
+        TargetArch.Aarch64 | TargetArch.X86_64 | TargetArch.Wasm32 | TargetArch.Thumbv7em => ()
     }
     let nbytes = bytes.len()
     if nbytes == 0u64 || nbytes > CONST_MIRROR_MAX_BYTES || ty.to_u64() >= types.len() { return .None }

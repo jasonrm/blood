@@ -42,15 +42,18 @@ pub shareable extern service std.rt.RtSys {
     /// `bytes` bytes aligned to `align`, at `mem`, returning 0 on success. Buffer blocks carry
     /// 64-byte-aligned items, so the block's own base has to be 64-byte aligned and `malloc`,
     /// which promises 16, is not enough.
-    @target(os: "linux", os: "macos", os: "wasm") fn posix_memalign(mut mem: u64, align: u64, bytes: u64) -> i32 = "posix_memalign";
+    // compat: expires: 2027-01-22 (#2044) restore @target(..., os: "none") once seed.json accepts os: "none"
+    fn posix_memalign(mut mem: u64, align: u64, bytes: u64) -> i32 = "posix_memalign";
     /// The `malloc` block at `p` resized to `bytes`, its bytes kept up to the shorter of the two,
     /// or zero (and `p` untouched) when the host refuses. A large block may move by remapping its
     /// pages instead of copying them; only [[buf_resize]] calls it.
-    @target(os: "linux", os: "macos", os: "wasm") priv fn realloc(p: u64, bytes: u64) -> u64 = "realloc";
+    // compat: expires: 2027-01-22 (#2044) restore @target(..., os: "none") once seed.json accepts os: "none"
+    priv fn realloc(p: u64, bytes: u64) -> u64 = "realloc";
     /// `count` items of `size` bytes the host has zeroed, or zero when it refuses. A large fresh
     /// block comes back from pages the host never wrote, so it costs no fill; only
     /// [[buf_alloc_zeroed_buf]] calls it.
-    @target(os: "linux", os: "macos", os: "wasm") priv fn calloc(count: u64, size: u64) -> u64 = "calloc";
+    // compat: expires: 2027-01-22 (#2044) restore @target(..., os: "none") once seed.json accepts os: "none"
+    priv fn calloc(count: u64, size: u64) -> u64 = "calloc";
     /// `bytes` bytes at `hint` (0: the host chooses) with `prot` protection and `flags`
     /// mapping, or every address bit set when the host refuses. `fd` backs the mapping,
     /// or -1 for an anonymous one. Used by the file mappings below and sibling `std` runtime
@@ -138,7 +141,7 @@ pub fn std.rt.read_map_raw_at(fd: i32, offset: u64, bytes: u64) -> (u64, u64) fa
         if offset != 0u64 { fail std.os.Errno { code: std.os.ENOSYS } };
         let addr: u64 = wfd_map_ro(fd, bytes)?;
         (addr, bytes)
-    } else if std.os.target_os() == 3u8 {
+    } else if std.os.target_os() >= 3u8 {
         fail std.os.Errno { code: std.os.ENOSYS }
     } else {
         provide { std.rt.RtSys } {
@@ -173,7 +176,7 @@ pub fn std.rt.read_map_shared_raw(fd: i32, bytes: u64) -> u64 fails { std.os.Err
         0u64
     } else if std.os.target_os() == 2u8 {
         wfd_map_ro(fd, bytes)?
-    } else if std.os.target_os() == 3u8 {
+    } else if std.os.target_os() >= 3u8 {
         fail std.os.Errno { code: std.os.ENOSYS }
     } else {
         provide { std.rt.RtSys } {
@@ -199,7 +202,7 @@ pub fn std.rt.rw_map_shared_raw(fd: i32, bytes: u64) -> u64 fails { std.os.Errno
         fail std.os.Errno { code: std.os.EBADF }
     } else if bytes == 0u64 {
         0u64
-    } else if std.os.target_os() == 2u8 || std.os.target_os() == 3u8 {
+    } else if std.os.target_os() == 2u8 || std.os.target_os() >= 3u8 {
         fail std.os.Errno { code: std.os.ENOSYS }
     } else {
         provide { std.rt.RtSys } {
@@ -310,7 +313,7 @@ pub fn std.rt.read_map_le_raw(addr: u64, bytes: u64, off: u64, width: u64) -> u6
 priv fn munmap_pages(addr: u64, bytes: u64) fails { std.os.Errno } {
     if std.os.target_os() == 2u8 {
         wfd_unmap_ro(addr)?
-    } else if std.os.target_os() == 3u8 {
+    } else if std.os.target_os() >= 3u8 {
         fail std.os.Errno { code: std.os.ENOSYS }
     } else {
         provide { std.rt.RtSys } {
@@ -332,7 +335,7 @@ priv const MADVISE_MAX_ATTEMPTS: u64 = 8u64;
 pub fn std.rt.read_map_advise_raw(addr: u64, bytes: u64, advice: i32) fails { std.os.Errno } {
     if std.os.target_os() == 2u8 {
         return
-    } else if std.os.target_os() == 3u8 {
+    } else if std.os.target_os() >= 3u8 {
         return
     };
     if bytes > 0u64 {
@@ -399,7 +402,7 @@ priv fn rv_ensure_table() -> u64 {
                             WIN_PAGE_READWRITE,
                         )
                     })
-                } else if std.os.target_os() == 3u8 {
+                } else if std.os.target_os() >= 3u8 {
                     0u64
                 } else {
                     provide { std.rt.RtSys } {
@@ -860,7 +863,7 @@ priv fn std.linux_pidfd_disable() {
 priv fn malloc_trim_resolve() -> u64 {
     if std.os.target_os() == 2u8 {
         0u64
-    } else if std.os.target_os() == 3u8 {
+    } else if std.os.target_os() >= 3u8 {
         0u64
     } else if std.os.linux() {
         rt_dlsym_optional(LINUX_RTLD_DEFAULT, "malloc_trim")
@@ -907,7 +910,7 @@ pub fn std.rt.trim_heap() -> bool {
             let heap: u64 = std.rt.WinRtSys.get_process_heap();
             heap != 0u64 && std.rt.WinRtSys.heap_compact(heap, 0u32) != 0u64
         }
-    } else if std.os.target_os() == 3u8 {
+    } else if std.os.target_os() >= 3u8 {
         false
     } else {
         let fp: u64 = malloc_trim_fp();

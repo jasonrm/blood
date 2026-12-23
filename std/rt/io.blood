@@ -66,7 +66,7 @@ pub fn blood_rt_diag_write(ptr: u64, len: u64) {
             )
         };
         ()
-    } else if std.os.target_os() == 3u8 {
+    } else if std.os.target_os() >= 3u8 {
         ()
     } else {
         let bytes: [u8] = diag_slice(DiagBytes { addr: ptr, bytes: len }, ptr, len)
@@ -125,7 +125,7 @@ priv struct DiagChunks { ptrs: [u64; 4], lens: [u64; 4], count: u64, buf: u64 }
 /// concurrent `fork` `dbg` lines do not interleave across separate writes; if allocation fails it
 /// falls back to unbuffered writes. `wasm32` has no stderr and writes nothing.
 pub fn std.rt.diag_write(site: u64, text: str) {
-    if std.os.target_os() == 3u8 { return }
+    if std.os.target_os() >= 3u8 { return }
     let (tp, tl, _to) = rt_str_parts(text)
     let chunks = diag_prepare(site, tp, tl)
     defer { if chunks.buf != 0u64 { rt_free(chunks.buf) } }

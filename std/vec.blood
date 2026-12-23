@@ -220,7 +220,7 @@ pub fn std.Vec.cap<T: ?Discard>(v: std.Vec<T>) -> u64 {
         return len;
     };
     let hdr: u64 = vec_hdr_addr<T>(v);
-    let data: u64 = if std.os.target_os() == 3u8 {
+    let data: u64 = if std.os.target_os() >= 3u8 {
         std.rt.cell_load_at<u32>(hdr).to_u64()
     } else {
         std.rt.cell_load_at<u64>(hdr)

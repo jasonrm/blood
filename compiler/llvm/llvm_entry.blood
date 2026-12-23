@@ -401,6 +401,7 @@ pub const REPORT_DEPTH_MSG: str = "recursive result exceeds host report depth; u
 pub fn push_recursive_printers(mut rows: Vec<EmitRow>, m: BirModule, mut memo: EmitMemo, pool: PrintPool, seen: Vec<u32>) fails { BodyGap } {
     let pf = plain_frame()
     let win = memo_is_windows(memo)
+    let has_tls = memo_has_tls(memo)
     let declared = false
     let tys = printer_order(m, seen)
     let rec_state: Map<u64, u8> = Map.new()
@@ -409,7 +410,8 @@ pub fn push_recursive_printers(mut rows: Vec<EmitRow>, m: BirModule, mut memo: E
             .Some(sym) => {
                 if !declared {
                     declared = true
-                    rows.push(global_row("@__blood_report_depth", "@__blood_report_depth = internal thread_local global i32 0, align 4\n", true))
+                    let tls_pfx = if has_tls { "thread_local " } else { "" }
+                    rows.push(global_row("@__blood_report_depth", "@__blood_report_depth = internal ${tls_pfx}global i32 0, align 4\n", true))
                     rows.push(cstr_row("@.report_depth_msg", REPORT_DEPTH_MSG))
                 }
                 let body: str = ""
@@ -422,9 +424,14 @@ pub fn push_recursive_printers(mut rows: Vec<EmitRow>, m: BirModule, mut memo: E
                 } else {
                     "  %err = call i32 (i32, ptr, ...) @dprintf(i32 2, ptr @.report_depth_msg)"
                 }
+                let rd_addr: str = if has_tls {
+                    "  %rd_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_report_depth)"
+                } else {
+                    "  %rd_p = getelementptr inbounds i8, ptr @__blood_report_depth, i64 0"
+                }
                 emit_ir2(mut out, pf, "define internal void ~0(ptr %value) noinline ~1#0 {~rentry:~r", 0, sym, loop_align(looped))
                 report_scratch(mut out, pool, memo.abi.ptr)
-                emit_ir1(mut out, pf, "  %rd_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_report_depth)~r  %depth = load i32, ptr %rd_p, align 4~r  %over = icmp uge i32 %depth, 96~r  br i1 %over, label %refuse, label %print~rrefuse:~r~0~r  call void @_exit(i32 2)~r  unreachable~rprint:~r  %deeper = add nuw i32 %depth, 1~r  store i32 %deeper, ptr %rd_p, align 4~r", 0, refuse_write)
+                emit_ir2(mut out, pf, "~0~r  %depth = load i32, ptr %rd_p, align 4~r  %over = icmp uge i32 %depth, 96~r  br i1 %over, label %refuse, label %print~rrefuse:~r~1~r  call void @_exit(i32 2)~r  unreachable~rprint:~r  %deeper = add nuw i32 %depth, 1~r  store i32 %deeper, ptr %rd_p, align 4~r", 0, rd_addr, refuse_write)
                 out.push(body)
                 out.push("  store i32 %depth, ptr %rd_p, align 4\n  ret void\n}\n")
                 rows.push(text_def_row(sym, out, true))

@@ -1655,7 +1655,7 @@ pub fn std.slice.sort_unstable<T: std.Ord>(mut xs: [T]) {
         }
         if n > SORT_UNSTABLE_INSERTION && finish_ordered_ord<T>(mut xs) { return }
         // Exclude freestanding wasm32 (target_os == 3, matching std/rt/str.blood) so rt_memcmp is 64-bit.
-        if n >= 512u64 && sl_is_type<T, str>() && std.mem.size_of<str>() == 24u64 && std.os.target_os() != 3u8
+        if n >= 512u64 && sl_is_type<T, str>() && std.mem.size_of<str>() == 24u64 && std.os.target_os() < 3u8
             && std.rt.STR_DATA == 0u64 && std.rt.STR_LEN == 1u64 && std.rt.STR_CAP == 2u64
             && std.perf.steps() == 0u64 {
             sort_unstable_str_msd<T>(mut xs)

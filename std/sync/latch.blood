@@ -167,7 +167,7 @@ pub fn Latch.wait_timeout(l: Latch, timeout: std.time.Duration) -> bool {
         latch_check_unpoisoned(l);
         return got
     }
-    if std.os.target_os() == 3u8 {
+    if std.os.target_os() >= 3u8 {
         latch_check_unpoisoned(l);
         return false
     }

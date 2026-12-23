@@ -326,8 +326,9 @@ priv fn emit_llvm_options_at(cc: CcIdentity, forced: Option<i32>) -> ObjOptions 
     }
     let is_x86_64 = triple.starts_with("x86_64")
     let is_arm64 = triple.starts_with("aarch64") || triple.starts_with("arm64")
+    let is_thumbv7em = triple.starts_with("thumbv7em") || (pt_opt is Option.Some { value: pt } && pt.arch() is compiler.TargetArch.Thumbv7em)
     let is_wasm = triple.starts_with("wasm32") || triple.starts_with("wasm64")
-    let default_cpu: str = if is_x86_64 { "x86-64" } else if apple_device { "generic" } else if apple { "apple-m1" } else { "generic" }
+    let default_cpu: str = if is_x86_64 { "x86-64" } else if is_thumbv7em { "cortex-m4" } else if apple_device { "generic" } else if apple { "apple-m1" } else { "generic" }
     let cpu: str = default_cpu.clone()
     let driver_features: str = ""
     let xclang_features: str = ""
@@ -373,6 +374,9 @@ priv fn emit_llvm_options_at(cc: CcIdentity, forced: Option<i32>) -> ObjOptions 
     }
     if is_arm64 {
         emit_push_feature(mut driver_features, compiler.arm_driver_feature_attrs(flags_view))
+    }
+    if is_thumbv7em && cpu == "cortex-m4" {
+        emit_push_feature(mut driver_features, "+armv7e-m,+dsp,+fp16,+hwdiv,+thumb-mode,+vfp2sp,+vfp3d16sp,+vfp4d16sp,-fp64")
     }
     let features = driver_features
     emit_push_feature(mut features, xclang_features)

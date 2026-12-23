@@ -361,6 +361,7 @@ priv fn write_unit_runtime(rt: RtInput, image: CrashImage) -> str fails { BodyGa
     if target_is_freestanding(target) {
         return match target {
             LlvmTarget.Wasm32Unknown => rt.emit_wasm_rt_ir()?
+            LlvmTarget.Thumbv7emNoneEabihf => rt.emit_thumb_rt_ir()?
             _ => fail BodyGap { reason: "no freestanding page source for target ${rt.target}" }
         }
     }
@@ -433,7 +434,7 @@ priv fn write_unit_runtime(rt: RtInput, image: CrashImage) -> str fails { BodyGa
     push_step_global(mut out, mode, target, link)
     push_rt_trap(mut out, link, RtTrapOptions { unchecked: rt.unchecked_bounds, library: exports, ignore_site: rt.ignore_site })
     push_state_helpers(mut out, link, state_cells(), StateHelperOptions { with_set: true, process: true, attach_arena: cdylib_firewall(mode, target) }, target)
-    push_fail_report(mut out, link, pal)
+    push_fail_report(mut out, link, pal, target)
     let names = trap_names()
     for i in 0..names.len() { push_trap_handler_for(mut out, link, names[i], i + 1, exports, target) }
     push_among_handler_for(mut out, link, exports, pal, target)
@@ -458,7 +459,7 @@ priv fn write_unit_runtime(rt: RtInput, image: CrashImage) -> str fails { BodyGa
     if cdylib_firewall(mode, target) {
         write_cdylib_run_job(mut out, link, target, pal, rt.apple_objc)
     } else {
-        out.push("define ${link}void @blood_rt_run_job(i64 %code, i64 %env) #0 {\nentry:\n  %fp = inttoptr i64 %code to ptr\n  %ep = inttoptr i64 %env to ptr\n  %wmp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)\n  %wm = load i64, ptr %wmp, align 8\n  %r = call fastcc i8 %fp(ptr %ep)\n  %dp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_drops)\n  %dh = load ptr, ptr %dp, align $pal\n  %has = icmp ne ptr %dh, null\n  br i1 %has, label %restore, label %fast\nrestore:\n  call void @__blood_arena_restore(i64 %wm)\n  ret void\nfast:\n  store i64 %wm, ptr %wmp, align 8\n  ret void\n}\n\n")
+        out.push("define ${link}void @blood_rt_run_job(i64 %code, i64 %env) #0 {\nentry:\n  %fp = inttoptr i64 %code to ptr\n  %ep = inttoptr i64 %env to ptr\n${tls_addr_ir("%wmp", "@__blood_arena_wm", target)}  %wm = load i64, ptr %wmp, align 8\n  %r = call fastcc i8 %fp(ptr %ep)\n${tls_addr_ir("%dp", "@__blood_arena_drops", target)}  %dh = load ptr, ptr %dp, align $pal\n  %has = icmp ne ptr %dh, null\n  br i1 %has, label %restore, label %fast\nrestore:\n  call void @__blood_arena_restore(i64 %wm)\n  ret void\nfast:\n  store i64 %wm, ptr %wmp, align 8\n  ret void\n}\n\n")
     }
     push_crash_unwind_runtime(mut out, link, target, cdylib_firewall(mode, target), mode, image)
     if target is LlvmTarget.Wasm32Wasi {
@@ -663,6 +664,7 @@ pub fn begin_tracking(mut memo: EmitMemo, target: LlvmTarget) {
 
 /// Whether `memo` targets Windows while tracking is on; `tracking.target` is meaningful only while `tracking.on` holds.
 priv fn memo_is_windows(memo: EmitMemo) -> bool { memo.tracking.on && target_is_windows(memo.tracking.target) }
+priv fn memo_has_tls(memo: EmitMemo) -> bool { !memo.tracking.on || target_has_tls(memo.tracking.target) }
 
 /// Whether `rows` already holds this symbol's digest, so a repeated definition is recorded once.
 pub fn has_shared_row(rows: Vec<UnitSharedSym>, sym: str, body: str) -> bool {

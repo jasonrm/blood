@@ -797,8 +797,23 @@ priv fn link_objects_staged(
     let wasm = fmt is compiler.ObjFormat.Wasm
     let apple = fmt is compiler.ObjFormat.MachO
     let elf = fmt is compiler.ObjFormat.Elf
-    let cc_prog = if wasm { link_wasm_ld_program() } else { link_cc_program(plan.kind, target, resolved_cc, plan.knobs.lto) }
-    let is_clang = link_cc_is_clang(cc_prog)
+    let bare_metal = target.is_bare_metal()
+    let cc_prog = if wasm { link_wasm_ld_program() }
+        else if bare_metal {
+            let blood_ld = env_text("BLOOD_LD")
+            if blood_ld != "" { blood_ld }
+            else {
+                let Option.Some(found) = elf_staticlib_lld_program(target, resolved_cc) else {
+                    fail LinkFault.Spawn {
+                        at: "link ${plan.out_path}",
+                        path: "ld.lld (bare-metal linking requires `ld.lld`; install `lld` or set BLOOD_LD / BLOOD_LLVM_BIN)",
+                    }
+                }
+                found
+            }
+        }
+        else { link_cc_program(plan.kind, target, resolved_cc, plan.knobs.lto) }
+    let is_clang = if wasm || bare_metal { false } else { link_cc_is_clang(cc_prog) }
     if apple {
         if link_first_bad_framework_flag(inputs.ld_flags) is Option.Some(bad) {
             fail LinkFault.Cc {
@@ -808,7 +823,7 @@ priv fn link_objects_staged(
             }
         }
     }
-    let musl: Vec<str> = if elf && target.env() is compiler.ParsedEnv.Musl {
+    let musl: Vec<str> = if elf && !bare_metal && target.env() is compiler.ParsedEnv.Musl {
         musl_link_args(target, plan.kind)?
     } else { [] }
     let non_lld_override = ld_flags_linker_non_lld(inputs.ld_flags) is .Some(true)
@@ -816,7 +831,7 @@ priv fn link_objects_staged(
     // Reuse caller-probed `probed_target` / `probed_lld` / `probed_tlsdesc` (from `link_package`
     // across a shared ThinLTO `flock` or fallback) so a re-probe cannot diverge. Non-runtime links
     // stay on canonical `target.triple()` without spawning `-dumpmachine`.
-    let ElfLinkChoice { target_triple: driver_triple, lld, lld_tlsdesc } = if elf {
+    let ElfLinkChoice { target_triple: driver_triple, lld, lld_tlsdesc } = if elf && !bare_metal {
         link_resolve_elf_choice(
             plan, inputs.ld_flags, raw_cc, cc_prog, physical_host_target(),
         )
@@ -857,7 +872,7 @@ priv fn link_objects_staged(
     let elf_has_linker_override = elf && ld_flags_have_linker_override(inputs.ld_flags)
     let elf_rt_or_vendor = elf && (driver_triple != target.triple()
         || link_needs_clang_rt(linked.kind, linked.purpose, linked.knobs))
-    let elf_can_direct = elf && is_clang && musl.len() == 0 && !target.is_android()
+    let elf_can_direct = elf && !bare_metal && is_clang && musl.len() == 0 && !target.is_android()
         && !elf_has_linker_override && !elf_rt_or_vendor
         && direct_ld_enabled() && link_can_use_direct_ld(target, cc_prog, lld)
     let want_mold = elf_can_direct && elf_mold_eligible(
@@ -870,7 +885,7 @@ priv fn link_objects_staged(
         elf_mold_path()
     } else { Option.None }
     let base_need_deplibs = link_needs_elf_deplibs(target, lld, cc_prog, inputs.ld_flags)
-    let (eff_inputs, mold_inputs): (LinkInputs, Option<LinkInputs>) = if elf {
+    let (eff_inputs, mold_inputs): (LinkInputs, Option<LinkInputs>) = if elf && !bare_metal {
         let disk = system_disk()
         link_inputs_resolve_elf_pair(plan, inputs, mut disk, base_need_deplibs, mold_prog is Option.Some(_))?
     } else {
@@ -942,7 +957,7 @@ priv fn link_objects_staged(
             // The direct ELF recipe uses the host's dynamic PIE CRT, never musl's static CRT,
             // Android NDK's, a vendor-triple link, or a `compiler-rt` link (skipping a wasted
             // `clang -###` and `elf-lld.v2-<canon>.cache` write before driver fallback).
-            let can_direct_cmd = !wasm && is_clang && musl.len() == 0
+            let can_direct_cmd = !wasm && !bare_metal && is_clang && musl.len() == 0
                 && !target.is_android() && !elf_has_linker_override && !elf_rt_or_vendor
             let direct: Option<(std.sys.Command, bool)> = if can_direct_cmd {
                 let paths = DirectLinkPaths { rsp: scratch.rsp.clone(), ver_path: scratch.ver.clone(), link_out: link_out.clone(), cc_prog: cc_prog.clone() }
@@ -951,24 +966,29 @@ priv fn link_objects_staged(
             let (cmd, used_inline_objs) = match direct {
                 .Some((command, inlined)) => (command, inlined)
                 .None => {
-                    let android_sysroot: Option<str> = if musl.len() == 0u64 && elf && is_clang && target.is_android() && !cc_flags_have_sysroot(eff_inputs.ld_flags) {
-                        android_ndk_sysroot_for(cc_prog)
-                    } else { Option.None }
-                    let argv = if wasm { link_wasm_argv(linked, eff_inputs, scratch.rsp, link_out) }
-                        else { link_argv_with_android_sysroot(linked, eff_inputs, scratch.rsp, link_out, lld, linked.knobs, scratch.ver, android_sysroot) }
-                    if elf && is_clang && driver_triple != target.triple() {
-                        link_argv_replace_target(
-                            mut argv, link_effective_target_flag(target), "--target=$driver_triple",
-                        )
+                    if bare_metal {
+                        let argv = link_bare_elf_argv(linked, eff_inputs, scratch.rsp, link_out)
+                        (link_cc_command(cc_prog, argv, false), false)
+                    } else {
+                        let android_sysroot: Option<str> = if musl.len() == 0u64 && elf && is_clang && target.is_android() && !cc_flags_have_sysroot(eff_inputs.ld_flags) {
+                            android_ndk_sysroot_for(cc_prog)
+                        } else { Option.None }
+                        let argv = if wasm { link_wasm_argv(linked, eff_inputs, scratch.rsp, link_out) }
+                            else { link_argv_with_android_sysroot(linked, eff_inputs, scratch.rsp, link_out, lld, linked.knobs, scratch.ver, android_sysroot) }
+                        if elf && is_clang && driver_triple != target.triple() {
+                            link_argv_replace_target(
+                                mut argv, link_effective_target_flag(target), "--target=$driver_triple",
+                            )
+                        }
+                        if musl.len() > 0 {
+                            musl.append_move(move argv)
+                            argv = musl
+                        }
+                        if apple && is_clang && target.os() is compiler.TargetOsKind.MacOs && !cc_flags_have_apple_sysroot(eff_inputs.ld_flags) {
+                            argv = cc_flags_with_apple_sysroot(move argv, macos_link_sdk_for(cc_prog))
+                        }
+                        (link_cc_command(cc_prog, argv, elf && !is_clang && target == host_target()), false)
                     }
-                    if musl.len() > 0 {
-                        musl.append_move(move argv)
-                        argv = musl
-                    }
-                    if apple && is_clang && target.os() is compiler.TargetOsKind.MacOs && !cc_flags_have_apple_sysroot(eff_inputs.ld_flags) {
-                        argv = cc_flags_with_apple_sysroot(move argv, macos_link_sdk_for(cc_prog))
-                    }
-                    (link_cc_command(cc_prog, argv, elf && !is_clang && target == host_target()), false)
                 }
             }
             try {

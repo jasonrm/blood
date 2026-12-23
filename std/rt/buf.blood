@@ -9,9 +9,9 @@
 /// With the cache on, the 32- and 64-byte classes carve their fresh blocks from slabs
 /// ([[slab_take]]); every other block is one host allocation of its own size. A block goes back
 /// through [[block_release]], which tells a slab's block from the host's by its address alone ([[slab_holds]]), so neither
-/// ever reaches the wrong allocator and a free reads no memory to decide. On freestanding `wasm32`
-/// (`std.os.target_os() == 3u8`), `prune_target_blocks` folds the POSIX slab/cache/sanitizer paths
-/// out so allocation, growth, and release go straight to the freestanding wasm32 allocator.
+/// ever reaches the wrong allocator and a free reads no memory to decide. On Wasm and bare metal,
+/// keep `std.os.target_os() >= 3u8` inline: `prune_target_blocks` folds the comparison before
+/// reachability checks so the POSIX slab/cache/sanitizer paths never reach the linker.
 namespace std.rt;
 
 /// The thread's flag word (`TLS_FLAGS`) without its sanitizer bits (0 and 29-31): bits 1-28.
@@ -90,7 +90,7 @@ pub fn rt_host_alloc_aligned(bytes: u64, align: u64) -> u64 {
 /// zero only when the host refused the reservation; every other mode takes the host's `malloc`.
 @overflow(trap)
 pub fn rt_alloc(bytes: u64) -> u64 {
-    if std.os.target_os() != 3u8 && (rt_sanitize_flags() & CACHE_GUARD_ON) != 0u64 {
+    if std.os.target_os() < 3u8 && (rt_sanitize_flags() & CACHE_GUARD_ON) != 0u64 {
         let guarded: u64 = rt_guard_alloc(bytes, 16u64);
         if guarded != 0u64 { return guarded }
     }
@@ -101,7 +101,7 @@ pub fn rt_alloc(bytes: u64) -> u64 {
 /// (which turns its pages `PROT_NONE` at once), any other to the host's `free`.
 @overflow(trap)
 pub fn rt_free(addr: u64) {
-    if std.os.target_os() != 3u8 && rt_guard_holds(addr) { rt_guard_free(addr) } else { rt_free_host(addr) }
+    if std.os.target_os() < 3u8 && rt_guard_holds(addr) { rt_guard_free(addr) } else { rt_free_host(addr) }
 }
 
 /// Frees a non-slab block from [[rt_host_alloc_aligned]] or [[block_fresh]]: a guarded block goes
@@ -110,7 +110,7 @@ pub fn rt_free(addr: u64) {
 @overflow(trap)
 priv fn rt_host_free(addr: u64) {
     if addr != 0u64 {
-        if std.os.target_os() != 3u8 && rt_guard_holds(addr) {
+        if std.os.target_os() < 3u8 && rt_guard_holds(addr) {
             rt_guard_free(addr)
         } else if std.os.target_os() == 2u8 {
             provide { std.rt.WinRtSys } { std.rt.WinRtSys.aligned_free(std.rt.win_opt_ptr(addr)) }
@@ -133,7 +133,7 @@ priv fn block_fresh_guarded(bytes: u64, align: u64) -> u64 {
 @inline
 @overflow(trap)
 priv fn block_fresh_flags(bytes: u64, align: u64, flags: u64) -> u64 {
-    if std.os.target_os() != 3u8 && (flags & CACHE_GUARD_ON) != 0u64 {
+    if std.os.target_os() < 3u8 && (flags & CACHE_GUARD_ON) != 0u64 {
         block_fresh_guarded(bytes, align)
     } else {
         rt_host_alloc_aligned(bytes, align)
@@ -432,7 +432,7 @@ priv fn cache_take_slow(k: u64, align: u64, flags: u64) -> u64 {
 /// [[rt_sanitize_flags]].
 @overflow(trap)
 priv fn cache_take(k: u64, align: u64, flags: u64) -> u64 {
-    if std.os.target_os() == 3u8 { return block_fresh_flags(alloc_size(k), align, flags) }
+    if std.os.target_os() >= 3u8 { return block_fresh_flags(alloc_size(k), align, flags) }
     if align > 16u64 || (flags & CACHE_SCRUB_ON) != 0u64 { return cache_take_slow(k, align, flags) }
     if k == 0u64 {
         let head: u64 = tls_get(TLS_BUF_HEAD_0);
@@ -470,7 +470,7 @@ priv fn block_new_slow(k: u64, align: u64, flags: u64) -> u64 {
 @cold
 @overflow(wrap)
 priv fn block_new(k: u64, align: u64, flags: u64) -> u64 {
-    if std.os.target_os() == 3u8 { return block_fresh_flags(alloc_size(k), align, flags) }
+    if std.os.target_os() >= 3u8 { return block_fresh_flags(alloc_size(k), align, flags) }
     if k < SLAB_CLASSES {
         if align <= alloc_size(k) && (flags & (CACHE_NOCACHE_ON | CACHE_SCRUB_ON)) == 0u64 {
             let table: u64 = tls_get(TLS_BUF_EXT);
@@ -497,7 +497,7 @@ priv fn block_new(k: u64, align: u64, flags: u64) -> u64 {
 @cold
 @overflow(trap)
 priv fn block_release(k: u64, addr: u64, bytes: u64, scrub: bool) {
-    if std.os.target_os() == 3u8 { rt_free(addr); return () }
+    if std.os.target_os() >= 3u8 { rt_free(addr); return () }
     // A guarded block goes to the vault before anything touches it: its own free proves it live
     // (a second free traps `double_free` there), and a scrub fill could only land on pages a
     // first free already turned `PROT_NONE`.
@@ -725,7 +725,7 @@ priv fn cache_drain_batch_small(k: u64, table: u64, mut popped: [u64], count: u6
 @overflow(trap)
 priv fn cache_drain_and_push_small(k: u64, addr: u64, head: u64, table: u64, checked_cacheable: bool) {
     let bytes: u64 = alloc_size(k)
-    if std.os.target_os() == 3u8 {
+    if std.os.target_os() >= 3u8 {
         block_release(k, addr, bytes, false)
         return ()
     }
@@ -805,7 +805,7 @@ priv fn cache_give_small(k: u64, addr: u64) {
 /// to its slab via [[block_release]].
 @overflow(trap)
 priv fn cache_give(k: u64, addr: u64, scrub: bool) {
-    if std.os.target_os() == 3u8 { return rt_free(addr) }
+    if std.os.target_os() >= 3u8 { return rt_free(addr) }
     if scrub { return cache_give_scrub(k, addr) }
     if k >= BUF_CACHE_CELL_CLASSES { return cache_give_ext(k, addr) }
     cache_give_small(k, addr)
@@ -1465,7 +1465,7 @@ priv fn linux_sym_multi_threaded(single: u64) -> bool {
 /// [[rt_latch_slow_free]] also latches it with one thread (`slab_abandon`).
 @overflow(trap)
 priv fn host_multi_threaded() -> bool {
-    if std.os.target_os() == 3u8 { return false }
+    if std.os.target_os() >= 3u8 { return false }
     if std.os.target_os() == 2u8 { return pool_state() != POOL_IDLE }
     if std.os.linux() {
         linux_sym_multi_threaded(rt_dlsym_optional(LINUX_RTLD_DEFAULT, "__libc_single_threaded"))
@@ -1492,7 +1492,7 @@ priv fn asan_nocache_flag() -> u64 {
 @cold
 @overflow(trap)
 priv fn rt_sanitize_init() -> u64 {
-    if std.os.target_os() == 3u8 { return CACHE_SAN_INIT }
+    if std.os.target_os() >= 3u8 { return CACHE_SAN_INIT }
     let cur: u64 = tls_get(TLS_FLAGS);
     let latch: u64 = root_at(ROOT_SAN_ONCE);
     let reg_prof_exit: bool = false;
@@ -1656,7 +1656,7 @@ priv fn rt_sanitize_init() -> u64 {
 @inline(always)
 @overflow(trap)
 pub fn rt_sanitize_flags() -> u64 {
-    if std.os.target_os() == 3u8 { return CACHE_SAN_INIT }
+    if std.os.target_os() >= 3u8 { return CACHE_SAN_INIT }
     let raw: u64 = tls_get(TLS_FLAGS);
     if (raw & CACHE_SAN_INIT) != 0u64 { raw } else { rt_sanitize_init() }
 }
@@ -1676,7 +1676,7 @@ pub fn rt_sanitize_flags() -> u64 {
 /// ([[std.rt.spawn_worker_raw]], [[std.rt.thread_spawn_raw]], [[std.rt.slab_abandon]]) are in `std.rt`.
 @overflow(trap)
 priv fn rt_latch_slow_free() {
-    if std.os.target_os() == 3u8 { return () }
+    if std.os.target_os() >= 3u8 { return () }
     let san: u64 = rt_sanitize_flags();
     let latch: u64 = root_at(ROOT_SAN_ONCE);
     loop (n: u64 = 0u64) {
@@ -1725,14 +1725,14 @@ priv fn rt_latch_slow_free() {
 
 @overflow(trap)
 pub fn rt_scrub_enabled() -> bool {
-    if std.os.target_os() == 3u8 { return false }
+    if std.os.target_os() >= 3u8 { return false }
     (rt_sanitize_flags() & CACHE_SCRUB_ON) != 0u64
 }
 
 @inline
 @overflow(trap)
 pub fn rt_nocache_enabled() -> bool {
-    if std.os.target_os() == 3u8 { return false }
+    if std.os.target_os() >= 3u8 { return false }
     (rt_sanitize_flags() & CACHE_NOCACHE_ON) != 0u64
 }
 
@@ -1782,7 +1782,7 @@ priv fn buf_alloc_class_slow(k: u64, cap: u64, elem_size: u64, elem_align: u64, 
 @inline(always)
 @overflow(trap)
 priv fn buf_alloc_class_aligned(k: u64, cap: u64, elem_size: u64, elem_align: u64, site: u64, flags: u64) -> u64 {
-    if std.os.target_os() == 3u8 { return buf_alloc_checked_aligned(cap, elem_size, elem_align, site) }
+    if std.os.target_os() >= 3u8 { return buf_alloc_checked_aligned(cap, elem_size, elem_align, site) }
     if k >= BUF_CACHE_CLASSES || (flags & (CACHE_GUARD_ON | CACHE_PROF_SITES_ON)) != 0u64 {
         buf_alloc_class_slow(k, cap, elem_size, elem_align, site, flags)
     } else {
@@ -1799,7 +1799,7 @@ priv fn buf_alloc_class_aligned(k: u64, cap: u64, elem_size: u64, elem_align: u6
 @inline
 @overflow(trap)
 priv fn buf_block_flags(total: u64, align: u64, flags: u64) -> u64 {
-    if std.os.target_os() == 3u8 { return block_fresh(total, align) }
+    if std.os.target_os() >= 3u8 { return block_fresh(total, align) }
     // The guarded heap keeps a block's exact byte count: rounding `bytes` up to a 32/64-byte class
     // would move the trailing guard page away from the last requested byte.
     if (flags & CACHE_GUARD_ON) != 0u64 { return block_fresh_guarded(total, align) }
@@ -1811,7 +1811,7 @@ priv fn buf_block_flags(total: u64, align: u64, flags: u64) -> u64 {
 /// else the host's.
 @overflow(trap)
 pub fn buf_block(total: u64, align: u64) -> u64 {
-    if std.os.target_os() == 3u8 { return block_fresh(total, align) }
+    if std.os.target_os() >= 3u8 { return block_fresh(total, align) }
     buf_block_flags(total, align, rt_sanitize_flags())
 }
 
@@ -1823,7 +1823,7 @@ pub fn buf_block(total: u64, align: u64) -> u64 {
 @overflow(wrap)
 pub fn buf_free_bytes(addr: u64, bytes: u64) {
     if addr == 0u64 { return () }
-    if std.os.target_os() == 3u8 { return rt_free(addr) }
+    if std.os.target_os() >= 3u8 { return rt_free(addr) }
     let raw: u64 = tls_get(TLS_FLAGS);
     if (raw & CACHE_ALLOC_FAST_MASK) != CACHE_SAN_INIT {
         buf_free_sanitized(addr, bytes, class_of(bytes))
@@ -1889,7 +1889,7 @@ pub fn buf_free_bytes(addr: u64, bytes: u64) {
 @cold
 @overflow(trap)
 priv fn buf_free_sanitized(addr: u64, bytes: u64, k: u64) {
-    if std.os.target_os() == 3u8 { rt_free(addr); return () }
+    if std.os.target_os() >= 3u8 { rt_free(addr); return () }
     // A guarded block is never cached or scrubbed, whatever this thread's flags say: the vault
     // checks it is live before any byte is touched, then `PROT_NONE`s it.
     if rt_guard_holds(addr) {
@@ -1947,7 +1947,7 @@ pub const BOX_FREE_CAP: u64 = 0x7FFF_424F_5800_0000u64;
 @cold
 @overflow(trap)
 priv fn box_release_16(addr: u64, scrub: bool) {
-    if std.os.target_os() == 3u8 { rt_free(addr); return () }
+    if std.os.target_os() >= 3u8 { rt_free(addr); return () }
     if rt_guard_holds(addr) { rt_guard_free(addr); return () }
     if slab_holds(addr) {
         slab_give(SLAB_CLASS_BOX16, addr, scrub)
@@ -1977,7 +1977,7 @@ priv fn box_cache_holds_16(head: u64, addr: u64, max_depth: u64) -> bool {
 @cold
 @overflow(trap)
 priv fn box_drain_and_push_16(addr: u64, head: u64, cur_depth: u64, table: u64, drain_n: u64, checked_cacheable: bool) {
-    if std.os.target_os() == 3u8 {
+    if std.os.target_os() >= 3u8 {
         box_release_16(addr, false)
         return ()
     }
@@ -2057,7 +2057,7 @@ priv fn box_give_16_mt(addr: u64, raw_flags: u64) {
 @cold
 @overflow(trap)
 priv fn box_free_16_sanitized(addr: u64) {
-    if std.os.target_os() == 3u8 { rt_free(addr); return () }
+    if std.os.target_os() >= 3u8 { rt_free(addr); return () }
     if rt_guard_holds(addr) {
         if std.os.target_os() < 2u8 && (rt_sanitize_flags() & CACHE_PROF_LIVE_ON) != 0u64 { rt_prof_live_free(addr) }
         rt_guard_free(addr)
@@ -2170,7 +2170,7 @@ priv fn box_alloc_16_refill(site: u64) -> u64 {
 @cold
 @overflow(trap)
 priv fn box_alloc_16_slow(site: u64) -> u64 {
-    if std.os.target_os() == 3u8 {
+    if std.os.target_os() >= 3u8 {
         buf_heap_charge(site)
         let raw: u64 = block_fresh(16u64, 16u64)
         if raw == 0u64 { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, site) }
@@ -2220,7 +2220,7 @@ priv fn box_alloc_16_slow(site: u64) -> u64 {
 @inline(always)
 @overflow(wrap)
 pub fn box_alloc_16(site: u64) -> u64 {
-    if std.os.target_os() == 3u8 { return box_alloc_16_slow(site) }
+    if std.os.target_os() >= 3u8 { return box_alloc_16_slow(site) }
     let base: u64 = rt_tls_addr<RtTls>()
     if !box_fast_flags_ok(rt_load_u64(base, TLS_FLAGS)) {
         return box_alloc_16_slow(site)
@@ -2242,7 +2242,7 @@ pub fn box_alloc_16(site: u64) -> u64 {
 pub fn box_free_16(addr: u64) {
     if addr == 0u64 { return () }
     if (addr & 15u64) != 0u64 { return buf_trap_double_free() }
-    if std.os.target_os() == 3u8 { return rt_free(addr) }
+    if std.os.target_os() >= 3u8 { return rt_free(addr) }
     let base: u64 = rt_tls_addr<RtTls>()
     let raw: u64 = rt_load_u64(base, TLS_FLAGS)
     if !box_fast_flags_ok(raw) {
@@ -2357,7 +2357,7 @@ priv fn box_drop_bin_tree_16_slow(root: u64, scratch: u64) {
 @overflow(wrap)
 pub fn box_drop_bin_tree_16(root: u64, scratch: u64) {
     if root < 16u64 { return () }
-    if std.os.target_os() == 3u8 || scratch == 0u64 {
+    if std.os.target_os() >= 3u8 || scratch == 0u64 {
         box_drop_bin_tree_16_slow(root, scratch)
         return ()
     }
@@ -2435,7 +2435,7 @@ pub fn box_drop_bin_tree_16(root: u64, scratch: u64) {
 @overflow(wrap)
 pub fn box_free_16_batch(buf_addr: u64, count: u64) {
     if count == 0u64 || buf_addr == 0u64 { return () }
-    if std.os.target_os() == 3u8 {
+    if std.os.target_os() >= 3u8 {
         let i: u64 = 0u64
         while i < count {
             let addr: u64 = rt_load_u64(buf_addr, i << 3u64)
@@ -2497,7 +2497,7 @@ pub fn box_alloc(bytes: u64, align: u64, site: u64) -> u64 {
     let eff_bytes: u64 = if bytes == 0u64 { 1u64 } else { bytes }
     let eff_align: u64 = if align <= 16u64 { 16u64 } else { align }
     if (eff_align & (eff_align - 1u64)) != 0u64 { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, site) }
-    if std.os.target_os() == 3u8 {
+    if std.os.target_os() >= 3u8 {
         buf_heap_charge(site)
         let raw: u64 = block_fresh(eff_bytes, eff_align)
         if raw == 0u64 { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, site) }
@@ -2555,7 +2555,7 @@ priv fn box_release_chain_16(start: u64, scrub: bool) {
 /// Flushes and frees any stashed 16-byte chains in `table` (`%BufCacheExt`), zeroing both words.
 @overflow(trap)
 priv fn box_flush_stash_16(table: u64, scrub: bool) {
-    if std.os.target_os() == 3u8 || table < 8u64 { return () }
+    if std.os.target_os() >= 3u8 || table < 8u64 { return () }
     let ring: u64 = rt_load_u64(table, BOX_STASH_PTR_AT)
     let len: u64 = rt_load_u64(table, BOX_STASH_LEN_AT)
     rt_store_u64(table, BOX_STASH_PTR_AT, 0u64)
@@ -2574,7 +2574,7 @@ priv fn box_flush_stash_16(table: u64, scrub: bool) {
 /// Flushes every block cached in [[TLS_BOX_HEAD_16]] and this thread's 16-byte chain magazine.
 @overflow(trap)
 priv fn box_flush_16(scrub: bool) {
-    if std.os.target_os() == 3 { return () }
+    if std.os.target_os() >= 3 { return () }
     let start: u64 = tls_get(TLS_BOX_HEAD_16)
     tls_set(TLS_BOX_DEPTH_16, 0u64)
     if start >= 16u64 {
@@ -2617,7 +2617,7 @@ priv fn buf_free_sized_rare_sentinel(addr: u64, cap: u64, elem_size: u64) {
 @overflow(trap)
 pub fn buf_free_sized(addr: u64, cap: u64, elem_size: u64) {
     if (addr & 7u64) != 0u64 { rt_trap(TRAP_DOUBLE_FREE, 0u64) }
-    if std.os.target_os() == 3u8 {
+    if std.os.target_os() >= 3u8 {
         if addr != 0u64 { rt_free(addr) }
         return ()
     }
@@ -2640,7 +2640,7 @@ pub fn buf_free_sized(addr: u64, cap: u64, elem_size: u64) {
 /// Under `scrub` each block is checked first, so a write after free still traps at a flush.
 @overflow(trap)
 priv fn buf_flush_class(k: u64, table: u64, scrub: bool) {
-    if std.os.target_os() == 3u8 { return () }
+    if std.os.target_os() >= 3u8 { return () }
     let start: u64 = cache_head(table, k);
     if start < 8u64 { return () }
     loop (cur: u64 = start) {
@@ -2669,7 +2669,7 @@ priv fn buf_cache_ext_unused(table: u64) -> bool {
 /// `@__blood_arena_foreign_exit`.
 @overflow(trap)
 pub fn buf_flush() {
-    if std.os.target_os() == 3u8 { return () }
+    if std.os.target_os() >= 3u8 { return () }
     if std.os.target_os() < 2u8 {
         if rt_prof_active() { rt_prof_flush_thread(true) } else { let _ = rt_prof_try_late_init(true) }
     }
@@ -2845,7 +2845,7 @@ pub fn buf_alloc_zeroed_buf_aligned(want: u64, elem_size: u64, elem_align: u64, 
         zero_bytes(fresh, total);
         return fresh
     }
-    if std.os.target_os() == 3u8 {
+    if std.os.target_os() >= 3u8 {
         let raw: u64 = if elem_align <= 16u64 {
             provide { std.rt.RtSys } { std.rt.RtSys.calloc(total, 1u64) }
         } else {
@@ -3019,7 +3019,7 @@ priv fn buf_grow_val_fast_a16(elem_size: u64, site: u64) -> (u64, u64) {
 /// which is copied and never written back.
 @overflow(wrap)
 pub fn buf_grow_val(data: u64, len: u64, cap: u64, elem_size: u64, site: u64) -> (u64, u64) {
-    if std.os.target_os() == 3u8
+    if std.os.target_os() >= 3u8
         || (data | (len >> 2u64)) != 0u64 || (elem_size & 31u64) == 0u64 || elem_size - 1u64 > 1023u64
         || (tls_get(TLS_FLAGS) & CACHE_ALLOC_FAST_MASK) != CACHE_SAN_INIT {
         return buf_grow_val_slow(data, len, cap, elem_size, item_align(elem_size), site)
@@ -3032,7 +3032,7 @@ pub fn buf_grow_val(data: u64, len: u64, cap: u64, elem_size: u64, site: u64) ->
 /// `malloc`'s 16-byte floor) share [[buf_grow_val_fast_a16]].
 @overflow(wrap)
 pub fn buf_grow_val_aligned(data: u64, len: u64, cap: u64, elem_size: u64, elem_align: u64, site: u64) -> (u64, u64) {
-    if std.os.target_os() == 3u8
+    if std.os.target_os() >= 3u8
         || (data | (len >> 2u64)) != 0u64 || elem_align > 16u64 || elem_size - 1u64 > 1023u64
         || (tls_get(TLS_FLAGS) & CACHE_ALLOC_FAST_MASK) != CACHE_SAN_INIT {
         return buf_grow_val_slow(data, len, cap, elem_size, elem_align, site)
@@ -3084,7 +3084,7 @@ priv const DARWIN_REALLOC_MAX_BYTES: u64 = 2_097_152
 @overflow(wrap)
 priv fn buf_reallocs_flags(data: u64, cap: u64, new_cap: u64, elem_size: u64, elem_align: u64, flags: u64) -> bool {
     if std.os.target_os() == 2u8 { return false }
-    if std.os.target_os() == 3u8 {
+    if std.os.target_os() >= 3u8 {
         return data != 0u64 && cap != 0u64 && (cap | new_cap | elem_size) < 4294967296u64 && elem_align <= 16u64
     }
     if data == 0u64 || cap == 0u64 || (cap | new_cap | elem_size) >= 4294967296u64
@@ -3192,7 +3192,7 @@ priv fn buf_resize_take_warm(data: u64, cap: u64, keep: u64, new_cap: u64, k: u6
 @overflow(trap)
 priv fn buf_resize_aligned(data: u64, cap: u64, keep: u64, new_cap: u64, k: u64, elem_size: u64, elem_align: u64, site: u64, flags: u64) -> u64 {
     if std.os.target_os() != 2u8 && buf_reallocs_flags(data, cap, new_cap, elem_size, elem_align, flags) {
-        if std.os.target_os() != 3u8
+        if std.os.target_os() < 3u8
             && k >= BUF_CACHE_CELL_CLASSES && k < BUF_CACHE_CLASSES
             && (flags & CACHE_PROF_SITES_ON) == 0u64 {
             let warm: u64 = buf_resize_take_warm(data, cap, keep, new_cap, k, elem_size, site);
@@ -3231,7 +3231,7 @@ priv fn buf_resize_realloc(data: u64, new_cap: u64, k: u64, elem_size: u64, site
     buf_heap_charge(site);
     let items_bytes: u64 = std.u64.wrapping_mul(new_cap, elem_size);
     let total: u64 = std.u64.wrapping_add(items_bytes, BUF_GUARD_BYTES);
-    let span: u64 = if std.os.target_os() != 3u8 && k < BUF_CACHE_CLASSES { alloc_size(k) } else { total };
+    let span: u64 = if std.os.target_os() < 3u8 && k < BUF_CACHE_CLASSES { alloc_size(k) } else { total };
     maybe_tune_glibc_mmap(span, flags);
     // Remove old `data` before `realloc` so a concurrent thread reusing the freed block cannot race.
     if std.os.target_os() < 2u8 && (flags & CACHE_PROF_LIVE_ON) != 0u64 { rt_prof_live_free(data) }
@@ -3340,7 +3340,7 @@ priv fn buf_regrow_empty_fast(elem_size: u64, items_bytes: u64, wanted_len: u64,
 pub fn buf_regrow_u8_val(data: u64, old_len: u64, old_cap: u64, used_or_elem: u64, target: u64, flag: bool, site: u64) -> (u64, u64, u64) ensures { r => r.0 != 0u64 && r.2 >= target } {
     let mode: RegrowMode = regrow_mode(used_or_elem, flag);
     let elem_size: u64 = match mode { RegrowMode.Bytes { used: _ } => 1u64, RegrowMode.Items { elem } => elem };
-    if std.os.target_os() == 3u8 {
+    if std.os.target_os() >= 3u8 {
         return buf_regrow_u8_val_slow(data, old_len, old_cap, used_or_elem, target, flag, item_align(elem_size), site)
     }
     // `target - 1` wraps on 0 to hit the slow path and bounds `target * elem_size <= 4104 * 4103`.
@@ -3362,7 +3362,7 @@ pub fn buf_regrow_u8_val_aligned(data: u64, old_len: u64, old_cap: u64, used_or_
     let mode: RegrowMode = regrow_mode(used_or_elem, flag);
     let elem_size: u64 = match mode { RegrowMode.Bytes { used: _ } => 1u64, RegrowMode.Items { elem } => elem };
     // `target - 1` and `elem_size - 1` wrap on 0 to skip ZSTs and zero targets on the fast path.
-    if std.os.target_os() != 3u8 && elem_align <= 16u64 && data == 0u64
+    if std.os.target_os() < 3u8 && elem_align <= 16u64 && data == 0u64
         && ((target - 1u64) | (elem_size - 1u64)) < BUF_CACHE_CLASS_MAX {
         let items_bytes: u64 = target * elem_size;
         if items_bytes <= BUF_CACHE_CLASS_MAX - BUF_GUARD_BYTES

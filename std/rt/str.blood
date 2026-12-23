@@ -2,7 +2,7 @@
 /// Static literals and legacy borrowed slices carry `cap == 0`. New borrowed slices carry
 /// `STR_CAP_BORROWED`: neither is freed or mutated in place, but only the latter clones deeply.
 /// Owned heap strings carry signed `cap > 0` with `data == alloc_base` always.
-/// On freestanding `wasm32` (`std.os.target_os() == 3u8`) a block is one host allocation, taken and
+/// On Wasm and bare metal (`std.os.target_os() >= 3u8`) a block is one allocation, taken and
 /// returned through `rt_alloc`/`rt_free`: no thread cache, slab, scrub or environment read is
 /// reachable from a `str` there.
 namespace std.rt;
@@ -18,7 +18,7 @@ pub const SSO_CEIL: u64 = 0xA000_0000_0000_0000u64;
 @inline(always)
 @overflow(wrap)
 priv fn str_plain_cache() -> bool {
-    if std.os.target_os() == 3u8 { false }
+    if std.os.target_os() >= 3u8 { false }
     else { (tls_get(TLS_FLAGS) & CACHE_ALLOC_FAST_MASK) == CACHE_SAN_INIT }
 }
 
@@ -27,7 +27,7 @@ priv fn str_plain_cache() -> bool {
 @inline(always)
 @overflow(wrap)
 priv fn str_plain_free() -> bool {
-    if std.os.target_os() == 3u8 { false }
+    if std.os.target_os() >= 3u8 { false }
     else {
         (tls_get(TLS_FLAGS) & 0xFFFF_FFFFu64) == CACHE_SAN_INIT
             && std.rt.atomic_load_at<u32>(root_at(ROOT_SAN_ONCE), std.sync.Ordering.Acquire) == CACHE_SAN_INIT.to_u32()
@@ -107,7 +107,7 @@ priv fn str_wasm_alloc(n: u64, site: u64) -> (u64, u64) {
 @inline(always)
 @overflow(wrap)
 priv fn str_alloc(n: u64, site: u64) -> (u64, u64) {
-    if std.os.target_os() == 3u8 { return str_wasm_alloc(n, site) }
+    if std.os.target_os() >= 3u8 { return str_wasm_alloc(n, site) }
     if n <= BUF_CACHE_CLASS_MAX - BUF_GUARD_BYTES
         && (tls_get(TLS_FLAGS) & CACHE_ALLOC_FAST_MASK) == CACHE_SAN_INIT {
         if n <= 24u64 {
@@ -219,7 +219,7 @@ priv fn str_free_link(data: u64, head: u64, limit: u64) -> bool {
 pub fn str_free_val(data: u64, cap: u64) {
     if cap.to_i64() <= 0i64 || data == 0u64 { return }
     if (data & 7u64) != 0u64 { rt_trap(TRAP_DOUBLE_FREE, 0u64) }
-    if std.os.target_os() == 3u8 { rt_free(data); return }
+    if std.os.target_os() >= 3u8 { rt_free(data); return }
     if cap <= 24u64 {
         if str_plain_free() && str_free_link(data, tls_get(TLS_BUF_HEAD_0), buf_cache_depth(0u64)) { tls_set(TLS_BUF_HEAD_0, data); return }
     } else if cap <= 56u64 {
@@ -246,7 +246,7 @@ pub fn str_free_val(data: u64, cap: u64) {
 @overflow(wrap)
 priv fn str_free_slow(data: u64, cap: u64) {
     if (data & 7u64) != 0u64 { rt_trap(TRAP_DOUBLE_FREE, 0u64) }
-    if std.os.target_os() == 3u8 { rt_free(data); return }
+    if std.os.target_os() >= 3u8 { rt_free(data); return }
     if cap <= 56u64 && str_plain_cache() { cache_give(if cap <= 24u64 { 0u64 } else { 1u64 }, data, false) }
     else { buf_free_bytes(data, std.u64.wrapping_add(cap, BUF_GUARD_BYTES)) }
 }
@@ -524,7 +524,7 @@ priv fn str_push_grow(p: u64, len: u64, cap: u64, q: u64, n: u64, site: u64) -> 
     }
     if p != 0 && cap.to_i64() > 0 {
         if (p & 7) != 0 { rt_trap(TRAP_DOUBLE_FREE, 0) }
-        if std.os.target_os() == 3 {
+        if std.os.target_os() >= 3 {
             rt_free(p)
         } else {
             buf_free_bytes(p, std.u64.wrapping_add(cap, BUF_GUARD_BYTES))
@@ -594,7 +594,7 @@ priv fn str_with_capacity_slow(cap: u64, site: u64) -> str {
 @overflow(wrap)
 pub fn str_with_capacity(cap: u64, site: u64) -> str {
     if cap == 0u64 { return rt_str_from_parts(0u64, 0u64, 0u64) }
-    if std.os.target_os() == 3u8 { return str_with_capacity_slow(cap, site) }
+    if std.os.target_os() >= 3u8 { return str_with_capacity_slow(cap, site) }
     if cap <= BUF_CACHE_CLASS_MAX - BUF_GUARD_BYTES
         && (tls_get(TLS_FLAGS) & CACHE_ALLOC_FAST_MASK) == CACHE_SAN_INIT {
         if cap <= 24u64 {

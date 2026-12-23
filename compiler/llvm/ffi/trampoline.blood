@@ -851,7 +851,7 @@ pub fn cb_cont_clear_ir(mode: RtMode, target: LlvmTarget, pfx: str) -> str {
 /// unlink `%cb_csnode` with the sentinel below it.
 priv fn push_cb_cont_node(mut body: str, mut t: Tramp, mut traps: TrapSiteTable, rt_mode: RtMode) fails { BodyGap } {
     let target = t.target
-    if target_is_wasm(target) { return }
+    if target_is_wasm(target) || target_is_freestanding(target) { return }
     push_export_mask_decls(mut traps, rt_mode, target, true)
     tramp_alloca(mut t, "%cb_csnode", "{ [4 x ptr], i64 }", 4u64 * ptr_bytes(target_ptr_width(target)) + 8u64, 8u64)?
     body.push(export_cont_node_push_ir("cb_", "%cb_csnode", rt_mode, target, "%cb_csave"))

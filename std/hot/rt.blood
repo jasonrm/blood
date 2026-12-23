@@ -138,7 +138,7 @@ priv fn hot_ensure_table() -> u64 {
                             WIN_PAGE_READWRITE,
                         )
                     })
-                } else if std.os.target_os() == 3u8 {
+                } else if std.os.target_os() >= 3u8 {
                     0u64
                 } else {
                     provide { std.rt.RtSys } {

@@ -77,8 +77,8 @@ priv fn ca_def(shapes: Vec<CaShape>, name: str) -> u32 {
 priv fn ca_class(m: BirModule, abi: CAbi, def: u32, ptr: PtrWidth) -> str {
     let memo: EmitMemo = emit_memo_at(m, ptr)
     try {
-        let a = c_aggregate_abi_with(m, mut memo, abi, def, AapcsHfa.Allow, AapcsAlign.Declared)?
-        let pass = match a.pass { CPass.Hfa => "hfa", CPass.Word => "word", CPass.Pair => "pair", CPass.Wide => "wide", CPass.Eightbytes => "eightbytes", CPass.Scalar => "scalar", CPass.Memory => "memory", CPass.ByVal => "byval", CPass.ZeroSized => "zero" }
+        let a = c_aggregate_abi_pos(m, mut memo, abi, def, AapcsHfa.Allow, AapcsAlign.Declared, CPos.Param)?
+        let pass = match a.pass { CPass.Hfa => "hfa", CPass.Word => "word", CPass.Pair => "pair", CPass.Wide => "wide", CPass.Eightbytes => "eightbytes", CPass.Scalar => "scalar", CPass.Coerced => "coerced", CPass.Memory => "memory", CPass.ByVal => "byval", CPass.ZeroSized => "zero" }
         "$pass ${a.ty} | ${a.ret} | ${a.arg}"
     } catch { BodyGap { reason } => reason }
 }
@@ -131,7 +131,7 @@ test "SysV64 passes one or two eightbytes as wide as their leaves fill them and 
     assert ca_class(m, CAbi.SysV64, ca_def(shapes, "AlignF"), PtrWidth.B64) == "eightbytes float | float | float"
     assert ca_class(m, CAbi.SysV64, ca_def(shapes, "Hva2"), PtrWidth.B64) == "byval ptr | ptr | ptr byval(${struct_type_name_in(m, memo, ca_def(shapes, "Hva2"))}) align 16"
     let wide_memo = emit_memo(m)
-    let wide = c_aggregate_abi_with(m, mut wide_memo, CAbi.SysV64, ca_def(shapes, "S16"), AapcsHfa.Allow, AapcsAlign.Declared)?
+    let wide = c_aggregate_abi_pos(m, mut wide_memo, CAbi.SysV64, ca_def(shapes, "S16"), AapcsHfa.Allow, AapcsAlign.Declared, CPos.Param)?
     assert wide.size == 16 && wide.regs == 16
 }
 
@@ -191,7 +191,7 @@ test "a record is refused when the memo it is classified with was laid out at an
     let m = ca_module()
     let shapes = ca_shapes(mut m)
     let narrow = emit_memo_at(m, PtrWidth.B32)
-    let said = try { c_aggregate_abi_with(m, mut narrow, CAbi.Aapcs64, ca_def(shapes, "S8"), AapcsHfa.Allow, AapcsAlign.Declared)?; "" } catch { BodyGap { reason } => reason }
+    let said = try { c_aggregate_abi_pos(m, mut narrow, CAbi.Aapcs64, ca_def(shapes, "S8"), AapcsHfa.Allow, AapcsAlign.Declared, CPos.Param)?; "" } catch { BodyGap { reason } => reason }
     assert said == "C record of 8 bytes classified under Aapcs64 with a memo laid out at 4-byte pointers"
     let memo = emit_memo(m)
     assert ptr_bytes(PtrWidth.B32) == 4 && narrow.abi.ptr == PtrWidth.B32 && memo.abi.ptr == PtrWidth.B64
@@ -410,7 +410,7 @@ priv fn ca_boundary(m: BirModule, abi: CAbi, shapes: Vec<CaShape>) -> str fails 
     let out: str = ""
     for s in shapes {
         let memo: EmitMemo = emit_memo_at(m, c_abi_ptr(abi))
-        let a = c_aggregate_abi_with(m, mut memo, abi, s.def, AapcsHfa.Allow, AapcsAlign.Declared)?
+        let a = c_aggregate_abi_pos(m, mut memo, abi, s.def, AapcsHfa.Allow, AapcsAlign.Declared, CPos.Param)?
         let ret: str = if c_in_memory(a) { "mem" } else { "reg" }
         let arg: str = if a.pass is CPass.ByVal { "byval" } else if c_in_memory(a) { "ptr" } else { "reg" }
         out.push("${s.name} $ret $arg\n")
@@ -1289,13 +1289,13 @@ test "SysV64 SSEUP vector unions, union IR representative and half-pair widening
     // Register accounting: UV takes 1 XMM (fits after 7 doubles, spills after 8); UV_int takes 1 GPR + 1 XMM;
     // UV_f4a and SU take 2 XMM (matching Clang's pre-pair register count for SU).
     let memo = emit_memo_at(m, PtrWidth.B64)
-    let uv_a = c_aggregate_abi_with(m, mut memo, CAbi.SysV64, uv, AapcsHfa.Allow, AapcsAlign.Declared)?
+    let uv_a = c_aggregate_abi_pos(m, mut memo, CAbi.SysV64, uv, AapcsHfa.Allow, AapcsAlign.Declared, CPos.Param)?
     assert uv_a.gprs == 0 && uv_a.sses == 1 && uv_a.sse_mask == 1 && uv_a.regs == 16
-    let uvi_a = c_aggregate_abi_with(m, mut memo, CAbi.SysV64, uv_int, AapcsHfa.Allow, AapcsAlign.Declared)?
+    let uvi_a = c_aggregate_abi_pos(m, mut memo, CAbi.SysV64, uv_int, AapcsHfa.Allow, AapcsAlign.Declared, CPos.Param)?
     assert uvi_a.gprs == 1 && uvi_a.sses == 1 && uvi_a.sse_mask == 2
-    let uva_a = c_aggregate_abi_with(m, mut memo, CAbi.SysV64, uv_f4a, AapcsHfa.Allow, AapcsAlign.Declared)?
+    let uva_a = c_aggregate_abi_pos(m, mut memo, CAbi.SysV64, uv_f4a, AapcsHfa.Allow, AapcsAlign.Declared, CPos.Param)?
     assert uva_a.gprs == 0 && uva_a.sses == 2 && uva_a.sse_mask == 3
-    let su_a = c_aggregate_abi_with(m, mut memo, CAbi.SysV64, su, AapcsHfa.Allow, AapcsAlign.Declared)?
+    let su_a = c_aggregate_abi_pos(m, mut memo, CAbi.SysV64, su, AapcsHfa.Allow, AapcsAlign.Declared, CPos.Param)?
     assert su_a.gprs == 0 && su_a.sses == 2 && su_a.sse_mask == 3
     let sa7 = c_slots_abi(m, mut memo, LlvmTarget.X86_64Linux, Option<u32>.None, 0, [CSlot.Sse, CSlot.Sse, CSlot.Sse, CSlot.Sse, CSlot.Sse, CSlot.Sse, CSlot.Sse, CSlot.Rec { def: uv }])?
     assert c_param_agg(sa7, 7)?.pass is CPass.Eightbytes

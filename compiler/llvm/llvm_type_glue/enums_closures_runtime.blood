@@ -30,11 +30,12 @@ priv fn clone_stack_max_cap(pal: u64) -> u64 {
 /// while [[write_cell_runtime]] emits the reverse. Freestanding Wasm additionally declares
 /// `@__blood_clone_heap_free` itself.
 priv fn push_clone_stack_globals(mut out: str, tls: str, pal: u64, inline_before_cloning: bool) {
-    out.push("@__blood_clone_head = private ${tls} global ptr null, align ${pal}\n")
-    out.push("@__blood_clone_len = private ${tls} global i64 0, align 8\n")
-    out.push("@__blood_clone_cap = private ${tls} global i64 0, align 8\n")
-    let inline_decl = "@__blood_clone_inline = private ${tls} global [${CELL_DROP_INLINE_CAP} x { ptr, ptr }] zeroinitializer, align ${pal}\n"
-    let cloning_decl = "@__blood_cloning = private ${tls} global i1 false, align 1\n"
+    let tls_pfx = if tls == "" { "" } else { "${tls} " }
+    out.push("@__blood_clone_head = private ${tls_pfx}global ptr null, align ${pal}\n")
+    out.push("@__blood_clone_len = private ${tls_pfx}global i64 0, align 8\n")
+    out.push("@__blood_clone_cap = private ${tls_pfx}global i64 0, align 8\n")
+    let inline_decl = "@__blood_clone_inline = private ${tls_pfx}global [${CELL_DROP_INLINE_CAP} x { ptr, ptr }] zeroinitializer, align ${pal}\n"
+    let cloning_decl = "@__blood_cloning = private ${tls_pfx}global i1 false, align 1\n"
     let (first, second): (str, str) = if inline_before_cloning { (inline_decl, cloning_decl) } else { (cloning_decl, inline_decl) }
     out.push(first)
     out.push(second)
@@ -820,19 +821,19 @@ priv fn dead_slot_store_ir(slot: str, pal: u64, rec: DeadRecVal) -> str {
 /// Keeps the fast recursive push (draining, inline buffer, `len < CELL_DROP_INLINE_CAP`) leaf-only with zero stack
 /// frame and zero callee-saved spills; spilled/growing pushes and the outermost drain loop
 /// tail-call out-of-line `fastcc` helpers.
-priv fn dead_schedule_fast_ir(pal: u64, rec: DeadRecVal) -> str {
+priv fn dead_schedule_fast_ir(pal: u64, rec: DeadRecVal, target: LlvmTarget = LlvmTarget.X86_64Linux) -> str {
     let store_entry = dead_slot_store_ir("%slotp", pal, rec)
-    "  %tls_draining = call ptr @llvm.threadlocal.address.p0(ptr @__blood_draining)\n  %busy = load i1, ptr %tls_draining, align 1\n  br i1 %busy, label %enqueue, label %start_drain\nenqueue:\n  %tls_len = call ptr @llvm.threadlocal.address.p0(ptr @__blood_dead_len)\n  %tls_cap = call ptr @llvm.threadlocal.address.p0(ptr @__blood_dead_cap)\n  %dlen = load i64, ptr %tls_len, align 8\n  %dcap = load i64, ptr %tls_cap, align 8\n  %hi = lshr i64 %dlen, ${CELL_DROP_INLINE_SHIFT}\n  %slow_bits = or i64 %hi, %dcap\n  %is_slow = icmp ne i64 %slow_bits, 0\n  br i1 %is_slow, label %push_slow, label %push_inl\npush_inl:\n  %tls_inline = call ptr @llvm.threadlocal.address.p0(ptr @__blood_dead_inline)\n  %slotp = getelementptr inbounds { ptr, i64, i64, ptr }, ptr %tls_inline, i64 %dlen\n${store_entry}  %len1 = add nuw nsw i64 %dlen, 1\n  store i64 %len1, ptr %tls_len, align 8\n  ret void\npush_slow:\n  tail call fastcc void @__blood_dead_push_slow(ptr ${rec.ptr_ir}, i64 ${rec.len_ir}, i64 ${rec.cap_ir}, ptr %dispose) cold\n  ret void\nstart_drain:\n  tail call fastcc void @__blood_dead_drain(ptr ${rec.ptr_ir}, i64 ${rec.len_ir}, i64 ${rec.cap_ir}, ptr %dispose)\n  ret void\n"
+    "${tls_addr_ir("%tls_draining", "@__blood_draining", target)}  %busy = load i1, ptr %tls_draining, align 1\n  br i1 %busy, label %enqueue, label %start_drain\nenqueue:\n${tls_addr_ir("%tls_len", "@__blood_dead_len", target)}${tls_addr_ir("%tls_cap", "@__blood_dead_cap", target)}  %dlen = load i64, ptr %tls_len, align 8\n  %dcap = load i64, ptr %tls_cap, align 8\n  %hi = lshr i64 %dlen, ${CELL_DROP_INLINE_SHIFT}\n  %slow_bits = or i64 %hi, %dcap\n  %is_slow = icmp ne i64 %slow_bits, 0\n  br i1 %is_slow, label %push_slow, label %push_inl\npush_inl:\n${tls_addr_ir("%tls_inline", "@__blood_dead_inline", target)}  %slotp = getelementptr inbounds { ptr, i64, i64, ptr }, ptr %tls_inline, i64 %dlen\n${store_entry}  %len1 = add nuw nsw i64 %dlen, 1\n  store i64 %len1, ptr %tls_len, align 8\n  ret void\npush_slow:\n  tail call fastcc void @__blood_dead_push_slow(ptr ${rec.ptr_ir}, i64 ${rec.len_ir}, i64 ${rec.cap_ir}, ptr %dispose) cold\n  ret void\nstart_drain:\n  tail call fastcc void @__blood_dead_drain(ptr ${rec.ptr_ir}, i64 ${rec.len_ir}, i64 ${rec.cap_ir}, ptr %dispose)\n  ret void\n"
 }
 
 /// Shared `ok:` accounting epilogue for `@__blood_cell_alloc` (Windows, Unix, and Wasm32).
 /// Adds the clamped `%sz` (never raw `%size`) to `@__blood_heap_bytes` so 0-byte cells charge
 /// the 1 byte actually allocated, matching `wire_alloc_cell` and `std.rt.cell_alloc_native`.
-priv fn cell_alloc_ok_insts() -> Vec<str> {
+priv fn cell_alloc_ok_insts(target: LlvmTarget = LlvmTarget.X86_64Linux) -> Vec<str> {
     [
         "%next = add i64 %count, 1",
         "store i64 %next, ptr %tls_allocs, align 8",
-        "%tls_bytes = call ptr @llvm.threadlocal.address.p0(ptr @__blood_heap_bytes)",
+        tls_addr_inst("%tls_bytes", "@__blood_heap_bytes", target),
         "%cur_b = load i64, ptr %tls_bytes, align 8",
         "%next_b = add i64 %cur_b, %sz",
         "store i64 %next_b, ptr %tls_bytes, align 8",
@@ -840,9 +841,9 @@ priv fn cell_alloc_ok_insts() -> Vec<str> {
     ]
 }
 
-priv fn push_cell_alloc_ok(mut out: str) {
+priv fn push_cell_alloc_ok(mut out: str, target: LlvmTarget = LlvmTarget.X86_64Linux) {
     out.push("ok:\n")
-    for inst in cell_alloc_ok_insts() {
+    for inst in cell_alloc_ok_insts(target) {
         out.push("  ")
         out.push(inst)
         out.push("\n")
@@ -853,6 +854,7 @@ priv fn push_cell_alloc_ok(mut out: str) {
 pub fn write_cell_runtime(mut out: str, link: str, mode: RtMode, target: LlvmTarget, pal: u64) {
     let windows = target_is_windows(target)
     let tls = rt_tls_model(mode, target)
+    let tls_pfx = if tls == "" { "" } else { "${tls} " }
     let zero_dead: str = if pal == 4 { "  store i64 0, ptr %dead, align 8\n" } else { "" }
     out.push("; Per-thread growable side stack of { ptr, len, cap, dispose } (32 B/entry). An entry\n")
     out.push("; holds the object and its length and capacity by value, so a deferred drop reads its own\n")
@@ -862,11 +864,11 @@ pub fn write_cell_runtime(mut out: str, link: str, mode: RtMode, target: LlvmTar
     // Keep the four metadata words adjacent so head, len, cap, draining, and inline[0] share one
     // 64-byte cache line instead of placing draining past the 2 KiB inline stack.
     // Keep align 8 on the definition until RT_SIGS lowers pointer-global alignments to pal.
-    out.push("@__blood_dead_head = ${link}${tls} global ptr null, align 8\n")
-    out.push("@__blood_dead_len = private ${tls} global i64 0, align 8\n")
-    out.push("@__blood_dead_cap = private ${tls} global i64 0, align 8\n")
-    out.push("@__blood_draining = ${link}${tls} global i1 false, align 1\n")
-    out.push("@__blood_dead_inline = private ${tls} global [${CELL_DROP_INLINE_CAP} x { ptr, i64, i64, ptr }] zeroinitializer, align 8\n")
+    out.push("@__blood_dead_head = ${link}${tls_pfx}global ptr null, align 8\n")
+    out.push("@__blood_dead_len = private ${tls_pfx}global i64 0, align 8\n")
+    out.push("@__blood_dead_cap = private ${tls_pfx}global i64 0, align 8\n")
+    out.push("@__blood_draining = ${link}${tls_pfx}global i1 false, align 1\n")
+    out.push("@__blood_dead_inline = private ${tls_pfx}global [${CELL_DROP_INLINE_CAP} x { ptr, i64, i64, ptr }] zeroinitializer, align 8\n")
     // Cold grow/OOM helper: kept out of line so its malloc/copy loop never forces callee-saved
     // spills or AVX vzeroupper transitions onto the hot inline push or drain loop.
     out.push("define private fastcc ptr @__blood_dead_grow(i64 %dlen, i64 %dcap, ptr %cur) cold noinline #0 {\n")
@@ -889,18 +891,20 @@ pub fn write_cell_runtime(mut out: str, link: str, mode: RtMode, target: LlvmTar
     out.push("  store { ptr, i64, i64, ptr } %cv, ptr %dp, align 8\n  %ci1 = add nuw i64 %ci, 1\n  br label %copy_loop\n")
     out.push("copy_done:\n  br i1 %use_inline, label %grow_store, label %free_old\nfree_old:\n")
     out.push("  call void @free(ptr %cur)\n  br label %grow_store\ngrow_store:\n")
-    out.push("  %tls_head = call ptr @llvm.threadlocal.address.p0(ptr @__blood_dead_head)\n")
-    out.push("  %tls_cap = call ptr @llvm.threadlocal.address.p0(ptr @__blood_dead_cap)\n")
+    out.push(tls_addr_ir("%tls_head", "@__blood_dead_head", target))
+    out.push(tls_addr_ir("%tls_cap", "@__blood_dead_cap", target))
     out.push("  store ptr %fresh, ptr %tls_head, align $pal\n  store i64 %new_cap, ptr %tls_cap, align 8\n")
     out.push("  ret ptr %fresh\n}\n")
     // Cold push helper for the already-spilled heap stack (dcap != 0) or first spill (dlen >= CELL_DROP_INLINE_CAP).
     out.push("define private fastcc void @__blood_dead_push_slow(ptr %recp, i64 %recl, i64 %recc, ptr %dispose) cold noinline #0 {\n")
-    out.push("entry:\n  %tls_head = call ptr @llvm.threadlocal.address.p0(ptr @__blood_dead_head)\n")
-    out.push("  %tls_len = call ptr @llvm.threadlocal.address.p0(ptr @__blood_dead_len)\n")
-    out.push("  %tls_cap = call ptr @llvm.threadlocal.address.p0(ptr @__blood_dead_cap)\n")
+    out.push("entry:\n")
+    out.push(tls_addr_ir("%tls_head", "@__blood_dead_head", target))
+    out.push(tls_addr_ir("%tls_len", "@__blood_dead_len", target))
+    out.push(tls_addr_ir("%tls_cap", "@__blood_dead_cap", target))
     out.push("  %heap = load ptr, ptr %tls_head, align $pal\n  %dlen = load i64, ptr %tls_len, align 8\n  %dcap = load i64, ptr %tls_cap, align 8\n")
     out.push("  %use_inline = icmp eq i64 %dcap, 0\n  br i1 %use_inline, label %grow_inl, label %chk_heap\n")
-    out.push("grow_inl:\n  %tls_inline = call ptr @llvm.threadlocal.address.p0(ptr @__blood_dead_inline)\n")
+    out.push("grow_inl:\n")
+    out.push(tls_addr_ir("%tls_inline", "@__blood_dead_inline", target))
     out.push("  %g_inl = call fastcc ptr @__blood_dead_grow(i64 %dlen, i64 0, ptr %tls_inline) cold\n  br label %store\n")
     out.push("chk_heap:\n  %full = icmp uge i64 %dlen, %dcap\n  br i1 %full, label %grow_heap, label %store\n")
     out.push("grow_heap:\n  %g_heap = call fastcc ptr @__blood_dead_grow(i64 %dlen, i64 %dcap, ptr %heap) cold\n  br label %store\n")
@@ -910,8 +914,8 @@ pub fn write_cell_runtime(mut out: str, link: str, mode: RtMode, target: LlvmTar
     out.push("  %len1 = add nuw nsw i64 %dlen, 1\n  store i64 %len1, ptr %tls_len, align 8\n  ret void\n}\n")
     out.push("define private fastcc void @__blood_dead_free_heap(ptr nonnull %f_heap) cold noinline #0 {\n")
     out.push("entry:\n  call void @free(ptr %f_heap)\n")
-    out.push("  %tls_head = call ptr @llvm.threadlocal.address.p0(ptr @__blood_dead_head)\n")
-    out.push("  %tls_cap = call ptr @llvm.threadlocal.address.p0(ptr @__blood_dead_cap)\n")
+    out.push(tls_addr_ir("%tls_head", "@__blood_dead_head", target))
+    out.push(tls_addr_ir("%tls_cap", "@__blood_dead_cap", target))
     out.push("  store ptr null, ptr %tls_head, align $pal\n  store i64 0, ptr %tls_cap, align 8\n  ret void\n}\n")
     // Iterative drain loop: disposes the root record directly without pushing and re-popping it,
     // keeps the TLS slot addresses in registers across iterations, and selects inline vs heap from
@@ -919,10 +923,10 @@ pub fn write_cell_runtime(mut out: str, link: str, mode: RtMode, target: LlvmTar
     // call so re-entrant pushes and @export trap unwinds always observe the exact queue depth.
     out.push("define private fastcc void @__blood_dead_drain(ptr %recp, i64 %recl, i64 %recc, ptr %dispose) noinline #0 {\n")
     out.push("entry:\n  %dead = alloca { ptr, i64, i64 }, align 8\n")
-    out.push("  %tls_draining = call ptr @llvm.threadlocal.address.p0(ptr @__blood_draining)\n")
-    out.push("  %tls_len = call ptr @llvm.threadlocal.address.p0(ptr @__blood_dead_len)\n")
-    out.push("  %tls_head = call ptr @llvm.threadlocal.address.p0(ptr @__blood_dead_head)\n")
-    out.push("  %tls_inline = call ptr @llvm.threadlocal.address.p0(ptr @__blood_dead_inline)\n")
+    out.push(tls_addr_ir("%tls_draining", "@__blood_draining", target))
+    out.push(tls_addr_ir("%tls_len", "@__blood_dead_len", target))
+    out.push(tls_addr_ir("%tls_head", "@__blood_dead_head", target))
+    out.push(tls_addr_ir("%tls_inline", "@__blood_dead_inline", target))
     out.push("  store i1 true, ptr %tls_draining, align 1\n")
     out.push("${zero_dead}  store ptr %recp, ptr %dead, align 8\n")
     out.push("  %d1 = getelementptr inbounds { ptr, i64, i64 }, ptr %dead, i64 0, i32 1\n  store i64 %recl, ptr %d1, align 8\n")
@@ -942,7 +946,7 @@ pub fn write_cell_runtime(mut out: str, link: str, mode: RtMode, target: LlvmTar
     out.push("  store i1 false, ptr %tls_draining, align 1\n  ret void\n}\n")
     out.push("define ${link}void @__blood_schedule_drop(ptr nonnull %hdr, ptr nonnull %dispose) noinline #0 {\n")
     out.push("entry:\n  %rec = load { ptr, i64, i64 }, ptr %hdr, align 8\n  %recp = extractvalue { ptr, i64, i64 } %rec, 0\n  %recl = extractvalue { ptr, i64, i64 } %rec, 1\n  %recc = extractvalue { ptr, i64, i64 } %rec, 2\n")
-    out.push(dead_schedule_fast_ir(pal, DeadRecVal { ptr_ir: "%recp", len_ir: "%recl", cap_ir: "%recc" }))
+    out.push(dead_schedule_fast_ir(pal, DeadRecVal { ptr_ir: "%recp", len_ir: "%recl", cap_ir: "%recc" }, target))
     out.push("}\n")
     // On Windows every cell allocates through `_aligned_malloc(max(size, 1), max(align, 16))` and
     // frees through `@__blood_cell_free` -> `_aligned_free`, keeping provenance uniform across all
@@ -951,8 +955,8 @@ pub fn write_cell_runtime(mut out: str, link: str, mode: RtMode, target: LlvmTar
     if windows {
         ensure_rt_decl(mut out, "@_aligned_malloc", "declare noalias ptr @_aligned_malloc(i64, i64) nounwind")
         ensure_rt_decl(mut out, "@_aligned_free", "declare void @_aligned_free(ptr) nounwind")
-        out.push("define ${link}noalias nonnull ptr @__blood_cell_alloc(i64 %size, i64 %align, ptr %site) #0 {\nentry:\n  %site_z = icmp eq ptr %site, null\n  %eff_site = select i1 %site_z, ptr @.rt_site, ptr %site\n  %tls_allocs = call ptr @llvm.threadlocal.address.p0(ptr @__blood_heap_allocs)\n  %tls_deadline = call ptr @llvm.threadlocal.address.p0(ptr @__blood_heap_deadline)\n  %count = load i64, ptr %tls_allocs, align 8\n  %limit = load i64, ptr %tls_deadline, align 8\n  %over = icmp uge i64 %count, %limit\n  br i1 %over, label %budget, label %alloc\nbudget:\n  call void @__blood_trap_heap_budget_exceeded(ptr %eff_site)\n  unreachable\nalloc:\n  %sz_z = icmp eq i64 %size, 0\n  %sz = select i1 %sz_z, i64 1, i64 %size\n  %al_gt = icmp ugt i64 %align, 16\n  %al = select i1 %al_gt, i64 %align, i64 16\n  %p = call ptr @_aligned_malloc(i64 %sz, i64 %al)\n  %null = icmp eq ptr %p, null\n  br i1 %null, label %fail, label %ok\nfail:\n  call void @__blood_trap_arena_out_of_memory(ptr %eff_site)\n  unreachable\n")
-        push_cell_alloc_ok(mut out)
+        out.push("define ${link}noalias nonnull ptr @__blood_cell_alloc(i64 %size, i64 %align, ptr %site) #0 {\nentry:\n  %site_z = icmp eq ptr %site, null\n  %eff_site = select i1 %site_z, ptr @.rt_site, ptr %site\n${tls_addr_ir("%tls_allocs", "@__blood_heap_allocs", target)}${tls_addr_ir("%tls_deadline", "@__blood_heap_deadline", target)}  %count = load i64, ptr %tls_allocs, align 8\n  %limit = load i64, ptr %tls_deadline, align 8\n  %over = icmp uge i64 %count, %limit\n  br i1 %over, label %budget, label %alloc\nbudget:\n  call void @__blood_trap_heap_budget_exceeded(ptr %eff_site)\n  unreachable\nalloc:\n  %sz_z = icmp eq i64 %size, 0\n  %sz = select i1 %sz_z, i64 1, i64 %size\n  %al_gt = icmp ugt i64 %align, 16\n  %al = select i1 %al_gt, i64 %align, i64 16\n  %p = call ptr @_aligned_malloc(i64 %sz, i64 %al)\n  %null = icmp eq ptr %p, null\n  br i1 %null, label %fail, label %ok\nfail:\n  call void @__blood_trap_arena_out_of_memory(ptr %eff_site)\n  unreachable\n")
+        push_cell_alloc_ok(mut out, target)
         out.push("define ${link}void @__blood_cell_free(ptr %p) #0 {\nentry:\n  call void @_aligned_free(ptr %p)\n  ret void\n}\n")
     } else {
         let plain_alloc: str = if pal == 4 {
@@ -960,8 +964,8 @@ pub fn write_cell_runtime(mut out: str, link: str, mode: RtMode, target: LlvmTar
         } else {
             "  %pm = call ptr @malloc(i64 %sz)\n"
         }
-        out.push("define ${link}noalias nonnull ptr @__blood_cell_alloc(i64 %size, i64 %align, ptr %site) #0 {\nentry:\n  %site_z = icmp eq ptr %site, null\n  %eff_site = select i1 %site_z, ptr @.rt_site, ptr %site\n  %wslot = alloca ptr, align $pal\n  %tls_allocs = call ptr @llvm.threadlocal.address.p0(ptr @__blood_heap_allocs)\n  %tls_deadline = call ptr @llvm.threadlocal.address.p0(ptr @__blood_heap_deadline)\n  %count = load i64, ptr %tls_allocs, align 8\n  %limit = load i64, ptr %tls_deadline, align 8\n  %over = icmp uge i64 %count, %limit\n  br i1 %over, label %budget, label %alloc\nbudget:\n  call void @__blood_trap_heap_budget_exceeded(ptr %eff_site)\n  unreachable\nalloc:\n  %sz_z = icmp eq i64 %size, 0\n  %sz = select i1 %sz_z, i64 1, i64 %size\n  %wide = icmp ugt i64 %align, 16\n  br i1 %wide, label %aligned, label %plain\nplain:\n${plain_alloc}  br label %got\naligned:\n${cell_alloc_aligned(pal)}  br label %got\ngot:\n  %p = phi ptr [ %pm, %plain ], [ %pa, %aligned ]\n  %null = icmp eq ptr %p, null\n  br i1 %null, label %fail, label %ok\nfail:\n  call void @__blood_trap_arena_out_of_memory(ptr %eff_site)\n  unreachable\n")
-        push_cell_alloc_ok(mut out)
+        out.push("define ${link}noalias nonnull ptr @__blood_cell_alloc(i64 %size, i64 %align, ptr %site) #0 {\nentry:\n  %site_z = icmp eq ptr %site, null\n  %eff_site = select i1 %site_z, ptr @.rt_site, ptr %site\n  %wslot = alloca ptr, align $pal\n${tls_addr_ir("%tls_allocs", "@__blood_heap_allocs", target)}${tls_addr_ir("%tls_deadline", "@__blood_heap_deadline", target)}  %count = load i64, ptr %tls_allocs, align 8\n  %limit = load i64, ptr %tls_deadline, align 8\n  %over = icmp uge i64 %count, %limit\n  br i1 %over, label %budget, label %alloc\nbudget:\n  call void @__blood_trap_heap_budget_exceeded(ptr %eff_site)\n  unreachable\nalloc:\n  %sz_z = icmp eq i64 %size, 0\n  %sz = select i1 %sz_z, i64 1, i64 %size\n  %wide = icmp ugt i64 %align, 16\n  br i1 %wide, label %aligned, label %plain\nplain:\n${plain_alloc}  br label %got\naligned:\n${cell_alloc_aligned(pal)}  br label %got\ngot:\n  %p = phi ptr [ %pm, %plain ], [ %pa, %aligned ]\n  %null = icmp eq ptr %p, null\n  br i1 %null, label %fail, label %ok\nfail:\n  call void @__blood_trap_arena_out_of_memory(ptr %eff_site)\n  unreachable\n")
+        push_cell_alloc_ok(mut out, target)
         out.push("define ${link}void @__blood_cell_free(ptr %p) #0 {\nentry:\n  call void @free(ptr %p)\n  ret void\n}\n")
     }
     // Stackless deep-copy clone side stack: the root clone runs directly and every recursive
@@ -977,19 +981,19 @@ pub fn write_cell_runtime(mut out: str, link: str, mode: RtMode, target: LlvmTar
     } else {
         out.push("alloc:\n  %bytes = shl nuw i64 %new_cap, ${clone_shift}\n  %fresh = call ptr @malloc(i64 %bytes)\n")
     }
-    out.push("  %null = icmp eq ptr %fresh, null\n  br i1 %null, label %oom, label %copy_hdr\noom:\n  call void @__blood_trap_arena_out_of_memory(ptr @.rt_site) #1\n  unreachable\ncopy_hdr:\n  br label %copy_loop\ncopy_loop:\n  %ci = phi i64 [ 0, %copy_hdr ], [ %ci1, %copy_body ]\n  %more = icmp ult i64 %ci, %clen\n  br i1 %more, label %copy_body, label %copy_done\ncopy_body:\n  %sp = getelementptr inbounds { ptr, ptr }, ptr %cur, i64 %ci\n  %dp = getelementptr inbounds { ptr, ptr }, ptr %fresh, i64 %ci\n  %cv = load { ptr, ptr }, ptr %sp, align ${pal}\n  store { ptr, ptr } %cv, ptr %dp, align ${pal}\n  %ci1 = add nuw i64 %ci, 1\n  br label %copy_loop\ncopy_done:\n  br i1 %use_inline, label %grow_store, label %free_old\nfree_old:\n  call void @free(ptr %cur)\n  br label %grow_store\ngrow_store:\n  %tls_head = call ptr @llvm.threadlocal.address.p0(ptr @__blood_clone_head)\n  %tls_cap = call ptr @llvm.threadlocal.address.p0(ptr @__blood_clone_cap)\n  store ptr %fresh, ptr %tls_head, align ${pal}\n  store i64 %new_cap, ptr %tls_cap, align 8\n  ret ptr %fresh\n}\n")
-    out.push("define private fastcc void @__blood_clone_push_slow(ptr %slot, ptr %clone_fn) cold noinline #0 {\nentry:\n  %tls_head = call ptr @llvm.threadlocal.address.p0(ptr @__blood_clone_head)\n  %tls_len = call ptr @llvm.threadlocal.address.p0(ptr @__blood_clone_len)\n  %tls_cap = call ptr @llvm.threadlocal.address.p0(ptr @__blood_clone_cap)\n  %heap = load ptr, ptr %tls_head, align ${pal}\n  %clen = load i64, ptr %tls_len, align 8\n  %ccap = load i64, ptr %tls_cap, align 8\n  %use_inline = icmp eq i64 %ccap, 0\n  br i1 %use_inline, label %grow_inl, label %chk_heap\ngrow_inl:\n  %tls_inline = call ptr @llvm.threadlocal.address.p0(ptr @__blood_clone_inline)\n  %g_inl = call fastcc ptr @__blood_clone_grow(i64 %clen, i64 0, ptr %tls_inline) cold\n  br label %store\nchk_heap:\n  %full = icmp uge i64 %clen, %ccap\n  br i1 %full, label %grow_heap, label %store\ngrow_heap:\n  %g_heap = call fastcc ptr @__blood_clone_grow(i64 %clen, i64 %ccap, ptr %heap) cold\n  br label %store\nstore:\n  %base = phi ptr [ %g_inl, %grow_inl ], [ %heap, %chk_heap ], [ %g_heap, %grow_heap ]\n  %ent = getelementptr inbounds { ptr, ptr }, ptr %base, i64 %clen\n  store ptr %slot, ptr %ent, align ${pal}\n  %fnp = getelementptr inbounds { ptr, ptr }, ptr %ent, i64 0, i32 1\n  store ptr %clone_fn, ptr %fnp, align ${pal}\n  %len1 = add nuw nsw i64 %clen, 1\n  store i64 %len1, ptr %tls_len, align 8\n  ret void\n}\n")
-    out.push("define private fastcc void @__blood_clone_free_heap(ptr nonnull %f_heap) cold noinline #0 {\nentry:\n  call void @free(ptr %f_heap)\n  %tls_head = call ptr @llvm.threadlocal.address.p0(ptr @__blood_clone_head)\n  %tls_cap = call ptr @llvm.threadlocal.address.p0(ptr @__blood_clone_cap)\n  store ptr null, ptr %tls_head, align ${pal}\n  store i64 0, ptr %tls_cap, align 8\n  ret void\n}\n")
-    out.push("define private fastcc void @__blood_clone_drain(ptr nonnull %slot, ptr nonnull %clone_fn) noinline #0 {\nentry:\n  %tls_cloning = call ptr @llvm.threadlocal.address.p0(ptr @__blood_cloning)\n  %tls_len = call ptr @llvm.threadlocal.address.p0(ptr @__blood_clone_len)\n  %tls_head = call ptr @llvm.threadlocal.address.p0(ptr @__blood_clone_head)\n  %tls_inline = call ptr @llvm.threadlocal.address.p0(ptr @__blood_clone_inline)\n  store i1 true, ptr %tls_cloning, align 1\n  call void %clone_fn(ptr nonnull %slot)\n  br label %pop\npop:\n  %cur_len = load i64, ptr %tls_len, align 8\n  %empty = icmp eq i64 %cur_len, 0\n  br i1 %empty, label %finish, label %run\nrun:\n  %top = sub nuw nsw i64 %cur_len, 1\n  store i64 %top, ptr %tls_len, align 8\n  %r_heap = load ptr, ptr %tls_head, align ${pal}\n  %r_inl = icmp eq ptr %r_heap, null\n  %r_base = select i1 %r_inl, ptr %tls_inline, ptr %r_heap\n  %r_slot = getelementptr inbounds { ptr, ptr }, ptr %r_base, i64 %top\n  %pslot = load ptr, ptr %r_slot, align ${pal}\n  %fnp = getelementptr inbounds { ptr, ptr }, ptr %r_slot, i64 0, i32 1\n  %fn = load ptr, ptr %fnp, align ${pal}\n  call void %fn(ptr nonnull %pslot)\n  br label %pop\nfinish:\n  %f_heap = load ptr, ptr %tls_head, align ${pal}\n  %has_heap = icmp ne ptr %f_heap, null\n  br i1 %has_heap, label %free_stack, label %clear\nfree_stack:\n  call fastcc void @__blood_clone_free_heap(ptr nonnull %f_heap) cold\n  br label %clear\nclear:\n  store i1 false, ptr %tls_cloning, align 1\n  ret void\n}\n")
-    out.push("define ${link}void @__blood_schedule_clone(ptr nonnull %slot, ptr nonnull %clone_fn) noinline #0 {\nentry:\n  %tls_cloning = call ptr @llvm.threadlocal.address.p0(ptr @__blood_cloning)\n  %busy = load i1, ptr %tls_cloning, align 1\n  br i1 %busy, label %enqueue, label %start_drain\nenqueue:\n  %tls_len = call ptr @llvm.threadlocal.address.p0(ptr @__blood_clone_len)\n  %tls_cap = call ptr @llvm.threadlocal.address.p0(ptr @__blood_clone_cap)\n  %clen = load i64, ptr %tls_len, align 8\n  %ccap = load i64, ptr %tls_cap, align 8\n  %hi = lshr i64 %clen, ${CELL_DROP_INLINE_SHIFT}\n  %slow_bits = or i64 %hi, %ccap\n  %is_slow = icmp ne i64 %slow_bits, 0\n  br i1 %is_slow, label %push_slow, label %push_inl\npush_inl:\n  %tls_inline = call ptr @llvm.threadlocal.address.p0(ptr @__blood_clone_inline)\n  %ent = getelementptr inbounds { ptr, ptr }, ptr %tls_inline, i64 %clen\n  store ptr %slot, ptr %ent, align ${pal}\n  %fnp = getelementptr inbounds { ptr, ptr }, ptr %ent, i64 0, i32 1\n  store ptr %clone_fn, ptr %fnp, align ${pal}\n  %len1 = add nuw nsw i64 %clen, 1\n  store i64 %len1, ptr %tls_len, align 8\n  ret void\npush_slow:\n  tail call fastcc void @__blood_clone_push_slow(ptr %slot, ptr %clone_fn) cold\n  ret void\nstart_drain:\n  tail call fastcc void @__blood_clone_drain(ptr nonnull %slot, ptr nonnull %clone_fn)\n  ret void\n}\n")
+    out.push("  %null = icmp eq ptr %fresh, null\n  br i1 %null, label %oom, label %copy_hdr\noom:\n  call void @__blood_trap_arena_out_of_memory(ptr @.rt_site) #1\n  unreachable\ncopy_hdr:\n  br label %copy_loop\ncopy_loop:\n  %ci = phi i64 [ 0, %copy_hdr ], [ %ci1, %copy_body ]\n  %more = icmp ult i64 %ci, %clen\n  br i1 %more, label %copy_body, label %copy_done\ncopy_body:\n  %sp = getelementptr inbounds { ptr, ptr }, ptr %cur, i64 %ci\n  %dp = getelementptr inbounds { ptr, ptr }, ptr %fresh, i64 %ci\n  %cv = load { ptr, ptr }, ptr %sp, align ${pal}\n  store { ptr, ptr } %cv, ptr %dp, align ${pal}\n  %ci1 = add nuw i64 %ci, 1\n  br label %copy_loop\ncopy_done:\n  br i1 %use_inline, label %grow_store, label %free_old\nfree_old:\n  call void @free(ptr %cur)\n  br label %grow_store\ngrow_store:\n${tls_addr_ir("%tls_head", "@__blood_clone_head", target)}${tls_addr_ir("%tls_cap", "@__blood_clone_cap", target)}  store ptr %fresh, ptr %tls_head, align ${pal}\n  store i64 %new_cap, ptr %tls_cap, align 8\n  ret ptr %fresh\n}\n")
+    out.push("define private fastcc void @__blood_clone_push_slow(ptr %slot, ptr %clone_fn) cold noinline #0 {\nentry:\n${tls_addr_ir("%tls_head", "@__blood_clone_head", target)}${tls_addr_ir("%tls_len", "@__blood_clone_len", target)}${tls_addr_ir("%tls_cap", "@__blood_clone_cap", target)}  %heap = load ptr, ptr %tls_head, align ${pal}\n  %clen = load i64, ptr %tls_len, align 8\n  %ccap = load i64, ptr %tls_cap, align 8\n  %use_inline = icmp eq i64 %ccap, 0\n  br i1 %use_inline, label %grow_inl, label %chk_heap\ngrow_inl:\n${tls_addr_ir("%tls_inline", "@__blood_clone_inline", target)}  %g_inl = call fastcc ptr @__blood_clone_grow(i64 %clen, i64 0, ptr %tls_inline) cold\n  br label %store\nchk_heap:\n  %full = icmp uge i64 %clen, %ccap\n  br i1 %full, label %grow_heap, label %store\ngrow_heap:\n  %g_heap = call fastcc ptr @__blood_clone_grow(i64 %clen, i64 %ccap, ptr %heap) cold\n  br label %store\nstore:\n  %base = phi ptr [ %g_inl, %grow_inl ], [ %heap, %chk_heap ], [ %g_heap, %grow_heap ]\n  %ent = getelementptr inbounds { ptr, ptr }, ptr %base, i64 %clen\n  store ptr %slot, ptr %ent, align ${pal}\n  %fnp = getelementptr inbounds { ptr, ptr }, ptr %ent, i64 0, i32 1\n  store ptr %clone_fn, ptr %fnp, align ${pal}\n  %len1 = add nuw nsw i64 %clen, 1\n  store i64 %len1, ptr %tls_len, align 8\n  ret void\n}\n")
+    out.push("define private fastcc void @__blood_clone_free_heap(ptr nonnull %f_heap) cold noinline #0 {\nentry:\n  call void @free(ptr %f_heap)\n${tls_addr_ir("%tls_head", "@__blood_clone_head", target)}${tls_addr_ir("%tls_cap", "@__blood_clone_cap", target)}  store ptr null, ptr %tls_head, align ${pal}\n  store i64 0, ptr %tls_cap, align 8\n  ret void\n}\n")
+    out.push("define private fastcc void @__blood_clone_drain(ptr nonnull %slot, ptr nonnull %clone_fn) noinline #0 {\nentry:\n${tls_addr_ir("%tls_cloning", "@__blood_cloning", target)}${tls_addr_ir("%tls_len", "@__blood_clone_len", target)}${tls_addr_ir("%tls_head", "@__blood_clone_head", target)}${tls_addr_ir("%tls_inline", "@__blood_clone_inline", target)}  store i1 true, ptr %tls_cloning, align 1\n  call void %clone_fn(ptr nonnull %slot)\n  br label %pop\npop:\n  %cur_len = load i64, ptr %tls_len, align 8\n  %empty = icmp eq i64 %cur_len, 0\n  br i1 %empty, label %finish, label %run\nrun:\n  %top = sub nuw nsw i64 %cur_len, 1\n  store i64 %top, ptr %tls_len, align 8\n  %r_heap = load ptr, ptr %tls_head, align ${pal}\n  %r_inl = icmp eq ptr %r_heap, null\n  %r_base = select i1 %r_inl, ptr %tls_inline, ptr %r_heap\n  %r_slot = getelementptr inbounds { ptr, ptr }, ptr %r_base, i64 %top\n  %pslot = load ptr, ptr %r_slot, align ${pal}\n  %fnp = getelementptr inbounds { ptr, ptr }, ptr %r_slot, i64 0, i32 1\n  %fn = load ptr, ptr %fnp, align ${pal}\n  call void %fn(ptr nonnull %pslot)\n  br label %pop\nfinish:\n  %f_heap = load ptr, ptr %tls_head, align ${pal}\n  %has_heap = icmp ne ptr %f_heap, null\n  br i1 %has_heap, label %free_stack, label %clear\nfree_stack:\n  call fastcc void @__blood_clone_free_heap(ptr nonnull %f_heap) cold\n  br label %clear\nclear:\n  store i1 false, ptr %tls_cloning, align 1\n  ret void\n}\n")
+    out.push("define ${link}void @__blood_schedule_clone(ptr nonnull %slot, ptr nonnull %clone_fn) noinline #0 {\nentry:\n${tls_addr_ir("%tls_cloning", "@__blood_cloning", target)}  %busy = load i1, ptr %tls_cloning, align 1\n  br i1 %busy, label %enqueue, label %start_drain\nenqueue:\n${tls_addr_ir("%tls_len", "@__blood_clone_len", target)}${tls_addr_ir("%tls_cap", "@__blood_clone_cap", target)}  %clen = load i64, ptr %tls_len, align 8\n  %ccap = load i64, ptr %tls_cap, align 8\n  %hi = lshr i64 %clen, ${CELL_DROP_INLINE_SHIFT}\n  %slow_bits = or i64 %hi, %ccap\n  %is_slow = icmp ne i64 %slow_bits, 0\n  br i1 %is_slow, label %push_slow, label %push_inl\npush_inl:\n${tls_addr_ir("%tls_inline", "@__blood_clone_inline", target)}  %ent = getelementptr inbounds { ptr, ptr }, ptr %tls_inline, i64 %clen\n  store ptr %slot, ptr %ent, align ${pal}\n  %fnp = getelementptr inbounds { ptr, ptr }, ptr %ent, i64 0, i32 1\n  store ptr %clone_fn, ptr %fnp, align ${pal}\n  %len1 = add nuw nsw i64 %clen, 1\n  store i64 %len1, ptr %tls_len, align 8\n  ret void\npush_slow:\n  tail call fastcc void @__blood_clone_push_slow(ptr %slot, ptr %clone_fn) cold\n  ret void\nstart_drain:\n  tail call fastcc void @__blood_clone_drain(ptr nonnull %slot, ptr nonnull %clone_fn)\n  ret void\n}\n")
     let cell_dec = cell_drop_nonnull_ir(CellNonnullSpec { pfx: "", handle: "%h", on_owned: "free", on_skip: "done" })
-    let cell_fast = dead_schedule_fast_ir(pal, DeadRecVal { ptr_ir: "%h", len_ir: "0", cap_ir: "0" })
+    let cell_fast = dead_schedule_fast_ir(pal, DeadRecVal { ptr_ir: "%h", len_ir: "0", cap_ir: "0" }, target)
     out.push("define ${link}void @__blood_cell_drop(ptr %slot, ptr %dispose) alwaysinline #0 {\nentry:\n  %h = load ptr, ptr %slot, align $pal\n${cell_dec}free:\n${cell_fast}done:\n  ret void\n}\n")
 }
 
 pub fn write_arena_drop_runtime(mut out: str, link: str, mode: RtMode, target: LlvmTarget, pal: u64) {
     push_rt_global_def(mut out, mode, target, link, "@__blood_arena_drops", "null")
-    out.push("\ndefine ${link}void @__blood_arena_link_drop(ptr %node, i64 %wm, ptr %data, i64 %len, ptr %drop_fn) #0 {\nentry:\n%tls_drops = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_drops)\n%head = load ptr, ptr %tls_drops, align $pal\nstore ptr %head, ptr %node, align $pal\n%f1 = getelementptr inbounds %ArenaDropNode, ptr %node, i64 0, i32 1\nstore i64 %wm, ptr %f1, align 8\n%f2 = getelementptr inbounds %ArenaDropNode, ptr %node, i64 0, i32 2\nstore ptr %data, ptr %f2, align $pal\n%f3 = getelementptr inbounds %ArenaDropNode, ptr %node, i64 0, i32 3\nstore i64 %len, ptr %f3, align 8\n%f4 = getelementptr inbounds %ArenaDropNode, ptr %node, i64 0, i32 4\nstore ptr %drop_fn, ptr %f4, align $pal\nstore ptr %node, ptr %tls_drops, align $pal\nret void\n}\n\ndefine ${link}void @__blood_arena_restore(i64 %wm) noinline #0 {\nentry:\n%tls_drops = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_drops)\n%tls_wm = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)\nbr label %loop\nloop:\n%cur = load ptr, ptr %tls_drops, align $pal\n%empty = icmp eq ptr %cur, null\nbr i1 %empty, label %done, label %chk\nchk:\n%wmp = getelementptr inbounds %ArenaDropNode, ptr %cur, i64 0, i32 1\n%nwm = load i64, ptr %wmp, align 8\n%pop = icmp uge i64 %nwm, %wm\nbr i1 %pop, label %run, label %done\nrun:\n%prev = load ptr, ptr %cur, align $pal\nstore ptr %prev, ptr %tls_drops, align $pal\n%dp = getelementptr inbounds %ArenaDropNode, ptr %cur, i64 0, i32 2\n%data = load ptr, ptr %dp, align $pal\n%lp = getelementptr inbounds %ArenaDropNode, ptr %cur, i64 0, i32 3\n%len = load i64, ptr %lp, align 8\n%fp = getelementptr inbounds %ArenaDropNode, ptr %cur, i64 0, i32 4\n%fn = load ptr, ptr %fp, align $pal\ncall void %fn(ptr %data, i64 %len)\nbr label %loop\ndone:\nstore i64 %wm, ptr %tls_wm, align 8\nret void\n}\n\n")
+    out.push("\ndefine ${link}void @__blood_arena_link_drop(ptr %node, i64 %wm, ptr %data, i64 %len, ptr %drop_fn) #0 {\nentry:\n${tls_addr_ir("%tls_drops", "@__blood_arena_drops", target)}%head = load ptr, ptr %tls_drops, align $pal\nstore ptr %head, ptr %node, align $pal\n%f1 = getelementptr inbounds %ArenaDropNode, ptr %node, i64 0, i32 1\nstore i64 %wm, ptr %f1, align 8\n%f2 = getelementptr inbounds %ArenaDropNode, ptr %node, i64 0, i32 2\nstore ptr %data, ptr %f2, align $pal\n%f3 = getelementptr inbounds %ArenaDropNode, ptr %node, i64 0, i32 3\nstore i64 %len, ptr %f3, align 8\n%f4 = getelementptr inbounds %ArenaDropNode, ptr %node, i64 0, i32 4\nstore ptr %drop_fn, ptr %f4, align $pal\nstore ptr %node, ptr %tls_drops, align $pal\nret void\n}\n\ndefine ${link}void @__blood_arena_restore(i64 %wm) noinline #0 {\nentry:\n${tls_addr_ir("%tls_drops", "@__blood_arena_drops", target)}${tls_addr_ir("%tls_wm", "@__blood_arena_wm", target)}br label %loop\nloop:\n%cur = load ptr, ptr %tls_drops, align $pal\n%empty = icmp eq ptr %cur, null\nbr i1 %empty, label %done, label %chk\nchk:\n%wmp = getelementptr inbounds %ArenaDropNode, ptr %cur, i64 0, i32 1\n%nwm = load i64, ptr %wmp, align 8\n%pop = icmp uge i64 %nwm, %wm\nbr i1 %pop, label %run, label %done\nrun:\n%prev = load ptr, ptr %cur, align $pal\nstore ptr %prev, ptr %tls_drops, align $pal\n%dp = getelementptr inbounds %ArenaDropNode, ptr %cur, i64 0, i32 2\n%data = load ptr, ptr %dp, align $pal\n%lp = getelementptr inbounds %ArenaDropNode, ptr %cur, i64 0, i32 3\n%len = load i64, ptr %lp, align 8\n%fp = getelementptr inbounds %ArenaDropNode, ptr %cur, i64 0, i32 4\n%fn = load ptr, ptr %fp, align $pal\ncall void %fn(ptr %data, i64 %len)\nbr label %loop\ndone:\nstore i64 %wm, ptr %tls_wm, align 8\nret void\n}\n\n")
 }
 
 pub fn write_slice_drop_fn_tag(mut out: GlueOut, mut memo: EmitMemo, tag: str, elty: str) {

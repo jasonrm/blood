@@ -4,7 +4,7 @@ namespace compiler;
 /// ([[c_sig_abi]]); a site built without one (a lone argument) classifies the record alone.
 pub fn c_site_agg(s: CSite, c: FnCtx, m: BirModule, mut memo: EmitMemo, def: u32) -> CAgg fails { BodyGap } {
     if s.at < s.aggs.len() { if s.aggs[s.at] is .Some(value) { return value.clone() } }
-    let hfa = if !s.fixed && c.target is LlvmTarget.Aarch64Windows { AapcsHfa.Gpr } else { AapcsHfa.Allow }
+    let hfa = if !s.fixed && (c.target is LlvmTarget.Aarch64Windows || c.target is LlvmTarget.Thumbv7emNoneEabihf) { AapcsHfa.Gpr } else { AapcsHfa.Allow }
     c_aggregate_param(m, mut memo, c.target, def, hfa)?
 }
 
@@ -777,7 +777,12 @@ pub fn c_capture(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut me
     if !has_ctx {
         let pal = ptr_bytes(memo.abi.ptr)
         let slot: str = "@__blood_cbctx_$hash"
-        emit_ir2(mut out, fe, "  %cbslot_~n = call ptr @llvm.threadlocal.address.p0(ptr ~0)\n  %cbold_~n = load ptr, ptr %cbslot_~n, align ~p\n  store ptr ~1, ptr %cbslot_~n, align ~p\n", n, slot, ctx)
+        let cbslot_addr: str = if target_has_tls(c.target) {
+            "call ptr @llvm.threadlocal.address.p0(ptr $slot)"
+        } else {
+            "getelementptr inbounds i8, ptr $slot, i64 0"
+        }
+        emit_ir2(mut out, fe, "  %cbslot_~n = ~0\n  %cbold_~n = load ptr, ptr %cbslot_~n, align ~p\n  store ptr ~1, ptr %cbslot_~n, align ~p\n", n, cbslot_addr, ctx)
         // Ahead of any `mut [T]` tag check already queued, so a trap there leaves the slot restored.
         let back: str = "  store ptr %cbold_$n, ptr %cbslot_$n, align $pal\n"
         // A trap `_longjmp`s past that restore, so the slot also links a node in this frame that
@@ -802,7 +807,7 @@ pub fn c_capture(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut me
 /// `@__blood_ctx_restore_head`: a native `--cdylib`, `--export-rt` or `--dylib` build, whose trap
 /// `_longjmp`s past the call's own restore. A program or resident image exits on a trap instead.
 pub fn cbctx_chain(c: FnCtx) -> bool {
-    (c.rt_mode is RtMode.Library || c.rt_mode is RtMode.HostExport || c.rt_mode is RtMode.Shared) && !target_is_wasm(c.target)
+    (c.rt_mode is RtMode.Library || c.rt_mode is RtMode.HostExport || c.rt_mode is RtMode.Shared) && !(target_is_wasm(c.target) || target_is_freestanding(c.target))
 }
 
 /// The checks [[foreign_tags_ir]] writes for memory C filled: each branches to `bad` on a tag (or a

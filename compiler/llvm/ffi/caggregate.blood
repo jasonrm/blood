@@ -16,16 +16,30 @@ priv fn zero_sized_agg(l: TypeLayout) -> CAgg {
     CAgg { pass: CPass.ZeroSized, ty: "void", ret: "void", arg: "", size: l.size, align: l.align, regs: 0 }
 }
 
-/// The one place a C record is classified for `t`; every call, declaration and trampoline reads it.
+/// Whether a C aggregate is classified as a call/callback parameter or as its return value.
+/// Under AAPCS32-VFP, non-HFA records `<= 4` bytes return as `i8`/`i16`/`i32` (`CPass.Scalar`),
+/// `> 4` bytes return indirectly (`CPass.Memory`), `<= 64`-byte parameters coerce to
+/// `[N x i32]`/`[N x i64]` (`CPass.Coerced`), and `> 64`-byte parameters pass `byval`.
+@derive(Copy)
+pub enum CPos { Param, Ret }
+
+/// The one place a C record is classified for `t` in return position; every call, declaration and
+/// trampoline return reads it.
 pub fn c_aggregate(m: BirModule, mut memo: EmitMemo, t: LlvmTarget, def: u32) -> CAgg fails { BodyGap } {
-    check_c_def_target_int(m, t, def)?
-    c_aggregate_abi_with(m, mut memo, c_abi(t), def, AapcsHfa.Allow, aapcs_align_for(t))?
+    c_aggregate_ret_with(m, mut memo, t, def, AapcsHfa.Allow)?
 }
 
-/// Parameter classification for `t` with explicit AAPCS64 HFA policy (used by ARM64 Windows variadic calls).
+/// Return classification for `t` with explicit HFA policy (used by `Thumbv7emNoneEabihf` variadic calls).
+pub fn c_aggregate_ret_with(m: BirModule, mut memo: EmitMemo, t: LlvmTarget, def: u32, hfa: AapcsHfa) -> CAgg fails { BodyGap } {
+    check_c_def_target_int(m, t, def)?
+    c_aggregate_abi_pos(m, mut memo, c_abi(t), def, hfa, aapcs_align_for(t), CPos.Ret)?
+}
+
+/// Parameter classification for `t` with explicit AAPCS HFA policy (used by ARM64 Windows and
+/// `Thumbv7emNoneEabihf` variadic calls).
 pub fn c_aggregate_param(m: BirModule, mut memo: EmitMemo, t: LlvmTarget, def: u32, hfa: AapcsHfa) -> CAgg fails { BodyGap } {
     check_c_def_target_int(m, t, def)?
-    c_aggregate_abi_with(m, mut memo, c_abi(t), def, hfa, aapcs_align_for(t))?
+    c_aggregate_abi_pos(m, mut memo, c_abi(t), def, hfa, aapcs_align_for(t), CPos.Param)?
 }
 
 /// The one place a C record is classified for `abi`, whichever target asked. The memo must be laid
@@ -43,7 +57,7 @@ pub fn c_agg_type_name(m: BirModule, mut memo: EmitMemo, def: u32) -> str fails 
     }
 }
 
-pub fn c_aggregate_abi_with(m: BirModule, mut memo: EmitMemo, abi: CAbi, def: u32, hfa: AapcsHfa, aapcs_align: AapcsAlign) -> CAgg fails { BodyGap } {
+pub fn c_aggregate_abi_pos(m: BirModule, mut memo: EmitMemo, abi: CAbi, def: u32, hfa: AapcsHfa, aapcs_align: AapcsAlign, pos: CPos) -> CAgg fails { BodyGap } {
     let is_struct = memo_struct_row(memo.abi, def) is Option.Some
     let l: TypeLayout = if is_struct {
         (struct_plan(m, mut memo.abi, def) ?? fail BodyGap { reason: "invalid C record" }).total
@@ -59,6 +73,7 @@ pub fn c_aggregate_abi_with(m: BirModule, mut memo: EmitMemo, abi: CAbi, def: u3
         CAbi.SysV64 => sysv_agg(m, mut memo.abi, def, tname, l)
         CAbi.Win64 => win64_agg(l)
         CAbi.Wasm32 => wasm32_agg(m, mut memo.abi, def, tname, l, is_struct)
+        CAbi.Aapcs32Vfp => aapcs32_vfp_agg(m, mut memo.abi, def, tname, l, hfa, pos)
     }
 }
 
@@ -93,6 +108,48 @@ priv fn wasm32_agg(m: BirModule, mut memo: AbiMemo, def: u32, tname: str, l: Typ
         }
     }
     byval_agg(tname, l, l.align)
+}
+
+/// AAPCS32-VFP (`thumbv7em-none-eabihf`) composite classification matching Clang 21:
+/// - size 0: `CPass.ZeroSized` (`void` / omitted).
+/// - non-variadic 1..4 homogeneous `f32`/`f64` scalar leaves only (excluding `f16`/`half` and SIMD
+///   vectors): `CPass.Hfa` with `[N x float]` or `[N x double]`.
+/// - return (`CPos.Ret`): `size <= 4` as `i8`/`i16`/`i32` (`CPass.Scalar`), `size > 4` as `sret`
+///   (`CPass.Memory`).
+/// - param (`CPos.Param`): `size > 64` as `byval` with 4-byte floor (`CPass.ByVal`); `size <= 64`
+///   coerced to `[N x i64]` when unadjusted alignment `>= 8`, else `[N x i32]` (`CPass.Coerced`).
+priv fn aapcs32_vfp_agg(m: BirModule, mut memo: AbiMemo, def: u32, tname: str, l: TypeLayout, hfa: AapcsHfa, pos: CPos) -> CAgg {
+    let size = l.size
+    if size == 0 { return zero_sized_agg(l) }
+    if hfa is AapcsHfa.Allow && size <= 32 {
+        let s = leaves_of(m, mut memo, def)
+        if s.hfa && s.width == 0 && (s.lane is BirScalar.F32 || s.lane is BirScalar.F64) && s.count >= 1 && s.count <= 4 && s.count * s.size == size {
+            let ty: str = "[${s.count} x ${llvm_scalar(s.lane)}]"
+            return CAgg { pass: CPass.Hfa, ty: ty.clone(), ret: ty.clone(), arg: ty, size, align: l.align, regs: size }
+        }
+    }
+    match pos {
+        CPos.Ret => {
+            if size <= 4 {
+                let bits: u64 = if size == 1 { 8 } else if size == 2 { 16 } else { 32 }
+                let ty: str = "i$bits"
+                let regs: u64 = bits / 8
+                CAgg { pass: CPass.Scalar, ty: ty.clone(), ret: ty.clone(), arg: ty, size, align: l.align, regs }
+            } else {
+                CAgg { pass: CPass.Memory, ty: "ptr", ret: "ptr", arg: "ptr noalias nonnull align ${l.align}", size, align: l.align, regs: 0 }
+            }
+        }
+        CPos.Param => {
+            if size > 64 { return byval_agg(tname, l, 4u64) }
+            let unadj = aapcs_unadjusted_align(m, mut memo, def)
+            let eff_align: u64 = if unadj < l.align { unadj } else { l.align }
+            let (elem, esz): (str, u64) = if eff_align >= 8 { ("i64", 8u64) } else { ("i32", 4u64) }
+            let count: u64 = (size + esz - 1u64) / esz
+            let regs: u64 = count * esz
+            let ty: str = "[$count x $elem]"
+            CAgg { pass: CPass.Coerced, ty: ty.clone(), ret: ty.clone(), arg: ty, size, align: l.align, regs, arg_align: esz }
+        }
+    }
 }
 
 priv fn llvm_leaf_ty(s: Leaves) -> str {
@@ -226,7 +283,10 @@ pub fn c_slots_abi(m: BirModule, mut memo: EmitMemo, t: LlvmTarget, ret: Option<
 
 pub fn c_slots_abi_with(m: BirModule, mut memo: EmitMemo, t: LlvmTarget, ret: Option<u32>, lead: u64, slots: Vec<CSlot>, hfa: AapcsHfa) -> CSigAbi fails { BodyGap } {
     let sysv = c_abi(t) is CAbi.SysV64
-    let ret_agg: Option<CAgg> = match ret { .Some(def) => Option.Some(c_aggregate(m, mut memo, t, def)?), .None => Option<CAgg>.None }
+    let ret_agg: Option<CAgg> = match ret {
+        .Some(def) => Option.Some(c_aggregate_ret_with(m, mut memo, t, def, if t is LlvmTarget.Thumbv7emNoneEabihf { hfa } else { AapcsHfa.Allow })?)
+        .None => Option<CAgg>.None
+    }
     let gpr: u64 = 6
     let sse: u64 = 8
     if ret_agg is .Some(r) && c_in_memory(r) { gpr = 5 }
@@ -273,8 +333,8 @@ pub fn c_sig_abi(m: BirModule, mut memo: EmitMemo, t: LlvmTarget, sig: CSignatur
         slots.push(if i == 0 && sig.kind is FfiKind.Indirect { CSlot.Free } else { c_param_slot(sig.params[i], sig.kind) })
     }
     let lead: u64 = if objc_sel_of(sig) is Option.Some { 1 } else { 0 }
-    // ARM64 Windows MSVC ABI passes all HFA parameters of a variadic function in GPR words / indirect memory.
-    let hfa = if t is LlvmTarget.Aarch64Windows && sig.variadic_from is Option.Some { AapcsHfa.Gpr } else { AapcsHfa.Allow }
+    // ARM64 Windows MSVC ABI and AAPCS32-VFP pass HFA aggregates of a variadic function in GPR words / indirect memory.
+    let hfa = if (t is LlvmTarget.Aarch64Windows || t is LlvmTarget.Thumbv7emNoneEabihf) && sig.variadic_from is Option.Some { AapcsHfa.Gpr } else { AapcsHfa.Allow }
     c_slots_abi_with(m, mut memo, t, c_ret_def(sig.ret), lead, slots, hfa)?
 }
 
@@ -422,6 +482,14 @@ pub fn c_agg_result(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut
             push_memcpy(mut out, fe,dptr,align,stk,stk_al,a.size)
         }
         CPass.Memory | CPass.ByVal => inst_ir1(mut out, fe, "  call void ~0", callee)
+        CPass.Coerced => {
+            push_ir_store(mut out, fe, ret, "zeroinitializer", stk, 8)
+            let cir2r = ir_id("%cir2r_", n)
+            inst_ir3(mut out, fe, "  ~0 = call ~1 ~2", cir2r, ret, callee)
+            push_ir_store(mut out, fe, ret, cir2r, stk, 8)
+            let (to, to_al): (str, u64) = c_agg_at(mut out, fe, dptr, a, n)
+            push_memcpy(mut out, fe, to, to_al, stk, 8, c_agg_fit(a))
+        }
         _ => {
             let zero_ty: str = if a.regs > 8 { "<2 x i64>" } else { "i64" }
             push_ir_store(mut out, fe, zero_ty, "zeroinitializer", stk, 8)
@@ -453,6 +521,7 @@ pub fn c_agg_arg_ptr(mut out: str, mut fe: FnEmitter, mut s: CSite, src_ptr: str
         let stk_al: u64 = if align > 8 { align } else { 8u64 }
         let stk = c_slot(mut fe)
         let n = fresh_tmp(mut fe)
+        if a.size < a.regs { push_ir_store(mut out, fe, arr_ty, "0", stk, stk_al) }
         push_memcpy(mut out, fe,stk,stk_al,src_ptr,align,a.size)
         let cir = ir_id("%cir_", n)
         if arr_ty == "i1" {

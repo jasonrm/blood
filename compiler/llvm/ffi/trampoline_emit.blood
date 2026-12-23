@@ -305,7 +305,7 @@ pub fn trampoline_for(mut rows: Vec<EmitRow>, m: BirModule, mut memo: EmitMemo, 
     let embeds_eh: bool = darwin_frame_eh(target, rt_mode, apple_objc)
     let cb_uw_eh: bool = !embeds_eh && target_is_darwin(target) && apple_objc
     let unwind_eh: bool = embeds_eh || cb_uw_eh
-    let mask_node: bool = !unwind_eh && !guard_jmp && (rt_mode is RtMode.HostExport || rt_mode is RtMode.Shared) && !target_is_wasm(target)
+    let mask_node: bool = !unwind_eh && !guard_jmp && (rt_mode is RtMode.HostExport || rt_mode is RtMode.Shared) && !(target_is_wasm(target) || target_is_freestanding(target))
     let (env_ty, _, _, res_ty, res_al): (str, u64, u64, str, u64) = cb_env_layout(m, mut memo, f, abi, cb)
     let t = Tramp { allocas: "", site_fn: memo_blame_symbol(m, memo, key)?, target }
     let head: str = ""
@@ -321,7 +321,8 @@ pub fn trampoline_for(mut rows: Vec<EmitRow>, m: BirModule, mut memo: EmitMemo, 
     let needs_tls_ctx = ctx_mode is CbCtxMode.Tls && (cb.captures > 0 || is_fallible)
     if cb.captures > 0 || is_fallible {
         if needs_tls_ctx {
-            head.push("  %ctxp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_cbctx_$suffix)\n  %ctx = load ptr, ptr %ctxp, align $pal\n")
+            let ctx_addr = rt_tls_addr_call(RtMode.Program, target, "@__blood_cbctx_$suffix")
+            head.push("  %ctxp = $ctx_addr\n  %ctx = load ptr, ptr %ctxp, align $pal\n")
         }
         head.push("  %ctxnull = icmp eq ptr $ctx_val, null\n")
         tramp_trap_if(mut head, t, mut traps, "callback_off_thread", "%ctxnull", "ctxok")
@@ -408,8 +409,12 @@ pub fn trampoline_for(mut rows: Vec<EmitRow>, m: BirModule, mut memo: EmitMemo, 
     out.push("}\n")
     // Commit TLS global row and TLS tracking only once every fallible emission step succeeds.
     if needs_tls_ctx {
-        rows.push(global_row("@__blood_cbctx_$suffix", "@__blood_cbctx_$suffix = internal thread_local global ptr null, align $pal\n", true))
-        track_tls(mut memo, ["@__blood_cbctx_$suffix"])
+        if target_has_tls(target) {
+            rows.push(global_row("@__blood_cbctx_$suffix", "@__blood_cbctx_$suffix = internal thread_local global ptr null, align $pal\n", true))
+            track_tls(mut memo, ["@__blood_cbctx_$suffix"])
+        } else {
+            rows.push(global_row("@__blood_cbctx_$suffix", "@__blood_cbctx_$suffix = internal global ptr null, align $pal\n", false))
+        }
     }
     if m.uses_arena { track_tls(mut memo, ["@__blood_arena_base", "@__blood_arena_wm"]) }
     if eh_tracked_tls.len() > 0u64 { track_tls(mut memo, eh_tracked_tls) }
@@ -713,7 +718,16 @@ priv fn tramp_pow2_alloc_bytes(bytes: u64) -> Option<u64> {
 /// Exact LLVM `DataLayout::getTypeAllocSize` in bytes for a register-passed [[CAgg]] carrier `a.ty`.
 priv fn tramp_carrier_alloc_size(a: CAgg, ptr_sz: u64) -> u64 fails { BodyGap } {
     match a.pass {
-        CPass.Hfa | CPass.Scalar => a.size
+        CPass.Hfa => a.size
+        CPass.Scalar => {
+            let raw: [u8] = a.ty
+            let direct = tramp_elem_bits(raw, ptr_sz * 8u64)
+            if direct > 0u64 {
+                let w = tramp_pow2_alloc_bytes((direct + 7u64) / 8u64) ?? a.size
+                if w > a.size { w } else { a.size }
+            } else { a.size }
+        }
+        CPass.Coerced => a.regs
         CPass.Word => 8u64
         CPass.Wide | CPass.Pair => 16u64
         CPass.Eightbytes => {

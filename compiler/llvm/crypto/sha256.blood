@@ -170,6 +170,7 @@ priv fn sha256_plan(target: LlvmTarget, isa: SimdIsa, attrs: TargetCpuAttrs) -> 
         LlvmTarget.Wasm32Unknown | LlvmTarget.Wasm32Wasi => {
             if isa is .WasmSimd128 && crypto.wasm_simd128 { ("@__blood_sha256_wasm_v128", .WasmV128) } else { ("@__blood_sha256_scalar", .Scalar) }
         }
+        LlvmTarget.Thumbv7emNoneEabihf => ("@__blood_sha256_scalar", Sha256Decl.Scalar)
     }
 }
 
@@ -306,7 +307,7 @@ pub fn clmul_u64_mode(target: LlvmTarget, isa: SimdIsa, attrs: TargetCpuAttrs) -
             SimdIsa.Generic => ClmulMode.Software
             _ => if target is LlvmTarget.Aarch64Linux | LlvmTarget.Aarch64Android { ClmulMode.ArmPmullLinuxProbe } else { ClmulMode.ArmPmullWinProbe }
         }
-        LlvmTarget.Wasm32Unknown | LlvmTarget.Wasm32Wasi => ClmulMode.Software
+        LlvmTarget.Wasm32Unknown | LlvmTarget.Wasm32Wasi | LlvmTarget.Thumbv7emNoneEabihf => ClmulMode.Software
         _ => ClmulMode.Software,
     }
 }

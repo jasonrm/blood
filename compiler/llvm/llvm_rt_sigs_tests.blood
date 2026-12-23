@@ -1258,17 +1258,18 @@ priv fn has_emit_row_text(rows: Vec<EmitRow>, key: str, want: str) -> bool {
     } else { false }
 }
 
-test "base_unit_c_decls_for matches canonical C_RT_SIGS and DECL_* across all 18 targets" {
-    assert TARGET_PROFILES.len == 18u64
+test "base_unit_c_decls_for matches canonical C_RT_SIGS and DECL_* across all 19 targets" {
+    assert TARGET_PROFILES.len == 19u64
     let common_c: Vec<str> = ["printf", "fflush", "_exit", "malloc", "free", "memcmp", "strcmp", "strtoll", "strtoull", "strtod"]
     let posix_c: Vec<str> = ["dprintf", "dup2", "posix_memalign"]
     let rebuilt: Vec<EmitRow> = Vec.with_capacity(23u64)
     for i in 0..TARGET_PROFILES.len {
         let target = TARGET_PROFILES[i].target
         let win = target_is_windows(target)
+        let has_tls = target_has_tls(target)
         let ptr = target_ptr_width(target)
         let got = base_unit_c_decls_for(target)
-        let want_len: u64 = if win { 20u64 } else { 23u64 }
+        let want_len: u64 = if win { 20u64 } else if !has_tls { 22u64 } else { 23u64 }
         assert got.len() == want_len
         for j in 0..got.len() {
             assert got[j].kind is RowKind.Declare { kind: DeclKind.RuntimeFn }
@@ -1281,7 +1282,7 @@ test "base_unit_c_decls_for matches canonical C_RT_SIGS and DECL_* across all 18
         rebuilt.push(c_decl("llvm.memcpy.p0.p0.i64", DECL_MEMCPY))
         rebuilt.push(c_decl("llvm.memmove.p0.p0.i64", DECL_MEMMOVE))
         rebuilt.push(c_decl("llvm.memset.p0.i64", DECL_MEMSET))
-        rebuilt.push(c_decl("llvm.threadlocal.address.p0", DECL_TLS_ADDR))
+        if has_tls { rebuilt.push(c_decl("llvm.threadlocal.address.p0", DECL_TLS_ADDR)) }
         rebuilt.push(c_decl("llvm.uadd.with.overflow.i64", DECL_UADD_OVF_I64))
         rebuilt.push(c_decl("llvm.umul.with.overflow.i64", DECL_UMUL_OVF_I64))
         rebuilt.push(c_decl("llvm.ctlz.i64", DECL_CTLZ_I64))

@@ -8,6 +8,7 @@ priv fn prep_guest_target(os: u8) -> (compiler.LlvmTarget, str) fails { PrepFaul
         1u8 => (compiler.LlvmTarget.Aarch64MacOs, "aarch64-apple-darwin"),
         2u8 => (compiler.LlvmTarget.X86_64Windows, "x86_64-pc-windows-msvc"),
         3u8 => (compiler.LlvmTarget.Wasm32Unknown, "wasm32-unknown-unknown"),
+        4u8 => (compiler.LlvmTarget.Thumbv7emNoneEabihf, "thumbv7em-unknown-none-eabihf"),
         _ => fail PrepFault.InvalidTargetOs(os),
     }
 }
@@ -25,7 +26,7 @@ priv fn prep_validate_target_os_dst(m: compiler.BirModule, f: compiler.BirFuncti
         .Enum { def } => {
             let idx = compiler.enum_at(m, def) ?? fail PrepFault.InvalidLayout(ty)
             let variants = m.enums[idx.to_u64()].variants
-            if variants.len() != 4u64 { fail PrepFault.InvalidLayout(ty) }
+            if variants.len() != 4u64 && variants.len() != 5u64 { fail PrepFault.InvalidLayout(ty) }
             for v in variants {
                 if v.fields.len() != 0u64 { fail PrepFault.InvalidLayout(ty) }
             }

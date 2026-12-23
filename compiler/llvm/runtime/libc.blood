@@ -63,7 +63,7 @@ pub fn target_c_symbol_alias(t: LlvmTarget, symbol: str) -> Option<str> {
 pub fn target_lacks_c_symbol(t: LlvmTarget, symbol: str) -> bool {
     if target_is_darwin(t) {
         is_linux_only(symbol)
-    } else if target_is_windows(t) || target_is_wasm(t) {
+    } else if target_is_windows(t) || target_is_wasm(t) || target_is_freestanding(t) {
         is_darwin_only(symbol) || is_linux_only(symbol)
     } else {
         is_darwin_only(symbol)
@@ -93,9 +93,10 @@ pub fn is_linux_only(symbol: str) -> bool {
 }
 
 /// Target-aware C ABI integer extension attribute for scalar `s`, projected from `TARGET_PROFILES`:
-/// Darwin (`Aarch64MacOs`, `X86_64MacOs`), x86-64 System V (`X86_64Linux`), and WebAssembly
-/// (`Wasm32Unknown`, `Wasm32Wasi`) preserve `llvm_scalar_row(s).c_ext` (`signext`/`zeroext`); standard
-/// AAPCS64 (`Aarch64Linux`, `Aarch64Windows`) and Win64 (`X86_64Windows`) emit none.
+/// Darwin (`Aarch64MacOs`, `X86_64MacOs`), x86-64 System V (`X86_64Linux`), WebAssembly
+/// (`Wasm32Unknown`, `Wasm32Wasi`), and bare-metal Thumbv7em (`Thumbv7emNoneEabihf`) preserve
+/// `llvm_scalar_row(s).c_ext` (`signext`/`zeroext`); standard AAPCS64 (`Aarch64Linux`,
+/// `Aarch64Windows`) and Win64 (`X86_64Windows`) emit none.
 pub fn c_extension_for(t: LlvmTarget, s: BirScalar) -> str {
     match target_profile(t).c_narrow_int_ext {
         CNarrowIntExt.SignZeroExt => llvm_scalar_row(s).c_ext,
@@ -105,7 +106,7 @@ pub fn c_extension_for(t: LlvmTarget, s: BirScalar) -> str {
 
 /// Target-aware C ABI extension attribute for `_Bool` (`i1`), projected from `TARGET_PROFILES`:
 /// standard AAPCS64 (`Aarch64Linux`, `Aarch64Windows`) passes/returns plain `i1`; Darwin,
-/// x86-64 System V, Win64 (`X86_64Windows`), and WebAssembly emit `"zeroext"`.
+/// x86-64 System V, Win64 (`X86_64Windows`), WebAssembly, and bare-metal Thumbv7em emit `"zeroext"`.
 pub fn c_bool_ext_for(t: LlvmTarget) -> str {
     match target_profile(t).c_bool_ext {
         CBoolExt.ZeroExt => "zeroext",

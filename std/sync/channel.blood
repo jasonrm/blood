@@ -369,7 +369,7 @@ pub fn Channel.new<T: ?Discard + std.Portable>(cap: u64) -> Channel<T> {
     let off = chan_off<T>();
     let ptr = shared_alloc_box(off, std.mem.size_of<ChanCell<T>>());
     let align_t = std.mem.align_of<T>();
-    let rp: u64 = if std.perf.steps() == 0 && std.os.target_os() != 3 && cap > 0 && cap <= RING_MAX_CAP && (cap & (cap - 1)) == 0 && align_t <= 16 {
+    let rp: u64 = if std.perf.steps() == 0 && std.os.target_os() < 3 && cap > 0 && cap <= RING_MAX_CAP && (cap & (cap - 1)) == 0 && align_t <= 16 {
         let vo = ring_align_up(8, align_t);
         let raw_s = ring_align_up(vo + std.mem.size_of<T>(), 16);
         let stride = if cap <= 64 && raw_s < 128 { 128 } else { raw_s };
@@ -781,7 +781,7 @@ priv fn chan_spin_until_changed(seq_a: u64, seq: u32) -> bool {
 /// pool page reports effective target `> 1` (mirroring `pool_target_on`).
 @inline
 priv fn chan_can_spin() -> bool {
-    if std.perf.steps() != 0 || std.os.target_os() == 3 { return false }
+    if std.perf.steps() != 0 || std.os.target_os() >= 3 { return false }
     let cpus = std.rt.atomic_load_at<u64>(std.rt.root_at(std.rt.ROOT_POOL_CPUS), Ordering.Relaxed);
     if cpus == 1 { return false }
     let page = std.rt.atomic_load_at<u64>(std.rt.root_at(std.rt.ROOT_POOL_PAGE), Ordering.Relaxed);
@@ -1882,7 +1882,7 @@ priv fn chan_park_fiber(a: ChanAddrs, seq: u32, timer: u64) -> std.Result<(), Re
 /// timed park cannot lose a wakeup; under VM fibers it parks on `not_empty` raced against a
 /// virtual-clock timer fiber so sends and closes wake promptly.
 priv fn chan_recv_timeout<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64, timeout_ns: u64) -> std.Result<T, RecvTimeoutError> {
-    let deadline: u64 = if timeout_ns == 0u64 || rp == 0u64 || std.rt.fibers_active() || std.os.target_os() == 3u8 {
+    let deadline: u64 = if timeout_ns == 0u64 || rp == 0u64 || std.rt.fibers_active() || std.os.target_os() >= 3u8 {
         0u64
     } else {
         std.rt.add_sat_u64(std.rt.monotonic_ns(), timeout_ns)
@@ -1938,7 +1938,7 @@ priv fn chan_recv_timeout<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64, tim
         }
     }
     // On WASM, `park_u32_timeout` returns immediately and `monotonic_ns` stays 0.
-    if std.os.target_os() == 3u8 {
+    if std.os.target_os() >= 3u8 {
         return std.Result<T, RecvTimeoutError>.Err { error: RecvTimeoutError.Timeout }
     }
     let wait_deadline: u64 = if deadline != 0u64 { deadline } else { std.rt.add_sat_u64(std.rt.monotonic_ns(), timeout_ns) };

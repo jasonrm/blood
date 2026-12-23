@@ -77,7 +77,7 @@ priv fn emit_cc_in_process_with_knobs(purpose: blood.drive_core.EmitPurpose, tar
 /// (such as `"DEV_CC"` or `"TEST_CC"`).
 priv fn build_in_process_for(target: str, knob_suffix: str) -> bool needs { std.os.Libc } {
     let .Some(pt) = cc_target_resolved(target) else { return false }
-    if std.os.windows() || pt.is_coff() || pt.is_wasm() || pt.is_android() { return false }
+    if std.os.windows() || pt.is_coff() || pt.is_wasm() || pt.is_android() || pt.is_bare_metal() { return false }
     let knob = provide { std.sys.SystemEnv } { std.sys.env_knob(knob_suffix) } ?? ""
     if knob == "libllvm" { return true }
     if !std.os.linux() { return false }
@@ -115,7 +115,7 @@ priv fn release_build_in_process_with(target: str, lto: blood.drive_core.LtoMode
     if std.os.windows() || pt.is_coff() { return false }
     // Wasm Release is a ThinLTO link of clang bitcode and Android targets compile through the NDK
     // clang matching its sibling ld.lld; keep clang instead of host libLLVM.
-    if pt.is_wasm() || pt.is_android() { return false }
+    if pt.is_wasm() || pt.is_android() || pt.is_bare_metal() { return false }
     // `BLOOD_LTO` (thin or full) emits bitcode for the LTO link; libLLVM writes objects, so keep clang.
     if !(lto is blood.drive_core.LtoMode.Off) { return false }
     // PGO instruments or reads a profile in clang's own pipeline; libLLVM runs neither, so keep clang.

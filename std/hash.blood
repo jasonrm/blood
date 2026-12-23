@@ -241,7 +241,7 @@ priv fn mix_rows(
     mv0: simd<u32, 4>, mv1: simd<u32, 4>, mv2: simd<u32, 4>, mv3: simd<u32, 4>,
     c_lo: u32, c_hi: u32, block_len: u32, flags: u32,
 ) -> [simd<u32, 4>; 4] {
-    if std.os.target_os() == 3u8 {
+    if std.os.target_os() >= 3u8 {
         return mix_rows_scalar(cv0, cv1, mv0, mv1, mv2, mv3, c_lo, c_hi, block_len, flags)
     }
     mix_rows_x4(cv0, cv1, mv0, mv1, mv2, mv3, c_lo, c_hi, block_len, flags)
@@ -1427,7 +1427,7 @@ pub fn std.hash.Blake3.update(mut h: std.hash.Blake3, bytes: [u8]) {
     }
     let at: u64 = if h.block_len > 0 || h.blocks > 0 { finish_partial_chunk(mut h, bytes) } else { 0 }
     if at == len { return }
-    if std.os.target_os() == 3u8 {
+    if std.os.target_os() >= 3u8 {
         // wasm32 SIMD is 128-bit: keep leaf and parent batches 4-wide in `simd<u32, 4>`
         // registers (`gstack4`) so aligned streams merge parents 4-wide in place and the
         // 16- and 8-wide kernels prune away completely.
@@ -1628,7 +1628,7 @@ priv fn hash_multi_chunk(key: [u32; 8], flags: u32, bytes: [u8]) -> [u8; 32] {
         let o: Blake3Output = parent_output(parent_cv(cvs[0], cvs[1], key, flags), parent_cv(cvs[2], cvs[3], key, flags), key, flags)
         return words_to_bytes32(compress_cv(o.cv, o.block, 0, o.block_len, o.flags | ROOT))
     }
-    if std.os.target_os() == 3u8 {
+    if std.os.target_os() >= 3u8 {
         if len < 4 * CHUNK_LEN {
             let h: std.hash.Blake3 = hasher(key, flags)
             h.update(bytes)
@@ -1890,7 +1890,7 @@ priv fn subtree_cv(key: [u32; 8], flags: u32, bytes: [u8], counter: u64) -> [u32
             key, flags)
     }
     if n_chunks == 4 { return collapse4_to_cv(compress_4chunks_x4(key, bytes, 0, counter, flags), key, flags) }
-    if std.os.target_os() == 3u8 {
+    if std.os.target_os() >= 3u8 {
         if n_chunks <= GSTACK4_CHUNKS { return subtree_cv_x4_span(key, flags, bytes, 0, n_chunks, counter) }
         let span_bytes: u64 = GSTACK4_CHUNKS * CHUNK_LEN
         let stack: [[u32; 8]; 54] = [[0u32; 8]; 54]
@@ -2051,7 +2051,7 @@ priv fn hash_multi_chunk_keyed(key: [u32; 8], flags: u32, bytes: [u8]) -> [u8; 3
         blake3_wipe_words(mut p0); blake3_wipe_words(mut p1); blake3_wipe_output(mut o)
         return out
     }
-    if std.os.target_os() != 3u8 {
+    if std.os.target_os() < 3u8 {
         if len == 8 * CHUNK_LEN {
             let g: [[u32; 8]; 8] = [[0u32; 8]; 8]
             compress_8chunks_into(mut g, key, bytes, 0, 0, flags)

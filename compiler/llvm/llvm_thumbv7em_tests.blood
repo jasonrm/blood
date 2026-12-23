@@ -1,0 +1,199 @@
+/// AAPCS32-VFP (`thumbv7em-none-eabihf`) C ABI and 32-bit FFI classification tests, covering narrow
+/// integer/bool extensions, target-sized C integers, OS symbol stubbing, 1..4 `f32`/`f64` HFAs,
+/// excluded `f16`/SIMD aggregates, 1/2/3/4-byte scalar returns, `> 4`-byte `sret` returns,
+/// `[N x i32]`/`[N x i64]` coerced parameters (using unadjusted alignment), `> 64`-byte `byval`
+/// parameters, variadic HFA degradation (both param and return), and trampoline staging.
+namespace compiler
+
+/// Types 0..7 are u8, u16, u32, u64, f16, f32, f64, `simd<f32, 2>`.
+priv fn t7_module() -> BirModule {
+    let m: BirModule = empty_module()
+    for s in [BirScalar.U8, BirScalar.U16, BirScalar.U32, BirScalar.U64, BirScalar.F16, BirScalar.F32, BirScalar.F64] {
+        m.types.push(ty_scalar(s))
+    }
+    m.types.push(BirTypeNode.Simd { lane: BirScalar.F32, width: 2 })
+    m
+}
+
+priv fn t7_struct(mut m: BirModule, tys: Vec<u32>, align: u32) -> u32 {
+    let def = m.refs.len().to_u32()
+    m.refs.push(tlayout(def.to_u64() + 1u64))
+    let fields: Vec<BirField> = []
+    for i in 0..tys.len() { fields.push(BirField { name: "f$i", ty: tys[i], align: 0 }) }
+    m.structs.push(BirStructDef { def, fields, field_ranges: no_ranges(), repr: BirRepr.C { nopad: false }, align })
+    m.struct_order.push(def)
+    m.types.push(BirTypeNode.Struct { def })
+    def
+}
+
+priv fn t7_array_ty(mut m: BirModule, elem: u32, len: u32) -> u32 {
+    let idx = m.types.len().to_u32()
+    m.types.push(BirTypeNode.Array { elem, len })
+    idx
+}
+
+priv fn t7_class(m: BirModule, def: u32, pos: CPos, hfa: AapcsHfa) -> CAgg fails { BodyGap } {
+    let memo: EmitMemo = emit_memo_at(m, PtrWidth.B32)
+    c_aggregate_abi_pos(m, mut memo, CAbi.Aapcs32Vfp, def, hfa, AapcsAlign.Unadjusted, pos)?
+}
+
+priv fn t7_sig(sym: str, params: Vec<CParam>, ret: CRet, variadic_from: Option<u8>) -> CSignature {
+    CSignature {
+        symbol: sym.clone(),
+        params: params.clone(),
+        ret,
+        kind: FfiKind.Plain,
+        errno: false,
+        variadic_from,
+        callbacks: [],
+    }
+}
+
+test "thumbv7em target profile, CAbi.Aapcs32Vfp, target ints, extensions, and OS stubs" {
+    let t = LlvmTarget.Thumbv7emNoneEabihf
+    assert c_abi(t) is CAbi.Aapcs32Vfp
+    assert c_abi_ptr(CAbi.Aapcs32Vfp) is PtrWidth.B32
+    assert c_abi_name(CAbi.Aapcs32Vfp) == "Aapcs32Vfp"
+    assert c_slice_size_ty(CAbi.Aapcs32Vfp) == "i32"
+    assert target_is_freestanding(t)
+    assert target_is_bare_metal(t)
+    assert !target_has_tls(t)
+    assert c_target_int_bits(t, CTargetIntKind.Long) == 32u64
+    assert c_target_int_bits(t, CTargetIntKind.Size) == 32u64
+    assert c_target_int_bits(t, CTargetIntKind.Nfds) == 32u64
+    assert c_target_int_bits(t, CTargetIntKind.Off) == 64u64
+    assert c_extension_for(t, BirScalar.I8) == "signext"
+    assert c_extension_for(t, BirScalar.U8) == "zeroext"
+    assert c_extension_for(t, BirScalar.I16) == "signext"
+    assert c_extension_for(t, BirScalar.U16) == "zeroext"
+    assert c_bool_ext_for(t) == "zeroext"
+    assert target_lacks_c_symbol(t, "kqueue")
+    assert target_lacks_c_symbol(t, "epoll_wait")
+    assert !target_lacks_c_symbol(t, "memcpy")
+}
+
+test "AAPCS32-VFP classifies HFAs (1..4 f32/f64 only), excluding f16, SIMD, mixed, and 5-field structs" {
+    let m = t7_module()
+    let empty = t7_struct(mut m, [], 0)
+    let f1 = t7_struct(mut m, [5], 0)
+    let f2 = t7_struct(mut m, [5, 5], 0)
+    let f3 = t7_struct(mut m, [5, 5, 5], 0)
+    let f4 = t7_struct(mut m, [5, 5, 5, 5], 0)
+    let f5 = t7_struct(mut m, [5, 5, 5, 5, 5], 0)
+    let d1 = t7_struct(mut m, [6], 0)
+    let d4 = t7_struct(mut m, [6, 6, 6, 6], 0)
+    let d5 = t7_struct(mut m, [6, 6, 6, 6, 6], 0)
+    let h1 = t7_struct(mut m, [4], 0)
+    let h2 = t7_struct(mut m, [4, 4], 0)
+    let v1 = t7_struct(mut m, [7], 0)
+    let mixed = t7_struct(mut m, [5, 2], 0)
+
+    let ez = t7_class(m, empty, CPos.Param, AapcsHfa.Allow)?
+    assert ez.pass is CPass.ZeroSized && ez.ret == "void" && ez.arg == ""
+    let ez_r = t7_class(m, empty, CPos.Ret, AapcsHfa.Allow)?
+    assert ez_r.pass is CPass.ZeroSized && ez_r.ret == "void"
+
+    for pair in [(f1, "[1 x float]", 4u64), (f2, "[2 x float]", 8u64), (f3, "[3 x float]", 12u64), (f4, "[4 x float]", 16u64), (d1, "[1 x double]", 8u64), (d4, "[4 x double]", 32u64)] {
+        let (def, want, sz): (u32, str, u64) = pair
+        let p = t7_class(m, def, CPos.Param, AapcsHfa.Allow)?
+        let r = t7_class(m, def, CPos.Ret, AapcsHfa.Allow)?
+        assert p.pass is CPass.Hfa && p.ty == want && p.arg == want && p.regs == sz
+        assert r.pass is CPass.Hfa && r.ret == want && r.regs == sz
+    }
+
+    let f5p = t7_class(m, f5, CPos.Param, AapcsHfa.Allow)?
+    let f5r = t7_class(m, f5, CPos.Ret, AapcsHfa.Allow)?
+    assert f5p.pass is CPass.Coerced && f5p.ty == "[5 x i32]" && f5p.regs == 20u64
+    assert f5r.pass is CPass.Memory && f5r.align == 4u64
+
+    let d5p = t7_class(m, d5, CPos.Param, AapcsHfa.Allow)?
+    let d5r = t7_class(m, d5, CPos.Ret, AapcsHfa.Allow)?
+    assert d5p.pass is CPass.Coerced && d5p.ty == "[5 x i64]" && d5p.regs == 40u64
+    assert d5r.pass is CPass.Memory && d5r.align == 8u64
+
+    // `f16`/`half` is excluded from HFA on thumbv7em (+fp16 without +fullfp16).
+    let h1p = t7_class(m, h1, CPos.Param, AapcsHfa.Allow)?
+    let h1r = t7_class(m, h1, CPos.Ret, AapcsHfa.Allow)?
+    assert h1p.pass is CPass.Coerced && h1p.ty == "[1 x i32]"
+    assert h1r.pass is CPass.Scalar && h1r.ret == "i16"
+    let h2p = t7_class(m, h2, CPos.Param, AapcsHfa.Allow)?
+    let h2r = t7_class(m, h2, CPos.Ret, AapcsHfa.Allow)?
+    assert h2p.pass is CPass.Coerced && h2p.ty == "[1 x i32]"
+    assert h2r.pass is CPass.Scalar && h2r.ret == "i32"
+
+    // SIMD vectors and mixed float/int structs are excluded from HFA.
+    let v1p = t7_class(m, v1, CPos.Param, AapcsHfa.Allow)?
+    let v1r = t7_class(m, v1, CPos.Ret, AapcsHfa.Allow)?
+    assert v1p.pass is CPass.Coerced && v1p.ty == "[1 x i64]"
+    assert v1r.pass is CPass.Memory
+    let mp = t7_class(m, mixed, CPos.Param, AapcsHfa.Allow)?
+    let mr = t7_class(m, mixed, CPos.Ret, AapcsHfa.Allow)?
+    assert mp.pass is CPass.Coerced && mp.ty == "[2 x i32]"
+    assert mr.pass is CPass.Memory
+}
+
+test "AAPCS32-VFP non-HFA returns, unadjusted coerced params, byval threshold, and 3B carrier slot" {
+    let m = t7_module()
+    let s1 = t7_struct(mut m, [0], 0)
+    let s2 = t7_struct(mut m, [1], 0)
+    let s3 = t7_struct(mut m, [0, 0, 0], 0)
+    let s4 = t7_struct(mut m, [2], 0)
+    let s5 = t7_struct(mut m, [t7_array_ty(mut m, 0, 5)], 0)
+    let s8 = t7_struct(mut m, [2, 2], 0)
+    let s8a8 = t7_struct(mut m, [3], 0)
+    let s8_inner4_a8 = t7_struct(mut m, [2, 2], 8)
+    let s12a8 = t7_struct(mut m, [2, 2, 2], 8)
+    let s16a4_8 = t7_struct(mut m, [2, 3], 0)
+    let s64 = t7_struct(mut m, [t7_array_ty(mut m, 2, 16)], 0)
+    let s65 = t7_struct(mut m, [t7_array_ty(mut m, 0, 65)], 0)
+
+    assert t7_class(m, s1, CPos.Ret, AapcsHfa.Allow)?.ret == "i8"
+    assert t7_class(m, s2, CPos.Ret, AapcsHfa.Allow)?.ret == "i16"
+    let s3r = t7_class(m, s3, CPos.Ret, AapcsHfa.Allow)?
+    assert s3r.pass is CPass.Scalar && s3r.ret == "i32" && s3r.size == 3u64 && s3r.regs == 4u64
+    assert tramp_carrier_alloc_size(s3r, 4u64)? == 4u64
+    assert t7_class(m, s4, CPos.Ret, AapcsHfa.Allow)?.ret == "i32"
+    assert t7_class(m, s5, CPos.Ret, AapcsHfa.Allow)?.pass is CPass.Memory
+    assert t7_class(m, s8, CPos.Ret, AapcsHfa.Allow)?.pass is CPass.Memory
+    assert t7_class(m, s64, CPos.Ret, AapcsHfa.Allow)?.pass is CPass.Memory
+
+    assert t7_class(m, s1, CPos.Param, AapcsHfa.Allow)?.ty == "[1 x i32]"
+    assert t7_class(m, s3, CPos.Param, AapcsHfa.Allow)?.ty == "[1 x i32]"
+    assert t7_class(m, s5, CPos.Param, AapcsHfa.Allow)?.ty == "[2 x i32]"
+    assert t7_class(m, s8, CPos.Param, AapcsHfa.Allow)?.ty == "[2 x i32]"
+    assert t7_class(m, s8a8, CPos.Param, AapcsHfa.Allow)?.ty == "[1 x i64]"
+    assert t7_class(m, s8_inner4_a8, CPos.Param, AapcsHfa.Allow)?.ty == "[2 x i32]"
+    assert t7_class(m, s12a8, CPos.Param, AapcsHfa.Allow)?.ty == "[4 x i32]"
+    assert t7_class(m, s16a4_8, CPos.Param, AapcsHfa.Allow)?.ty == "[2 x i64]"
+    let s64p = t7_class(m, s64, CPos.Param, AapcsHfa.Allow)?
+    assert s64p.pass is CPass.Coerced && s64p.ty == "[16 x i32]" && s64p.regs == 64u64
+    assert tramp_carrier_alloc_size(s64p, 4u64)? == 64u64
+
+    let s65p = t7_class(m, s65, CPos.Param, AapcsHfa.Allow)?
+    assert s65p.pass is CPass.ByVal && s65p.arg_align == 4u64 && s65p.arg.contains("byval(") && s65p.arg.contains("align 4")
+}
+
+test "AAPCS32-VFP degrades variadic HFAs on both parameters and returns and formats extern_c_sig" {
+    let m = t7_module()
+    let f2 = t7_struct(mut m, [5, 5], 0)
+    let memo: EmitMemo = emit_memo_at(m, PtrWidth.B32)
+    let t = LlvmTarget.Thumbv7emNoneEabihf
+
+    let fixed_sig = t7_sig("f_hfa", [CParam.StructVal { def: f2 }], CRet.StructVal { def: f2 }, .None)
+    let fixed_cs = extern_c_sig(m, mut memo, t, fixed_sig)?
+    assert fixed_cs.ret == "[2 x float]" && fixed_cs.params == "[2 x float]"
+
+    let var_sig = t7_sig("f_var", [CParam.Int { scalar: BirScalar.I32 }, CParam.StructVal { def: f2 }], CRet.StructVal { def: f2 }, .Some(2u8))
+    let var_sa = c_sig_abi(m, mut memo, t, var_sig)?
+    assert (var_sa.ret.clone() ?? fail BodyGap { reason: "missing ret" }).pass is CPass.Memory
+    let vp = c_param_agg(var_sa, 1u64)?
+    assert vp.pass is CPass.Coerced && vp.ty == "[2 x i32]"
+    let var_cs = extern_c_sig(m, mut memo, t, var_sig)?
+    assert var_cs.ret == "void"
+    assert var_cs.params.contains("sret(") && var_cs.params.contains("[2 x i32]") && var_cs.params.contains("...")
+
+    let narrow_sig = t7_sig("f_narrow", [CParam.Int { scalar: BirScalar.I8 }, CParam.Int { scalar: BirScalar.U16 }], CRet.Int { scalar: BirScalar.I8 }, .None)
+    let narrow_cs = extern_c_sig(m, mut memo, t, narrow_sig)?
+    assert narrow_cs.ret == "signext i8"
+    assert narrow_cs.params == "i8 signext, i16 zeroext"
+}

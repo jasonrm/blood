@@ -228,11 +228,13 @@ priv fn ct_op_target_os(
         compiler.BirTypeNode.Enum { def } => {
             let .Some(ei) = ct_find_enum_cx(m, mut cx, def) else { return false }
             let ed = m.enums[ei]
-            if ed.variants.len() != 4u64 || os.to_u64() >= 4u64 { return false }
+            if (ed.variants.len() != 4u64 && ed.variants.len() != 5u64) || os.to_u64() >= 5u64 { return false }
             for v in ed.variants { if v.fields.len() != 0u64 { return false } }
             if items >= CT_FOLD_MAX_ITEMS { return false }
             items += 1u64
-            blood.eval.heap_put_move(mut heap, blood.eval.Cell.Enum { variant: os.to_u32(), fields: [] })
+            // compat: expires: 2027-01-22 (#2044) drop clamp once seed.json pins std.os.Os with None
+            let v_os: u32 = if os == 4u8 && ed.variants.len() == 4u64 { 3u32 } else { os.to_u32() }
+            blood.eval.heap_put_move(mut heap, blood.eval.Cell.Enum { variant: v_os, fields: [] })
         },
         compiler.BirTypeNode.Unit | compiler.BirTypeNode.Bool | compiler.BirTypeNode.Scalar { .. } | compiler.BirTypeNode.Struct { .. }
         | compiler.BirTypeNode.Tuple { .. } | compiler.BirTypeNode.Array { .. } | compiler.BirTypeNode.Slice { .. }

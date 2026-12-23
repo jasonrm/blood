@@ -912,7 +912,9 @@ priv fn eval_inst(m: compiler.BirModule, index: Vec<Option<u32>>, bb: u64, ip: u
                 Option.None => false
             }
             if is_enum {
-                eval_set(mut f, dst, move heap_own(mut h, move Cell.Enum { variant: os.to_u32(), fields: [] }, mut clk, f)?)?
+                // compat: expires: 2027-01-22 (#2044) drop clamp once seed.json pins std.os.Os with None
+                let v_os: u32 = if os == 4u8 { 3u32 } else { os.to_u32() }
+                eval_set(mut f, dst, move heap_own(mut h, move Cell.Enum { variant: v_os, fields: [] }, mut clk, f)?)?
             } else {
                 eval_set(mut f, dst, move Val.Bits { bits: os.to_u64() })?
             }

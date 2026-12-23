@@ -1,0 +1,222 @@
+/// Bare-metal ARM Cortex-M4F/M7 (`thumbv7em-none-eabihf`) runtime seam over
+/// `compiler/llvm/runtime/freestanding.blood`.
+///
+/// Supplies linker-script heap bounds (`@__blood_heap_start`..`@__blood_heap_end`), weak
+/// non-recursive ARM EABI memory routines (`@__aeabi_mem*`), and weak single-core
+/// PRIMASK-guarded 64-bit atomics (`@__atomic_*_8`).
+namespace compiler;
+
+/// Freestanding Thumbv7em bare-metal runtime emission seam for `RtInput`.
+pub trait ThumbRtEmit {
+    /// Emit the self-contained freestanding `thumbv7em-none-eabihf` shared runtime IR (`rt.ll`).
+    fn emit_thumb_rt_ir(rt: Self) -> str fails { BodyGap }
+}
+
+impl ThumbRtEmit for RtInput {
+    fn emit_thumb_rt_ir(rt: RtInput) -> str fails { BodyGap } {
+        thumb_rt_ir(rt)?
+    }
+}
+
+priv fn thumb_rt_ir(rt: RtInput) -> str fails { BodyGap } {
+    if rt.mode is RtMode.Shared {
+        fail BodyGap { reason: "shared runtime is supplied by the host" }
+    }
+    if !(target_from_name_or_triple(rt.target.trim()) is .Some(parsed) && parsed.target is LlvmTarget.Thumbv7emNoneEabihf) {
+        fail BodyGap { reason: "freestanding Thumb runtime requires thumbv7em-none-eabihf, got ${rt.target}" }
+    }
+    freestanding_rt_ir(rt, LlvmTarget.Thumbv7emNoneEabihf, thumb_linker_heap_page_source())?
+}
+
+/// Linker-script-bounded heap page source: starts at `@__blood_heap_start` and allows growth up
+/// to `@__blood_heap_end` (rejecting inverted bounds or addresses above `4294967280`).
+priv fn thumb_linker_heap_page_source() -> FreestandingPageSource {
+    FreestandingPageSource {
+        intrinsics: [],
+        global_decls: "@__blood_heap_start = external hidden global i8\n@__blood_heap_end = external hidden global i8\n",
+        heap_base_sym: "@__blood_heap_start",
+        grow_to_blocks: [
+            ("entry", ["%hi = icmp ugt i64 %end64, 4294967280", "br i1 %hi, label %fail, label %chk"]),
+            ("chk", [
+                "%hs32 = ptrtoint ptr @__blood_heap_start to i32",
+                "%he32 = ptrtoint ptr @__blood_heap_end to i32",
+                "%hs64 = zext i32 %hs32 to i64",
+                "%he64 = zext i32 %he32 to i64",
+                "%valid_bounds = icmp uge i64 %he64, %hs64",
+                "%fits = icmp ule i64 %end64, %he64",
+                "%ok_all = and i1 %valid_bounds, %fits",
+                "br i1 %ok_all, label %ok, label %fail",
+            ]),
+            ("ok", ["ret i1 true"]),
+            ("fail", ["ret i1 false"]),
+        ],
+    }
+}
+
+/// Emit one PRIMASK-guarded 64-bit atomic read-modify-write helper.
+priv fn push_thumb_atomic_rmw_8(mut out: str, link: str, name: str, op_ir: str) {
+    push_ir_fn(mut out, "define weak ${link}i64 @${name}(ptr %p, i64 %v, i32 %mo) #0", [
+        ("entry", [
+            "%pm = call i32 asm sideeffect \"mrs $$0, primask\\0Acpsid i\", \"=r,~{memory}\"()",
+            "%old = load i64, ptr %p, align 4",
+            op_ir.clone(),
+            "store i64 %next, ptr %p, align 4",
+            "call void asm sideeffect \"msr primask, $$0\", \"r,~{memory}\"(i32 %pm)",
+            "ret i64 %old",
+        ]),
+    ])
+}
+
+/// Append weak non-recursive ARM EABI memory routines (`@__aeabi_memcpy*`, `@__aeabi_memmove*`,
+/// `@__aeabi_memset*`, `@__aeabi_memclr*`) and single-core PRIMASK-guarded 64-bit atomic helpers
+/// (`@__atomic_*_8`). All memory helpers use explicit byte loops under `#0` (`"no-builtins"`) and
+/// never emit `@llvm.memcpy`, `@llvm.memmove`, or `@llvm.memset` calls.
+pub fn push_thumb_aeabi_and_atomic_builtins(mut out: str, link: str) {
+    push_ir_fn(mut out, "define weak ${link}void @__aeabi_memcpy(ptr %dst, ptr nocapture readonly %src, i32 %n) #0", [
+        ("entry", ["%empty = icmp eq i32 %n, 0", "br i1 %empty, label %done, label %loop"]),
+        ("loop", [
+            "%i = phi i32 [ 0, %entry ], [ %next, %loop ]",
+            "%sp = getelementptr inbounds i8, ptr %src, i32 %i",
+            "%dp = getelementptr inbounds i8, ptr %dst, i32 %i",
+            "%b = load i8, ptr %sp, align 1",
+            "store i8 %b, ptr %dp, align 1",
+            "%next = add nuw i32 %i, 1",
+            "%more = icmp ult i32 %next, %n",
+            "br i1 %more, label %loop, label %done",
+        ]),
+        ("done", ["ret void"]),
+    ])
+    for suffix in ["4", "8"] {
+        push_ir_fn(mut out, "define weak ${link}void @__aeabi_memcpy${suffix}(ptr %dst, ptr nocapture readonly %src, i32 %n) #0", [
+            ("entry", ["tail call void @__aeabi_memcpy(ptr %dst, ptr %src, i32 %n)", "ret void"]),
+        ])
+    }
+
+    push_ir_fn(mut out, "define weak ${link}void @__aeabi_memmove(ptr %dst, ptr nocapture readonly %src, i32 %n) #0", [
+        ("entry", [
+            "%empty = icmp eq i32 %n, 0",
+            "%da = ptrtoint ptr %dst to i32",
+            "%sa = ptrtoint ptr %src to i32",
+            "%same = icmp eq i32 %da, %sa",
+            "%skip = or i1 %empty, %same",
+            "br i1 %skip, label %done, label %dir",
+        ]),
+        ("dir", [
+            "%fwd = icmp ult i32 %da, %sa",
+            "br i1 %fwd, label %fwd_loop, label %bwd_loop",
+        ]),
+        ("fwd_loop", [
+            "%fi = phi i32 [ 0, %dir ], [ %fnext, %fwd_loop ]",
+            "%fsp = getelementptr inbounds i8, ptr %src, i32 %fi",
+            "%fdp = getelementptr inbounds i8, ptr %dst, i32 %fi",
+            "%fb = load i8, ptr %fsp, align 1",
+            "store i8 %fb, ptr %fdp, align 1",
+            "%fnext = add nuw i32 %fi, 1",
+            "%fmore = icmp ult i32 %fnext, %n",
+            "br i1 %fmore, label %fwd_loop, label %done",
+        ]),
+        ("bwd_loop", [
+            "%bi = phi i32 [ %n, %dir ], [ %bidx, %bwd_loop ]",
+            "%bidx = sub i32 %bi, 1",
+            "%bsp = getelementptr inbounds i8, ptr %src, i32 %bidx",
+            "%bdp = getelementptr inbounds i8, ptr %dst, i32 %bidx",
+            "%bb = load i8, ptr %bsp, align 1",
+            "store i8 %bb, ptr %bdp, align 1",
+            "%bmore = icmp ne i32 %bidx, 0",
+            "br i1 %bmore, label %bwd_loop, label %done",
+        ]),
+        ("done", ["ret void"]),
+    ])
+    for suffix in ["4", "8"] {
+        push_ir_fn(mut out, "define weak ${link}void @__aeabi_memmove${suffix}(ptr %dst, ptr nocapture readonly %src, i32 %n) #0", [
+            ("entry", ["tail call void @__aeabi_memmove(ptr %dst, ptr %src, i32 %n)", "ret void"]),
+        ])
+    }
+
+    // ARM RTABI argument order: (dst, n, c) — NOT C's (dst, c, n).
+    push_ir_fn(mut out, "define weak ${link}void @__aeabi_memset(ptr %dst, i32 %n, i32 %c) #0", [
+        ("entry", [
+            "%empty = icmp eq i32 %n, 0",
+            "%b = trunc i32 %c to i8",
+            "br i1 %empty, label %done, label %loop",
+        ]),
+        ("loop", [
+            "%i = phi i32 [ 0, %entry ], [ %next, %loop ]",
+            "%dp = getelementptr inbounds i8, ptr %dst, i32 %i",
+            "store i8 %b, ptr %dp, align 1",
+            "%next = add nuw i32 %i, 1",
+            "%more = icmp ult i32 %next, %n",
+            "br i1 %more, label %loop, label %done",
+        ]),
+        ("done", ["ret void"]),
+    ])
+    for suffix in ["4", "8"] {
+        push_ir_fn(mut out, "define weak ${link}void @__aeabi_memset${suffix}(ptr %dst, i32 %n, i32 %c) #0", [
+            ("entry", ["tail call void @__aeabi_memset(ptr %dst, i32 %n, i32 %c)", "ret void"]),
+        ])
+    }
+
+    push_ir_fn(mut out, "define weak ${link}void @__aeabi_memclr(ptr %dst, i32 %n) #0", [
+        ("entry", ["%empty = icmp eq i32 %n, 0", "br i1 %empty, label %done, label %loop"]),
+        ("loop", [
+            "%i = phi i32 [ 0, %entry ], [ %next, %loop ]",
+            "%dp = getelementptr inbounds i8, ptr %dst, i32 %i",
+            "store i8 0, ptr %dp, align 1",
+            "%next = add nuw i32 %i, 1",
+            "%more = icmp ult i32 %next, %n",
+            "br i1 %more, label %loop, label %done",
+        ]),
+        ("done", ["ret void"]),
+    ])
+    for suffix in ["4", "8"] {
+        push_ir_fn(mut out, "define weak ${link}void @__aeabi_memclr${suffix}(ptr %dst, i32 %n) #0", [
+            ("entry", ["tail call void @__aeabi_memclr(ptr %dst, i32 %n)", "ret void"]),
+        ])
+    }
+
+    push_ir_fn(mut out, "define weak ${link}i64 @__atomic_load_8(ptr %p, i32 %mo) #0", [
+        ("entry", [
+            "%pm = call i32 asm sideeffect \"mrs $$0, primask\\0Acpsid i\", \"=r,~{memory}\"()",
+            "%v = load i64, ptr %p, align 4",
+            "call void asm sideeffect \"msr primask, $$0\", \"r,~{memory}\"(i32 %pm)",
+            "ret i64 %v",
+        ]),
+    ])
+    push_ir_fn(mut out, "define weak ${link}void @__atomic_store_8(ptr %p, i64 %val, i32 %mo) #0", [
+        ("entry", [
+            "%pm = call i32 asm sideeffect \"mrs $$0, primask\\0Acpsid i\", \"=r,~{memory}\"()",
+            "store i64 %val, ptr %p, align 4",
+            "call void asm sideeffect \"msr primask, $$0\", \"r,~{memory}\"(i32 %pm)",
+            "ret void",
+        ]),
+    ])
+    push_ir_fn(mut out, "define weak ${link}i64 @__atomic_exchange_8(ptr %p, i64 %val, i32 %mo) #0", [
+        ("entry", [
+            "%pm = call i32 asm sideeffect \"mrs $$0, primask\\0Acpsid i\", \"=r,~{memory}\"()",
+            "%old = load i64, ptr %p, align 4",
+            "store i64 %val, ptr %p, align 4",
+            "call void asm sideeffect \"msr primask, $$0\", \"r,~{memory}\"(i32 %pm)",
+            "ret i64 %old",
+        ]),
+    ])
+    push_ir_fn(mut out, "define weak ${link}zeroext i1 @__atomic_compare_exchange_8(ptr %p, ptr %exp, i64 %des, i32 %succ, i32 %fail) #0", [
+        ("entry", [
+            "%pm = call i32 asm sideeffect \"mrs $$0, primask\\0Acpsid i\", \"=r,~{memory}\"()",
+            "%cur = load i64, ptr %p, align 4",
+            "%e = load i64, ptr %exp, align 4",
+            "%ok = icmp eq i64 %cur, %e",
+            "br i1 %ok, label %match, label %mismatch",
+        ]),
+        ("match", ["store i64 %des, ptr %p, align 4", "br label %done"]),
+        ("mismatch", ["store i64 %cur, ptr %exp, align 4", "br label %done"]),
+        ("done", [
+            "call void asm sideeffect \"msr primask, $$0\", \"r,~{memory}\"(i32 %pm)",
+            "ret i1 %ok",
+        ]),
+    ])
+    push_thumb_atomic_rmw_8(mut out, link, "__atomic_fetch_add_8", "%next = add i64 %old, %v")
+    push_thumb_atomic_rmw_8(mut out, link, "__atomic_fetch_sub_8", "%next = sub i64 %old, %v")
+    push_thumb_atomic_rmw_8(mut out, link, "__atomic_fetch_and_8", "%next = and i64 %old, %v")
+    push_thumb_atomic_rmw_8(mut out, link, "__atomic_fetch_or_8", "%next = or i64 %old, %v")
+    push_thumb_atomic_rmw_8(mut out, link, "__atomic_fetch_xor_8", "%next = xor i64 %old, %v")
+}
