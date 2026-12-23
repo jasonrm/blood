@@ -323,7 +323,7 @@ priv fn checkout_edit(mut owner: blood.store_v2.Session, cmd: Command, request: 
         }
         delta_files.ops.push(op)
     }
-    checkout_edit_finish(mut owner, cmd, request, move base, delta_files, added, move touched, rule, lib, std_cache, demand, files, mut changed, mut prof, mut fallback, mut registry, mut sites)
+    checkout_edit_finish(mut owner, Option<str>.None, cmd, request, move base, delta_files, added, move touched, rule, lib, std_cache, demand, files, mut changed, mut prof, mut fallback, mut registry, mut sites)
 }
 
 priv fn checkout_edit_with_disk(mut disk: blood.drive_core.Disk, root: str, mut owner: blood.store_v2.Session, cmd: Command, request: blood.query.QueryRequest, now: CheckoutIndex, omitted: Set<u64>, delta: blood.ingest.IngestDelta, rule: blood.ingest.CommitRule, source_request: blood.emit.SourceRequest, lib: QueryStd, std_cache: Option<str>, demand: CheckoutTextUse, files: Map<str, blood_core.ContentDigest>, mut changed: Set<str>, mut prof: blood.drive_core.RunProfile, mut fallback: blood.drive_core.QueryFallback, mut registry: Vec<V2Decl>, mut sites: ImportSites) -> Option<Vec<blood_core.EditOp>> needs { std.os.Libc, std.sys.Fs } {
@@ -348,7 +348,7 @@ priv fn checkout_edit_with_disk(mut disk: blood.drive_core.Disk, root: str, mut 
         }
         delta_files.ops.push(op)
     }
-    checkout_edit_finish(mut owner, cmd, request, move base, delta_files, added, move touched, rule, lib, std_cache, demand, files, mut changed, mut prof, mut fallback, mut registry, mut sites)
+    checkout_edit_finish(mut owner, Option.Some(root.clone()), cmd, request, move base, delta_files, added, move touched, rule, lib, std_cache, demand, files, mut changed, mut prof, mut fallback, mut registry, mut sites)
 }
 
 priv fn qv2_decl_of(
@@ -628,7 +628,7 @@ priv fn checkout_edit_try_bind(
     .Some(CheckoutEditDraft { edited: move edited, edits: move edits, born_decls: move born_decls })
 }
 
-priv fn checkout_edit_finish(mut owner: blood.store_v2.Session, cmd: Command, request: blood.query.QueryRequest, move base: CheckoutEditBase, delta_files: blood.ingest.IngestDelta, added: Set<str>, move touched: Vec<str>, rule: blood.ingest.CommitRule, lib: QueryStd, std_cache: Option<str>, demand: CheckoutTextUse, files: Map<str, blood_core.ContentDigest>, mut changed: Set<str>, mut prof: blood.drive_core.RunProfile, mut fallback: blood.drive_core.QueryFallback, mut registry: Vec<V2Decl>, mut sites: ImportSites) -> Option<Vec<blood_core.EditOp>> needs { std.sys.Fs } {
+priv fn checkout_edit_finish(mut owner: blood.store_v2.Session, root_opt: Option<str>, cmd: Command, request: blood.query.QueryRequest, move base: CheckoutEditBase, delta_files: blood.ingest.IngestDelta, added: Set<str>, move touched: Vec<str>, rule: blood.ingest.CommitRule, lib: QueryStd, std_cache: Option<str>, demand: CheckoutTextUse, files: Map<str, blood_core.ContentDigest>, mut changed: Set<str>, mut prof: blood.drive_core.RunProfile, mut fallback: blood.drive_core.QueryFallback, mut registry: Vec<V2Decl>, mut sites: ImportSites) -> Option<Vec<blood_core.EditOp>> needs { std.sys.Fs } {
     let cur_pin = base.cur_pin
     let matched_seal = base.matched_seal
     let held_checkout = base.held_checkout
@@ -639,6 +639,22 @@ priv fn checkout_edit_finish(mut owner: blood.store_v2.Session, cmd: Command, re
     if kept is .Some && !qv2_mounted_delta_ok(lib, delta_files, added) { return .None }
     let state = move base.state
     let old = move state.observed
+    let scoped_sub: Option<Vec<V2Decl>> = .None
+    if demand is .Check && !keep_bytes && request.mode is .Incremental {
+        if root_opt is Option.Some(root) && cmd is .Check { names, .. } && names.len() != 0 {
+            if delta_files.ops.len() == 0 {
+                let wanted = [qv2_target(root, arg) for arg in names]
+                if qv2_scoped_decls_read(request.cache_dir, digest, slot, wanted) is .Some(sub) {
+                    let runtime = checkout_runtime(request.cache_dir, slot, digest) ?? return .None
+                    sites = ImportSites { sources: move state.sources, reuse: .Some((digest, move runtime)), reuse_slot: slot, scoped_decls_hit: true, seal: matched_seal, held_checkout }
+                    registry = move sub
+                    return .Some([])
+                }
+            } else if added.len() == 0 && kept is .None {
+                scoped_sub = qv2_scoped_decls_read(request.cache_dir, digest, slot, [qv2_target(root, arg) for arg in names])
+            }
+        }
+    }
     if delta_files.ops.len() == 0 && qv2_bare_accept(cmd) && demand is .Check {
         let runtime = if keep_bytes {
             let raw = catalog_bytes_in(request.cache_dir, slot, digest) ?? return .None
@@ -654,7 +670,8 @@ priv fn checkout_edit_finish(mut owner: blood.store_v2.Session, cmd: Command, re
         sites.held_checkout = held_checkout
         return .Some([])
     }
-    let lazy_ok = delta_files.ops.len() != 0 && added.len() == 0 && kept is .None && qv2_bare_accept(cmd) && demand is .Check
+    let lazy_ok = delta_files.ops.len() != 0 && added.len() == 0 && kept is .None &&
+        (qv2_bare_accept(cmd) || scoped_sub is .Some(_)) && demand is .Check
     let catalog_t0 = qv2_sub_begin(prof)
     let raw: Vec<u8> = []
     let has_raw = false
@@ -830,7 +847,12 @@ priv fn checkout_edit_finish(mut owner: blood.store_v2.Session, cmd: Command, re
         sites.reuse_slot = slot
         if keep_bytes || saw_corrupt_index { sites.reuse_bytes = .Some(move raw) }
         sites.held_checkout = held_checkout
-        registry = move decls
+        if move scoped_sub is .Some(sub) && decls.len() == 0 {
+            sites.scoped_decls_hit = true
+            registry = move sub
+        } else {
+            registry = move decls
+        }
         return .Some(edits)
     }
     // A new layout publishes a new name table (with any born declarations) and new pages: the
@@ -1017,7 +1039,7 @@ fn qv2_admit_checkout_with(mut disk: blood.drive_core.Disk, inv: CliInvocation, 
 }
 
 priv fn qv2_admit_and_stage_checkout(mut disk: blood.drive_core.Disk, inv: CliInvocation, root: str, mut lib: QueryStd, mut owner: blood.store_v2.Session, mut q: blood.query.QueryRequest, mut prof: blood.drive_core.RunProfile, mut phase: blood.drive_core.ProfileSpan, move stage_target: blood.query.CloseTarget) -> K2PreparedCheckout needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused, HostRefusal } {
-    qv2_admit_checkout_core(mut disk, inv, root, mut lib, mut owner, mut q, mut prof, mut phase, .Source, .Some(move stage_target))?
+    qv2_admit_checkout_core(mut disk, inv, root, mut lib, mut owner, mut q, mut prof, mut phase, .LazySource, .Some(move stage_target))?
 }
 
 priv fn qv2_admit_checkout_core(mut disk: blood.drive_core.Disk, inv: CliInvocation, root: str, mut lib: QueryStd, mut owner: blood.store_v2.Session, mut q: blood.query.QueryRequest, mut prof: blood.drive_core.RunProfile, mut phase: blood.drive_core.ProfileSpan, demand: CheckoutTextUse, move stage_cold_target: Option<blood.query.CloseTarget>) -> K2PreparedCheckout needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused, HostRefusal } {
