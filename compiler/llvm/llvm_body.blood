@@ -692,6 +692,7 @@ pub struct FnFlow {
     pub nowrap_adds: buf<u64> = std.buf.new(),
     pub nofull_pushes: buf<u64> = std.buf.new(),
     pub wide_muls: Vec<WideMulSite> = [],
+    pub thumb_complex: Vec<ThumbComplex> = [],
     pub loop_idioms: Vec<LoopIdiom> = [],
     pub buf_pushes: Vec<BufPushPlan> = [],
     pub cow_hoists: Vec<CowHoist> = [],

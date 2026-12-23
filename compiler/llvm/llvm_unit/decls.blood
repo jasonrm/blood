@@ -544,7 +544,11 @@ priv fn push_blame_decl_rows(mut rows: Vec<EmitRow>, m: BirModule, memo: EmitMem
 priv fn format_unit_attr_row(group: u16, unwind: UnitUnwind, target: LlvmTarget, mode: LocateMode, target_attrs: TargetCpuAttrs, sanitizer: Sanitizer, extra_attrs: str) -> EmitRow {
     let eff_unwind: UnitUnwind = if locate_line_tables(mode) && unwind is UnitUnwind.None { UnitUnwind.Tables } else { unwind }
     let san: str = match sanitizer.ir_attr() { .Some(attr) => " ${attr}", .None => "" }
-    let fp: str = if mode is LocateMode.Profile || sanitizer.requires_frame_pointer() { "all" } else { "non-leaf" }
+    // Bare-metal traps do not walk a frame chain. Free r7 for Thumb register allocation
+    // while preserving frame pointers for symbolic builds, profilers and sanitizers.
+    let fp: str = if mode is LocateMode.Profile || sanitizer.requires_frame_pointer() { "all" }
+        else if target_is_bare_metal(target) && !locate_line_tables(mode) { "none" }
+        else { "non-leaf" }
     let probe = unit_stack_probe_attrs(target)
     let suffix = target_cpu_attr_suffix(target_attrs)
     EmitRow { kind: RowKind.Named, key: "attributes #${group}", text: "attributes #${group} = { ${unit_unwind_words(eff_unwind)}${san} \"frame-pointer\"=\"${fp}\" \"less-precise-fpmad\"=\"false\" \"no-infs-fp-math\"=\"false\" \"no-nans-fp-math\"=\"false\" \"unsafe-fp-math\"=\"false\"${probe}${suffix}${extra_attrs} }\n" }

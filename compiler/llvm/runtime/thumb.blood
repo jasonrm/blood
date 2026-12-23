@@ -67,25 +67,64 @@ priv fn push_thumb_atomic_rmw_8(mut out: str, link: str, name: str, op_ir: str) 
     ])
 }
 
-/// Append weak non-recursive ARM EABI memory routines (`@__aeabi_memcpy*`, `@__aeabi_memmove*`,
-/// `@__aeabi_memset*`, `@__aeabi_memclr*`) and single-core PRIMASK-guarded 64-bit atomic helpers
-/// (`@__atomic_*_8`). All memory helpers use explicit byte loops under `#0` (`"no-builtins"`) and
-/// never emit `@llvm.memcpy`, `@llvm.memmove`, or `@llvm.memset` calls.
-pub fn push_thumb_aeabi_and_atomic_builtins(mut out: str, link: str) {
-    push_ir_fn(mut out, "define weak ${link}void @__aeabi_memcpy(ptr %dst, ptr nocapture readonly %src, i32 %n) #0", [
-        ("entry", ["%empty = icmp eq i32 %n, 0", "br i1 %empty, label %done, label %loop"]),
-        ("loop", [
-            "%i = phi i32 [ 0, %entry ], [ %next, %loop ]",
-            "%sp = getelementptr inbounds i8, ptr %src, i32 %i",
-            "%dp = getelementptr inbounds i8, ptr %dst, i32 %i",
-            "%b = load i8, ptr %sp, align 1",
-            "store i8 %b, ptr %dp, align 1",
-            "%next = add nuw i32 %i, 1",
-            "%more = icmp ult i32 %next, %n",
-            "br i1 %more, label %loop, label %done",
-        ]),
+/// Use word transfers only for aligned RAM. UNALIGN_TRP may be set, and even
+/// the EABI 4/8 variants accept byte counts with a partial word at the end.
+priv enum ThumbTransfer { Copy, Fill }
+
+priv fn push_thumb_transfer(mut out: str, link: str, op: ThumbTransfer) {
+    let entry: Vec<str> = ["%d = ptrtoint ptr %dst to i32"]
+    let words: Vec<str> = ["%w = phi i32 [ 0, %entry ], [ %wn, %words ]"]
+    // Volatile byte accesses prevent LLVM from widening the unaligned path.
+    let bytes: Vec<str> = ["%i = phi i32 [ %limit, %tail ], [ %next, %bytes ]"]
+    let sig = match op {
+        .Copy => {
+            entry.push("%s = ptrtoint ptr %src to i32")
+            entry.push("%addr = or i32 %d, %s")
+            entry.push("%low = and i32 %addr, 3")
+            words.push("%sw = getelementptr inbounds i8, ptr %src, i32 %w")
+            words.push("%word = load i32, ptr %sw, align 4")
+            bytes.push("%sp = getelementptr inbounds i8, ptr %src, i32 %i")
+            bytes.push("%b = load volatile i8, ptr %sp, align 1")
+            "memcpy(ptr %dst, ptr nocapture readonly %src, i32 %n)"
+        }
+        .Fill => {
+            entry.push("%low = and i32 %d, 3")
+            entry.push("%b = trunc i32 %c to i8")
+            entry.push("%byte = zext i8 %b to i32")
+            entry.push("%word = mul i32 %byte, 16843009")
+            "memset(ptr %dst, i32 %n, i32 %c)"
+        }
+    }
+    entry.push("%aligned = icmp eq i32 %low, 0")
+    entry.push("%whole = and i32 %n, -4")
+    entry.push("%limit = select i1 %aligned, i32 %whole, i32 0")
+    entry.push("%small = icmp eq i32 %limit, 0")
+    entry.push("br i1 %small, label %tail, label %words")
+    words.push("%dw = getelementptr inbounds i8, ptr %dst, i32 %w")
+    words.push("store i32 %word, ptr %dw, align 4")
+    words.push("%wn = add nuw i32 %w, 4")
+    words.push("%last = icmp eq i32 %wn, %limit")
+    words.push("br i1 %last, label %tail, label %words")
+    bytes.push("%dp = getelementptr inbounds i8, ptr %dst, i32 %i")
+    bytes.push("store volatile i8 %b, ptr %dp, align 1")
+    bytes.push("%next = add nuw i32 %i, 1")
+    bytes.push("%more = icmp ult i32 %next, %n")
+    bytes.push("br i1 %more, label %bytes, label %done")
+    push_ir_fn(mut out, "define weak ${link}void @__aeabi_${sig} #0", [
+        ("entry", entry),
+        ("words", words),
+        ("tail", ["%full = icmp eq i32 %limit, %n", "br i1 %full, label %done, label %bytes"]),
+        ("bytes", bytes),
         ("done", ["ret void"]),
     ])
+}
+
+/// Append weak non-recursive ARM EABI memory routines (`@__aeabi_memcpy*`, `@__aeabi_memmove*`,
+/// `@__aeabi_memset*`, `@__aeabi_memclr*`) and single-core PRIMASK-guarded 64-bit atomic helpers
+/// (`@__atomic_*_8`). All memory helpers use explicit loops under `#0` (`"no-builtins"`) and
+/// never emit `@llvm.memcpy`, `@llvm.memmove`, or `@llvm.memset` calls.
+pub fn push_thumb_aeabi_and_atomic_builtins(mut out: str, link: str) {
+    push_thumb_transfer(mut out, link, ThumbTransfer.Copy)
     for suffix in ["4", "8"] {
         push_ir_fn(mut out, "define weak ${link}void @__aeabi_memcpy${suffix}(ptr %dst, ptr nocapture readonly %src, i32 %n) #0", [
             ("entry", ["tail call void @__aeabi_memcpy(ptr %dst, ptr %src, i32 %n)", "ret void"]),
@@ -134,22 +173,7 @@ pub fn push_thumb_aeabi_and_atomic_builtins(mut out: str, link: str) {
     }
 
     // ARM RTABI argument order: (dst, n, c) — NOT C's (dst, c, n).
-    push_ir_fn(mut out, "define weak ${link}void @__aeabi_memset(ptr %dst, i32 %n, i32 %c) #0", [
-        ("entry", [
-            "%empty = icmp eq i32 %n, 0",
-            "%b = trunc i32 %c to i8",
-            "br i1 %empty, label %done, label %loop",
-        ]),
-        ("loop", [
-            "%i = phi i32 [ 0, %entry ], [ %next, %loop ]",
-            "%dp = getelementptr inbounds i8, ptr %dst, i32 %i",
-            "store i8 %b, ptr %dp, align 1",
-            "%next = add nuw i32 %i, 1",
-            "%more = icmp ult i32 %next, %n",
-            "br i1 %more, label %loop, label %done",
-        ]),
-        ("done", ["ret void"]),
-    ])
+    push_thumb_transfer(mut out, link, ThumbTransfer.Fill)
     for suffix in ["4", "8"] {
         push_ir_fn(mut out, "define weak ${link}void @__aeabi_memset${suffix}(ptr %dst, i32 %n, i32 %c) #0", [
             ("entry", ["tail call void @__aeabi_memset(ptr %dst, i32 %n, i32 %c)", "ret void"]),
@@ -157,16 +181,7 @@ pub fn push_thumb_aeabi_and_atomic_builtins(mut out: str, link: str) {
     }
 
     push_ir_fn(mut out, "define weak ${link}void @__aeabi_memclr(ptr %dst, i32 %n) #0", [
-        ("entry", ["%empty = icmp eq i32 %n, 0", "br i1 %empty, label %done, label %loop"]),
-        ("loop", [
-            "%i = phi i32 [ 0, %entry ], [ %next, %loop ]",
-            "%dp = getelementptr inbounds i8, ptr %dst, i32 %i",
-            "store i8 0, ptr %dp, align 1",
-            "%next = add nuw i32 %i, 1",
-            "%more = icmp ult i32 %next, %n",
-            "br i1 %more, label %loop, label %done",
-        ]),
-        ("done", ["ret void"]),
+        ("entry", ["tail call void @__aeabi_memset(ptr %dst, i32 %n, i32 0)", "ret void"]),
     ])
     for suffix in ["4", "8"] {
         push_ir_fn(mut out, "define weak ${link}void @__aeabi_memclr${suffix}(ptr %dst, i32 %n) #0", [

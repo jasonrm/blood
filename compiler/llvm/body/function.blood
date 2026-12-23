@@ -291,6 +291,13 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
     let has_union_fn_caps = run.state.union_fn_caps.len() != 0
     let loop_idioms: Vec<LoopIdiom> = if cont_on || has_union_fn_caps { [] } else { plan_loop_idioms(c, m, ops, blocks, run.state.frame, homes.slots, homes.lifetimes, steps, e.bounds) }
     let cow_hoists: Vec<CowHoist> = if cont_on { [] } else { plan_cow_hoists(c, m, mut e.memo.abi, ops, blocks, run.state.frame, homes.lifetimes, cscan.bits, steps, e.bounds, loop_idioms, has_union_fn_caps) }
+    let thumb_complex: Vec<ThumbComplex> = if !cont_on && c.target is LlvmTarget.Thumbv7emNoneEabihf && steps is StepCount.Off {
+        plan_thumb_complex(f, m, ops)
+    } else { [] }
+    if thumb_complex.len() > 0 {
+        run.state.traps.sites.push(c_decl("llvm.arm.smusd", "declare i32 @llvm.arm.smusd(i32, i32)"))
+        run.state.traps.sites.push(c_decl("llvm.arm.smuadx", "declare i32 @llvm.arm.smuadx(i32, i32)"))
+    }
     if cont_on { homes.lifetimes = [] }
     let has_loop_pre = loop_idioms.len() != 0u64 || cow_hoists.len() != 0u64
     let tre_gates = TreGates {
@@ -326,6 +333,7 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
         nowrap_adds: cscan.bits,
         nofull_pushes,
         wide_muls,
+        thumb_complex,
         loop_idioms,
         buf_pushes: homes.buf_pushes,
         cow_hoists,
@@ -806,6 +814,8 @@ priv fn find_tri_outer_trim(trims: Vec<TriOuterTrim>, at: u64) -> Option<TriOute
 }
 
 pub fn push_walk_op(mut e: Emit, mut run: FnEmit, m: BirModule, at: u64) fails { BodyGap } {
+    if run.flow.thumb_complex.len() > 0 && run.ops[at] is BirOp.Binary { dst, .. }
+        && emit_thumb_complex(mut e.out, run.state, run.flow.thumb_complex, at, dst) { return }
     match run.ops[at] {
         BirOp.Call { dst, callee, args } => push_direct_call(mut e, mut run.state, run.ctx, m, dst, callee, args)?
         BirOp.CallFn { dst, callee, args } => push_call_fn(mut e, mut run.state, run.ctx, m, dst, callee, args)?

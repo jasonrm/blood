@@ -102,6 +102,11 @@ test "thumbv7em runtime omits TLS, wasm attrs, and recursive mem intrinsics" {
             assert !body.contains("@llvm.memset")
         }
 
+        for sym in ["memcpy", "memset"] {
+            let transfer = thumb_rt_fn(ir, "define weak ${link}void @__aeabi_${sym}(")
+            assert transfer.contains("store i32 %word, ptr %dw, align 4")
+            assert transfer.contains("store volatile i8 %b, ptr %dp, align 1")
+        }
         let memset_body = thumb_rt_fn(ir, "define ${link}ptr @memset(")
         assert memset_body.contains("call void @__aeabi_memset(ptr %dst, i32 %n, i32 %c)")
         assert !ir.contains(" global  global")

@@ -588,6 +588,13 @@ pub fn field_gep(mut out: str, fe: FnEmitter, m: BirModule, mut memo: EmitMemo, 
 priv struct B32LenLoadSpec { priv gep_dst: view str, priv dst: view str, priv agg_ty: view str, priv base_ptr: view str }
 
 priv fn emit_b32_len_load(mut out: str, fe: FnEmitter, spec: B32LenLoadSpec, range: B32LenRange) {
+    // Thumb is little-endian. The high word is zero for addressable elements.
+    // Expose that fact to LLVM even when it combines loads across inlined calls.
+    // Keep the index and comparison wide so large indices still trap.
+    if fe.target is LlvmTarget.Thumbv7emNoneEabihf && range is B32LenRange.Under2Pow32 {
+        emit_ir4(mut out, fe, "  ~0 = getelementptr inbounds ~1, ptr ~2, i32 0, i32 1\n  ~3_low = load i32, ptr ~0, align 8\n  ~3 = zext i32 ~3_low to i64\n", 0, spec.gep_dst, spec.agg_ty, spec.base_ptr, spec.dst)
+        return
+    }
     match range {
         B32LenRange.Under2Pow32 => emit_ir4(mut out, fe, "  ~0 = getelementptr inbounds ~1, ptr ~2, i32 0, i32 1\n  ~3 = load i64, ptr ~0, align 8, !range !{i64 0, i64 4294967296}\n", 0, spec.gep_dst, spec.agg_ty, spec.base_ptr, spec.dst)
         B32LenRange.Unbounded => emit_ir4(mut out, fe, "  ~0 = getelementptr inbounds ~1, ptr ~2, i32 0, i32 1\n  ~3 = load i64, ptr ~0, align 8\n", 0, spec.gep_dst, spec.agg_ty, spec.base_ptr, spec.dst)

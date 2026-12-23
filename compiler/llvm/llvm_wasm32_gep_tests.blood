@@ -822,3 +822,19 @@ test "Wasm32 PtrWidth.B32 emits Clang 16+ compatible getelementptr across slices
     }
     assert saw_scalar && saw_v128
 }
+
+test "Thumb narrows addressable lengths but checks the full index and keeps ZST lengths wide" {
+    let w = gep_probe_module("thumbv7em-unknown-none-eabihf")
+    let slice = gep_emit_def(w, 0)?
+    assert slice.contains("\"frame-pointer\"=\"none\"")
+    assert slice.contains("load i32, ptr %sllp_0, align 8")
+    assert slice.contains("%sll_0 = zext i32 %sll_0_low to i64")
+    assert slice.contains("icmp uge i64 %r_0, %sll_0")
+    assert ub_at(slice, "icmp uge i64") < ub_at(slice, "trunc i64 %r_0 to i32")
+    let buf = gep_emit_def(w, 4)?
+    assert buf.contains("load i32, ptr %bf0_lp, align 8")
+    assert buf.contains("icmp uge i64 %r_0, %bf0_l")
+    let zst = gep_emit_def(w, 5)?
+    assert zst.contains("load i64, ptr %sllp_")
+    assert zst.contains("load i64, ptr %cblp_")
+}
