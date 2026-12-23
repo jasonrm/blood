@@ -1,0 +1,99 @@
+/// Foreground timers and a lock-free ready mask for same-core interrupt handlers.
+namespace stm32f405
+
+pub const MAX_TASKS: u32 = 8
+pub const TASK_LED: u32 = 0
+pub const TASK_UART: u32 = 1
+
+/// Compile periods into immediate operands. Neither task needs a RAM lookup.
+pub const LED_PERIOD_MS: u32 = 500
+pub const UART_PERIOD_MS: u32 = 1000
+
+/// Largest exact common interval that fits SysTick at the 16 MHz reset clock.
+/// Compute once at boot. Even relatively prime periods work, with a 1 ms tick.
+@budget(max_heap_allocs: 0)
+pub fn tick_interval_ms(led: u32, uart: u32) -> u32 requires led > 0 && uart > 0 {
+    let a = led
+    let b = uart
+    while b != 0 {
+        let remainder = a % b
+        a = b
+        b = remainder
+    }
+    let limit = (SYSTICK_RVR_MASK + 1) / CYCLES_PER_MS
+    if a <= limit { return a }
+    while a % limit != 0 { limit -= 1 }
+    limit
+}
+
+/// Only the foreground advances time or accesses the eight one-shot deadlines.
+pub struct Executor {
+    priv ready_mask: std.sync.Atomic<u32>
+    priv now_ms: u32 = 0
+    priv armed: u8 = 0
+    priv deadlines: [u32; 8] = [0; 8]
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn deadline_reached(now: u32, deadline: u32) -> bool {
+    (now - deadline).to_i32() >= 0
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Executor.new() -> Executor {
+    Executor { ready_mask: std.sync.Atomic.new<u32>(0) }
+}
+
+/// Publish work from a same-core IRQ. The interrupt itself wakes WFI.
+@budget(max_heap_allocs: 0)
+pub fn Executor.wake_task(ex: Executor, id: u32) requires id < MAX_TASKS {
+    let _ = ex.ready_mask.fetch_or(1u32 << id, std.sync.Ordering.Release)
+}
+
+/// Advance by one hardware interval. Return all simultaneous expirations exactly once.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn Executor.advance(mut ex: Executor, elapsed_ms: u32) -> u32 {
+    ex.now_ms += elapsed_ms
+    let due: u32 = 0
+    let remaining = ex.armed.to_u32()
+    while remaining != 0 {
+        let i = remaining.trailing_zeros()
+        let bit = 1u32 << i
+        remaining &= remaining - 1
+        if deadline_reached(ex.now_ms, ex.deadlines[i.to_u64()]) {
+            due |= bit
+        }
+    }
+    ex.armed &= ~due.to_u8()
+    due
+}
+
+/// A delay must be less than half the wrapping clock range. Nonmultiples round
+/// up to the next hardware tick.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn Executor.schedule_after(mut ex: Executor, id: u32, delay_ms: u32)
+    requires id < MAX_TASKS && delay_ms > 0 && delay_ms < 0x8000_0000
+{
+    ex.deadlines[id.to_u64()] = ex.now_ms + delay_ms
+    ex.armed |= (1u32 << id).to_u8()
+}
+
+/// Check COUNTFLAG and pending work with PRIMASK set. An interrupt arriving
+/// between the checks and WFI stays pending and wakes the core. Restore PRIMASK
+/// before scanning timers or dispatching. Only the foreground reads COUNTFLAG.
+@budget(max_heap_allocs: 0)
+pub fn Executor.next_ready(mut ex: Executor, interval_ms: u32) -> u32 needs { std.hw.Mmio, std.hw.CortexM } {
+    let prev = std.hw.CortexM.primask_disable()
+    let elapsed = (std.hw.Reg32.new(SYSTICK_BASE + SYSTICK_CSR_OFF).read() & SYSTICK_COUNTFLAG) != 0
+    let pending = ex.ready_mask.load(std.sync.Ordering.Relaxed) != 0
+    if !elapsed && !pending {
+        std.hw.CortexM.dsb()
+        std.hw.CortexM.wfi()
+    }
+    std.hw.CortexM.primask_restore(prev)
+    let ready = if pending { ex.ready_mask.swap(0, std.sync.Ordering.AcqRel) } else { 0u32 }
+    if elapsed { ready | ex.advance(interval_ms) } else { ready }
+}
