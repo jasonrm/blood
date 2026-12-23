@@ -521,9 +521,13 @@ fn k2_flush_native_batch(mut disk: blood.drive_core.Disk, owner: blood.store_v2.
     // into `r.choices`, keeping output order identical; `next_case_id` only names temp scratch dirs.
     k2_order_group_lpt(h.timings, queued, mut groups)
     let host_env: Option<Vec<str>> = .None
+    let host_tmp: Option<blood.runner.HostTempScope> = .None
     let batch_dir = ""
     let next_case_id: u64 = 0u64
-    defer { if batch_dir != "" { std.os.remove_all(batch_dir) ?? () } }
+    defer {
+        if host_tmp is .Some(s) { blood.runner.test_host_temp_finish(s) }
+        if batch_dir != "" { std.os.remove_all(batch_dir) ?? () }
+    }
     // Resolve cwd once before iterating groups so relative cohort executables are absolutized
     // before `std.sys.in_dir` enters `case-$cid` (matching `selected_test_exec.blood:366-367`).
     let cwd = provide { std.sys.FsSys } { std.sys.cwd() ?? "" }
@@ -579,7 +583,9 @@ fn k2_flush_native_batch(mut disk: blood.drive_core.Disk, owner: blood.store_v2.
                 "case-$cid"
             } else { "" }
             if !tier.cacheable() && host_env is .None {
-                host_env = .Some(blood.runner.test_host_env_for_store(h.policy.store_env, cwd))
+                host_tmp = blood.runner.test_host_temp_begin(cwd)
+                let host_tmp_dir = if host_tmp is .Some(s) { s.path.clone() } else { "" }
+                host_env = .Some(blood.runner.test_env_with_temp_dir(blood.runner.test_host_env_for_store(h.policy.store_env, cwd), host_tmp_dir))
             }
             let .Some(cmd) = blood.runner.build_native_case_cmd(program, v.dispatch, [], tier, item.t.limit_ms, case_label, "k2-batch", cwd, mut batch_dir, mut host_env) else {
                 isolated_ok = false

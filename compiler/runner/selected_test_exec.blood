@@ -761,8 +761,15 @@ pub fn run_tests_batch(t: SelectedTest, p: TestPolicy, validated: ValidatedNativ
     let cwd = provide { std.sys.FsSys } { std.sys.cwd() ?? "" }
     let abs = if named { t.name.clone() } else { abs_against(bin, cwd) }
     let batch_dir = ""
-    let host_env: Option<Vec<str>> = if !tier.cacheable() { .Some(test_host_env_for_store(p.store_env, cwd)) } else { .None }
-    defer { if batch_dir != "" { std.os.remove_all(batch_dir) ?? () } }
+    let host_tmp: Option<HostTempScope> = if !tier.cacheable() { test_host_temp_begin(cwd) } else { .None }
+    let host_tmp_dir = if host_tmp is .Some(s) { s.path.clone() } else { "" }
+    let host_env: Option<Vec<str>> = if !tier.cacheable() {
+        .Some(test_env_with_temp_dir(test_host_env_for_store(p.store_env, cwd), host_tmp_dir))
+    } else { .None }
+    defer {
+        if host_tmp is .Some(s) { test_host_temp_finish(s) }
+        if batch_dir != "" { std.os.remove_all(batch_dir) ?? () }
+    }
     let seed_only = t.abi.kind is .SeedRing { widths, .. } && widths.len() == 0
     if is_binary && seed_only && !p.output && p.source is .Default | .Seeds && t.span.count >= 4 && blood.drive_core.env_text("BLOOD_DEV_CAPTURE") == "" {
         let batch_limit = seed_batch_limit(tier)

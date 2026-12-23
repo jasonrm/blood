@@ -446,6 +446,78 @@ pub fn test_host_env_for_store(store: Option<TestStoreEnv>, cwd: str) -> Vec<str
     apply_test_store_env_entries(move env, current, s, cwd, host_child_env_os())
 }
 
+/// Runner-owned `0o700` temporary directory scoped to a host-effectful native test observer or
+/// batch. Created via atomic `mkdir(..., 0o700)` (`std.os.temp_dir`) inside the host temp root
+/// and pinned by its creation-time [[std.sys.FileId]] without calling `resolve()`, so teardown
+/// verifies the path still names that exact directory before descriptor-relative, non-following
+/// `std.os.remove_all` (`O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` + `openat`/`unlinkat`).
+pub struct HostTempScope {
+    path: str
+    file_id: Option<std.sys.FileId>
+}
+
+/// Pure env rewriter pointing `TMPDIR` (POSIX) or `TEMP`/`TMP`/`TMPDIR` (Windows) at
+/// `temp_dir` while preserving every other host environment variable intact.
+priv fn test_env_with_temp_dir_for(move env: Vec<str>, temp_dir: str, os: ChildEnvOs) -> Vec<str> {
+    if temp_dir == "" { return env }
+    match os {
+        ChildEnvOs.Posix => {
+            let out: Vec<str> = [e.clone() for e in env if env_entry_match_eq(e, "TMPDIR", os) is .None]
+            out.push("TMPDIR=${temp_dir}")
+            out
+        }
+        ChildEnvOs.Windows => {
+            let out: Vec<str> = [
+                e.clone()
+                for e in env
+                if env_entry_match_eq(e, "TEMP", os) is .None
+                    && env_entry_match_eq(e, "TMP", os) is .None
+                    && env_entry_match_eq(e, "TMPDIR", os) is .None
+            ]
+            out.push("TEMP=${temp_dir}")
+            out.push("TMP=${temp_dir}")
+            out.push("TMPDIR=${temp_dir}")
+            out
+        }
+    }
+}
+
+/// Points the host-effectful child env's temp root at `temp_dir` (no-op when `temp_dir` is empty).
+pub fn test_env_with_temp_dir(move env: Vec<str>, temp_dir: str) -> Vec<str> {
+    test_env_with_temp_dir_for(move env, temp_dir, host_child_env_os())
+}
+
+/// Creates a private `0o700` temporary directory under the host temp root (absolutized against
+/// `cwd` without resolving symlinks) and records its creation-time [[std.sys.FileId]].
+pub fn test_host_temp_begin(cwd: str) -> Option<HostTempScope> needs { std.os.Libc } {
+    let created = (try blood.drive_core.scratch_work_dir("bt")).ok() ?? return .None
+    let path = abs_against(created, cwd)
+    let st = match (try std.os.lstat(path)) {
+        .Ok(raw) => std.sys.stat_meta(raw),
+        .Err(_) => return .None,
+    }
+    if !(st.kind is std.sys.FileKind.Dir) { return .None }
+    .Some(HostTempScope { path, file_id: st.file_id() })
+}
+
+/// Safely removes `scope`'s `0o700` temporary tree: verifies via `lstat` that `scope.path` still
+/// names the exact directory created by [[test_host_temp_begin]] (matching its pinned
+/// [[std.sys.FileId]] when available), then removes it with non-following, descriptor-relative
+/// `std.os.remove_all` so symlinks planted inside the tree are unlinked and never followed.
+pub fn test_host_temp_finish(scope: HostTempScope) needs { std.os.Libc } {
+    if scope.path == "" { return }
+    let st = match (try std.os.lstat(scope.path)) {
+        .Ok(raw) => std.sys.stat_meta(raw),
+        .Err(_) => return,
+    }
+    if !(st.kind is std.sys.FileKind.Dir) { return }
+    if scope.file_id is .Some(want_id) {
+        let .Some(got_id) = st.file_id() else { return }
+        if got_id != want_id { return }
+    }
+    std.os.remove_all(scope.path) ?? ()
+}
+
 priv enum NativeSpecExecPlan {
     Single { cmd_idx: u64 }
     Seeded { cmd_start: u64, ring: u64, draws: Vec<Vec<u64>> }
