@@ -72,12 +72,15 @@ priv fn const_rows_in_linkage(
     }
     let line = if input.zeroed {
         let zty: str = mem_ty(m, mut memo, input.ty)
-        const_global_def_line(ConstGlobalDef { sym: input.sym.raw, linkage, ty: zty, init: "zeroinitializer" }, input.align)
+        const_global_def_line(ConstGlobalDef { sym: input.sym.raw, linkage, ty: zty, init: "zeroinitializer" }, input.align, input.link_section)
     } else {
         let (ty, init): (str, str) = render_const_payload(input.bytes, input.ptrs, names, memo.abi.ptr, input.ty, m.types, target)
-        const_global_def_line(ConstGlobalDef { sym: input.sym.raw, linkage, ty, init }, input.align)
+        const_global_def_line(ConstGlobalDef { sym: input.sym.raw, linkage, ty, init }, input.align, input.link_section)
     }
     rows.push(global_row(input.sym.raw, line, false))
+    if input.link_section is .Some {
+        rows.push(used_row(input.sym.raw))
+    }
     rows
 }
 
@@ -140,17 +143,22 @@ priv fn render_const_payload(bytes: Vec<u8>, ptrs: Vec<ConstPtr>, names: Map<str
 @derive(Copy)
 priv struct ConstGlobalDef { priv sym: view str, priv linkage: view str, priv ty: view str, priv init: view str }
 
-/// Shared formatter for canonical (`hidden`), mirrored (`available_externally hidden`), and
-/// local (`private unnamed_addr`) constant global definitions so they stay byte-identical aside
-/// from linkage.
-priv fn const_global_def_line(d: ConstGlobalDef, align: u64) -> str {
-    let line: str = str_cap_seed(d.sym.len() + d.linkage.len() + d.ty.len() + d.init.len() + 32u64, d.sym)
+/// Canonical, mirrored and local constants share a definition format. Only the canonical
+/// definition carries a requested section, immediately before alignment.
+priv fn const_global_def_line(d: ConstGlobalDef, align: u64, link_section: Option<str> = .None) -> str {
+    let sec_len: u64 = match link_section { .Some(sec) => 12u64 + sec.len(), .None => 0u64 }
+    let line: str = str_cap_seed(d.sym.len() + d.linkage.len() + d.ty.len() + d.init.len() + sec_len + 32u64, d.sym)
     line.push(" = ")
     line.push(d.linkage)
     line.push(" constant ")
     line.push(d.ty)
     line.push(" ")
     line.push(d.init)
+    if link_section is .Some(sec) {
+        line.push(", section \"")
+        line.push(sec)
+        line.push("\"")
+    }
     line.push(", align ")
     line.push_u64(align)
     line.push("\n")

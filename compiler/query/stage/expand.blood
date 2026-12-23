@@ -230,7 +230,7 @@ priv fn reflect_declaration_in(
                 services, ops: headers, fails, rest
             }
         }
-        .Const { origin, ty, budget, export_name, .. } => .Const { origin, ty, budget, value: end, export_name }
+        .Const { origin, ty, budget, export_name, link_section } => .Const { origin, ty, budget, value: end, export_name, link_section }
         // Reflection sees a service's interface, never its method bodies.
         .Service { origin, ops, shareable, sealed, default_layer, defaults: .Some(_), attrs } => {
             .Service { origin, ops, shareable, sealed, default_layer, defaults: .None, attrs }

@@ -1505,6 +1505,7 @@ priv fn close_pack_tail(program: ClosedBundle, dispatch_idx: Option<u64>, stub_i
         bind.Pack.pack(fc.baked.refs, mut out.items)
         bind.Pack.pack(fc.baked.nodes, mut out.items)
         bind.Pack.pack(fc.baked.root, mut out.items)
+        bind.Pack.pack(fc.baked.link_section, mut out.items)
         bind.Pack.pack(fc.baked.symbol, mut out.items)
         bind.Pack.pack(fc.slice, mut out.items)
     }

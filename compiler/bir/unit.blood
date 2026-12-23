@@ -42,7 +42,15 @@ pub struct Unit {
 
 /// A linker input, not a memo row: def identifies the binding for these pool-local nodes.
 /// Nominal ids in the nodes index refs. root indexes nodes, children are local to nodes.
-pub struct Baked { pub def: Hash, pub ty: TyTree, pub refs: Vec<UnitRef>, pub nodes: Vec<compiler.BirConstNode>, pub root: u32, pub symbol: Option<compiler.SymbolName> = Option.None }
+pub struct Baked {
+    pub def: Hash
+    pub ty: TyTree
+    pub refs: Vec<UnitRef>
+    pub nodes: Vec<compiler.BirConstNode>
+    pub root: u32
+    pub symbol: Option<compiler.SymbolName> = Option.None
+    pub link_section: Option<str> = .None
+}
 
 /// Wire form of a linker input.
 @derive impl bind.Pack for Unit;

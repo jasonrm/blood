@@ -712,13 +712,15 @@ pub fn direct_const_unit_input_with_nominals(
     local_m.baked = cpool.nodes; let memo = compiler.abi_memo_for(local_m, llvm_target); let sa = compiler.type_size_align(local_m, mut memo, ty); let sym = unit_const_sym(id)?
     if mode is ConstEmitMode.ZeroedTrap {
         return compiler.check_const_unit_input(compiler.ConstUnitInput {
-            target: target.clone(), sym, zeroed: true, ty, types: cb.layout.types, structs: unit_structs, enums: unit_enums,
+            target: target.clone(), sym, zeroed: true, link_section: baked.link_section.clone(), ty, types: cb.layout.types, structs: unit_structs, enums: unit_enums,
             align: sa.align, bytes: [], ptrs: [], side: [], strings: [],
         })?
     }
     let baker = compiler.const_baker(local_m, compiler.static_strings())
     let packed = compiler.bake(mut baker, mut memo, baked_root, ty, sa.size) ?? fail compiler.BodyGap { reason: "const did not bake for its direct unit: ${unit_id_hex(id, 24)}" }
-    compiler.check_const_unit_input(compiler.pack_baked_const_unit(target.clone(), sym, ty, cb.layout.types, unit_structs, unit_enums, sa.align, baker, packed))?
+    let unit = compiler.pack_baked_const_unit(target.clone(), sym, ty, cb.layout.types, unit_structs, unit_enums, sa.align, baker, packed)
+    unit.link_section = baked.link_section.clone()
+    compiler.check_const_unit_input(move unit)?
 }
 
 /// Build `UnitInput` with eligible cross-unit `available_externally` leaves remapped into

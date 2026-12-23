@@ -1002,7 +1002,8 @@ priv fn emit_render_const_shard_mode(bucket: u8, rows: Vec<ConstShardRow>, targe
     for r in rows {
         let nm = r.name.clone()
         let shard_rows = try {
-            if weak { compiler.unit_const_rows_weak(r.input, nm)? } else { compiler.unit_const_rows(r.input, nm)? }
+            if weak { compiler.unit_const_rows_weak(r.input, nm)? }
+            else { compiler.unit_const_rows(r.input, nm)? }
         } catch { compiler.BodyGap { reason } => fail EmitFault.BodyGap { item: nm.clone(), reason } }
         for row in shard_rows { try { compiler.shard_add_row(mut assembly, row)? } catch { compiler.BodyGap { reason } => fail EmitFault.BodyGap { item: nm.clone(), reason } } }
     }
