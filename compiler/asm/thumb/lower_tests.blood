@@ -1,0 +1,27 @@
+namespace compiler
+
+test "Thumb stack coloring preserves live values across a back edge" {
+    let m = xt_base()
+    let memo = abi_memo_at(m, .B32)
+    let head = xt_block(1, [xt_const(1, .U64, 5), xt_bin(2, 1, .Eq, 0, 1)], .Branch { cond: 2, then_bb: 2, else_bb: 1, weights: .None })
+    let entry = xt_block(0, [xt_const(0, .U64, 3)], .Jump { target: 1 })
+    let exit = xt_block(2, [xt_const(3, .U64, 9)], .Return { value: 3, origin: .None })
+    let f = xt_fn(0, .None, [], 1, [], [1, 1, 2, 1], [entry, head, exit])
+    let fr = thumb_frame(m, mut memo, f)?
+    assert fr.size % 8 == 0
+    assert fr.regs[0] != fr.regs[1] && fr.regs[0] != fr.regs[2]
+    assert fr.regs[0] == fr.regs[3]
+}
+
+test "Thumb recursive calls resolve once and unreachable hosted operations stay out" {
+    let w = xt_fib_wire()
+    let m = w.module.clone()
+    let expected = thumb_object(m, [])?
+    let unsupported = xt_fn(2, .None, [], 1, [], [1], [
+        xt_res([xt_inst(.WallNs { dst: 0 })], 0)
+    ])
+    m.functions.push(BirFunctionEntry { def: 2, function: unsupported })
+    assert thumb_object(m, [])? == expected
+    let reason = try { let _ = thumb_object(m, [2])?; "" } catch { BodyGap { reason } => reason }
+    assert reason.contains("WallNs")
+}

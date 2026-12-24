@@ -1,0 +1,186 @@
+/// Little-endian Arm EABI5 relocatable objects. Section names and addresses come
+/// from the program and its linker script. SHT_REL addends live in the code.
+namespace compiler
+
+pub struct ThumbSection {
+    pub name: str
+    pub bytes: Vec<u8> = []
+    pub align: u32 = 4
+    pub write: bool = false
+    pub exec: bool = false
+    pub bss: u32 = 0
+    pub symbols: Vec<ThumbSymbol> = []
+    pub relocs: Vec<ThumbReloc> = []
+}
+
+pub struct ThumbSymbol {
+    pub name: str
+    pub at: u32
+    pub size: u32
+    pub global: bool = true
+}
+
+priv fn arm_string(mut pool: binfmt.ByteSink, name: str) -> u32 fails { BodyGap } {
+    let off = pool.len()
+    if name == "" || off + name.len() + 1 > std.u32.MAX_U64 || name.contains("\0") {
+        fail BodyGap { reason: "invalid ELF32 name" }
+    }
+    pool.push_bytes(std.bytes.of_str(name))
+    pool.push_u8(0)
+    off.to_u32()
+}
+
+priv fn arm_sym(mut syms: binfmt.ByteSink, name: u32, value: u32, size: u32, info: u8, section: u16) {
+    syms.push_u32_le(name)
+    syms.push_u32_le(value)
+    syms.push_u32_le(size)
+    syms.push_u8(info)
+    syms.push_u8(0)
+    syms.push_u16_le(section)
+}
+
+@derive(Copy)
+priv struct ArmHeader {
+    priv name: u32
+    priv kind: u32
+    priv flags: u32 = 0
+    priv align: u32 = 4
+    priv link: u32 = 0
+    priv info: u32 = 0
+    priv stride: u32 = 0
+    priv bss: u32 = 0
+}
+
+priv fn arm_section(mut out: binfmt.ByteSink, mut headers: binfmt.ByteSink, h: ArmHeader, bytes: [u8]) fails { BodyGap } {
+    if h.align == 0 || (h.align & (h.align - 1)) != 0 || h.align > 0x100000 {
+        fail BodyGap { reason: "unsupported ARM section alignment" }
+    }
+    let off = out.align(h.align.to_u64(), 0)
+    if off + bytes.len > std.u32.MAX_U64 { fail BodyGap { reason: "ELF32 section exceeds file limit" } }
+    headers.push_u32_le(h.name)
+    headers.push_u32_le(h.kind)
+    headers.push_u32_le(h.flags)
+    headers.push_u32_le(0)
+    headers.push_u32_le(off.to_u32())
+    headers.push_u32_le(if h.bss > 0 { h.bss } else { bytes.len.to_u32() })
+    headers.push_u32_le(h.link)
+    headers.push_u32_le(h.info)
+    headers.push_u32_le(h.align)
+    headers.push_u32_le(h.stride)
+    out.push_bytes(bytes)
+}
+
+/// Emit user sections first, then their relocations, attributes, symbols and
+/// one string pool shared by the symbol table and the section header table.
+pub fn thumb_elf(sections: Vec<ThumbSection>) -> Vec<u8> fails { BodyGap } {
+    let count = sections.len() + 4
+    for s in sections {
+        if s.relocs.len() > 0 { count += 1 }
+    }
+    if count >= 0xff00 { fail BodyGap { reason: "ELF32 extended section indices unsupported" } }
+    let out = binfmt.ByteSink.new()
+    out.push_u32_le(0x464c457f)
+    out.push_u32_le(0x00010101)
+    out.zeros(8)
+    out.push_u16_le(binfmt.ET_REL)
+    out.push_u16_le(40)
+    out.push_u32_le(1)
+    out.zeros(12)
+    out.push_u32_le(0x05000000)
+    out.push_u16_le(52)
+    out.zeros(4)
+    out.push_u16_le(40)
+    out.push_u16_le(count.to_u16())
+    out.push_u16_le((count - 1).to_u16())
+
+    let headers = binfmt.ByteSink.new()
+    headers.zeros(40)
+    let pool = binfmt.ByteSink.new()
+    pool.push_u8(0)
+    let syms = binfmt.ByteSink.new()
+    syms.zeros(16)
+    let index: Map<str, u32> = Map.new()
+    for i in 0..sections.len() {
+        let s = sections[i]
+        if (s.bss > 0 && (s.exec || s.bytes.len() > 0)) || (s.exec && (s.align < 2 || s.bytes.len() % 2 != 0)) {
+            fail BodyGap { reason: "invalid ARM section ${s.name}" }
+        }
+        let flags: u32 = 2
+        if s.write { flags |= 1 }
+        if s.exec {
+            flags |= 4
+            // AAELF32 mapping symbol distinguishes Thumb code from literal data.
+            arm_sym(mut syms, arm_string(mut pool, r"$t")?, 0, 0, 0, (i + 1).to_u16())
+        }
+        arm_section(mut out, mut headers, ArmHeader {
+            name: arm_string(mut pool, s.name)?
+            kind: if s.bss > 0 { 8 } else { 1 }
+            flags, align: s.align, bss: s.bss
+        }, s.bytes.view_of())?
+    }
+
+    let first_global: u32 = 0
+    for global in [false, true] {
+        if global { first_global = (syms.len() / 16).to_u32() }
+        for i in 0..sections.len() {
+            let s = sections[i]
+            for sym in s.symbols {
+                if sym.global != global { continue }
+                if index.contains_str(sym.name) || (s.exec && sym.at % 2 != 0) ||
+                    sym.at.to_u64() + sym.size.to_u64() > s.bytes.len() + s.bss.to_u64() {
+                    fail BodyGap { reason: "invalid or duplicate ARM symbol ${sym.name}" }
+                }
+                index.insert(sym.name.clone(), (syms.len() / 16).to_u32())
+                let info: u8 = if s.exec { 2 } else { 1 }
+                if global { info |= 16 }
+                let value = if s.exec { sym.at | 1 } else { sym.at }
+                arm_sym(mut syms, arm_string(mut pool, sym.name)?, value, sym.size, info, (i + 1).to_u16())
+            }
+        }
+    }
+    let symtab = (count - 2).to_u32()
+    for i in 0..sections.len() {
+        let s = sections[i]
+        if s.relocs.len() == 0 { continue }
+        let rel = binfmt.ByteSink.new()
+        for r in s.relocs {
+            if r.at.to_u64() + 4 > s.bytes.len() ||
+                (r.kind != 2 && (r.at % 2 != 0 || !(r.kind == 10 || r.kind == 30 || r.kind == 47 || r.kind == 48))) {
+                fail BodyGap { reason: "invalid ARM relocation ${r.kind} at ${r.at}" }
+            }
+            if !index.contains_str(r.name) {
+                index.insert(r.name.clone(), (syms.len() / 16).to_u32())
+                arm_sym(mut syms, arm_string(mut pool, r.name)?, 0, 0, 16, 0)
+            }
+            let id = index.get_cloned_str(r.name) ?? 0
+            if id == 0 || id > 0xffffff { fail BodyGap { reason: "ARM relocation symbol index overflow" } }
+            rel.push_u32_le(r.at)
+            rel.push_u32_le((id << 8) | r.kind)
+        }
+        arm_section(mut out, mut headers, ArmHeader {
+            name: arm_string(mut pool, ".rel${s.name}")?
+            kind: 9, flags: 64, link: symtab, info: (i + 1).to_u32(), stride: 8
+        }, rel.view())?
+    }
+
+    // aeabi file attributes: v7E-M, M profile, Thumb-2, VFPv4-D16,
+    // 8-byte stack alignment, single precision, VFP argument registers.
+    let attrs: Vec<u8> = [
+        65, 31, 0, 0, 0, 97, 101, 97, 98, 105, 0, 1, 21, 0, 0, 0,
+        6, 13, 7, 77, 9, 2, 10, 6, 24, 1, 25, 1, 27, 1, 28, 1
+    ]
+    arm_section(mut out, mut headers, ArmHeader {
+        name: arm_string(mut pool, ".ARM.attributes")?, kind: 0x70000003, align: 1
+    }, attrs.view_of())?
+    arm_section(mut out, mut headers, ArmHeader {
+        name: arm_string(mut pool, ".symtab")?, kind: 2, link: symtab + 1, info: first_global, stride: 16
+    }, syms.view())?
+    let strtab = arm_string(mut pool, ".strtab")?
+    arm_section(mut out, mut headers, ArmHeader { name: strtab, kind: 3, align: 1 }, pool.view())?
+    let shoff = out.align(4, 0)
+    if shoff + headers.len() > std.u32.MAX_U64 || !out.patch_u32_le(32, shoff.to_u32()) {
+        fail BodyGap { reason: "ARM section table overflow" }
+    }
+    out.push_bytes(headers.view())
+    out.into_vec()
+}

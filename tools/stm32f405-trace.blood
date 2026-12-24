@@ -1,0 +1,89 @@
+/// Run blood run tools/stm32f405-trace.blood -- /tmp/f405.trace.
+/// Use the examples/stm32f405 README QEMU command with -d cpu,exec,nochain,unimp
+/// and add -trace enable=systick_write. QEMU 11 reports GPIOC as unimplemented.
+/// Check the first eleven digit lines so timeout may truncate the final event.
+namespace stm32f405_trace
+
+priv const STACK_TOP: u64 = 0x20020000
+
+priv fn verify(trace: str) -> u8 needs { std.sys.Stdio } {
+    let setup = [
+        "systick_write systick write addr 0x4 data 0x7a11ff size 4",
+        "systick_write systick write addr 0x8 data 0x0 size 4",
+        "systick_write systick write addr 0x0 data 0x7 size 4"
+    ]
+    let configured: u64 = 0
+    let ticks: u64 = 0
+    let handlers: u64 = 0
+    let in_handler = false
+    let leds: u64 = 0
+    let digits: u64 = 0
+    let newline = false
+    let instructions: u64 = 0
+    let interval: u64 = 0
+    let low = STACK_TOP
+    for line in trace.lines() {
+        if line.starts_with("Trace ") {
+            instructions += 1
+        } else if line.starts_with("R12=") {
+            let parts = line.split(" ")
+            if parts.len() < 2 { return 1 }
+            let reg = parts[1].split("=")
+            if reg.len() != 2 || reg[0] != "R13" { return 1 }
+            let sp = std.num.parse_u64_radix(reg[1], 16) ?? 0
+            if sp > STACK_TOP || sp < STACK_TOP - 16384 || sp % 4 != 0 { return 1 }
+            if sp < low { low = sp }
+        } else if line.starts_with("XPSR=") {
+            let handler = line.ends_with(" T handler")
+            if handler {
+                let fields = line.split(" ")
+                let reg = fields[0].split("=")
+                if reg.len() != 2 { return 1 }
+                let xpsr = std.num.parse_u64_radix(reg[1], 16) ?? 0
+                if (xpsr & 511) != 15 { return 1 }
+                if !in_handler { handlers += 1 }
+            }
+            in_handler = handler
+        } else if line.starts_with("systick_write ") {
+            if configured >= setup.len() || line != setup[configured] { return 1 }
+            configured += 1
+        } else if line.starts_with("systick_timer_tick ") {
+            if leds != ticks + 1 || digits != ticks / 2 + 1 || newline { return 1 }
+            ticks += 1
+        } else if line.starts_with("GPIOC:") && line.contains("offset 0x018") {
+            let value = if ticks % 2 == 0 { "0x00002000" } else { "0x20000000" }
+            if line != "GPIOC: unimplemented device write (size 4, offset 0x018, value $value)" { return 1 }
+            if configured != setup.len() || ticks != leds || handlers != ticks || in_handler { return 1 }
+            leds += 1
+        } else if line.starts_with("stm32f2xx_usart_write ") && line.contains("ofs 0x04") {
+            let data = if newline { "0a" } else { "3${digits % 10}" }
+            if line != "stm32f2xx_usart_write (null) size 4 ofs 0x04 <- 0x$data" { return 1 }
+            if !newline {
+                if ticks != digits * 2 || leds != ticks + 1 || instructions == 0 { return 1 }
+                if digits == 2 { interval = instructions }
+                instructions = 0
+                digits += 1
+            } else if digits == 11 {
+                if low == STACK_TOP { return 1 }
+                std.sys.Stdio.write_out("digits=01234567890 reload=7999999 ticks=$ticks handlers=$handlers PC13_writes=$leds trace_entries_1_to_2=$interval observed_stack_bytes=${STACK_TOP - low}\n") ?? ()
+                return 0
+            }
+            newline = !newline
+        }
+    }
+    1
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+        let args = std.os.args()
+        if args.len() != 1 {
+            std.sys.Stdio.eprintln("Expected one QEMU trace path")
+            return 2
+        }
+        let trace = std.sys.Fs.read_text(args[0]) ?? return 2
+        let status = verify(trace)
+        if status != 0 { std.sys.Stdio.eprintln("Invalid or incomplete STM32F405 trace") }
+        status
+    }
+}

@@ -1,0 +1,35 @@
+namespace compiler
+
+test "Thumb checked index traps before a u64 index can wrap a 32-bit address" {
+    let m = xt_base()
+    m.types.push(.Array { elem: 1, len: 8 })
+    let memo = abi_memo_at(m, .B32)
+    let f = xt_fn(0, .None, [], 1, [xt_slot(0, "values", 3, .Local)], [1], [])
+    let fr = ThumbFrame { regs: [0], slots: [8], indirect: [false], size: 72 }
+    let p = BirPlace { root: 0, projections: [.Index { index: 0, elem_ty: 1, bounds: .Checked }] }
+    let a = ThumbAsm {}
+    let ty = thumb_place(mut a, m, mut memo, f, fr, p)?
+    assert ty == 1 && a.error == ""
+    // llvm-mc -triple=thumbv7em-none-eabihf -show-encoding
+    // cmp high,#0 / beq / udf then cmp low,len / blo / udf precede scale and add.
+    let expected: Vec<u8> = [
+        0x02, 0xac, 0x08, 0x26, 0x01, 0x9d, 0x00, 0x2d, 0x00, 0xd0, 0x00, 0xde,
+        0x00, 0x9d, 0xb5, 0x42, 0x00, 0xd3, 0x00, 0xde, 0x08, 0x26, 0x75, 0x43, 0x64, 0x19,
+    ]
+    assert a.code == expected
+}
+
+test "Thumb unprojected locals use SP but borrowed slots follow their pointer" {
+    let m = xt_base()
+    let memo = abi_memo_at(m, .B32)
+    let f = xt_fn(0, .None, [], 1, [xt_slot(0, "value", 1, .Local)], [1], [])
+    let fr = ThumbFrame { regs: [0], slots: [8], indirect: [false], size: 16 }
+    let p = BirPlace { root: 0, projections: [] }
+    let a = ThumbAsm {}
+    let (rn, off, ty) = thumb_location(mut a, m, mut memo, f, fr, p)?
+    assert rn == 13 && off == 8 && ty == 1 && a.code.len() == 0
+    fr.indirect[0] = true
+    let (base, start, elem) = thumb_location(mut a, m, mut memo, f, fr, p)?
+    assert base == 4 && start == 0 && elem == 1
+    thumb_expect(a, [0x9c02])
+}

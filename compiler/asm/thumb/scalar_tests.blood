@@ -1,0 +1,27 @@
+namespace compiler
+
+/// Halfwords from llvm-mc -triple=thumbv7em-none-eabihf -mcpu=cortex-m4.
+test "Thumb checked integer operations guard the wide result and zero divisor" {
+    let a = ThumbAsm {}
+    thumb_binary(mut a, .U64, .IntAddChecked)?
+    thumb_binary(mut a, .I64, .IntSubChecked)?
+    thumb_binary(mut a, .U32, .IntRemChecked)?
+    thumb_binary(mut a, .I32, .IntMulChecked)?
+    let expected: Vec<u16> = [
+        0x1840, 0x415a, 0xd300, 0xde00, // adds, adcs, bcc, udf
+        0x1a40, 0x419a, 0xd700, 0xde00, // subs, sbcs, bvc, udf
+        0x2900, 0xd100, 0xde00, 0xfbb0, 0xf2f1, 0xfb02, 0x0011,
+        0xfb80, 0x2301, 0xebb3, 0x7fe2, 0xd000, 0xde00, 0x4610,
+    ]
+    assert a.error == "" && a.code.len() == expected.len() * 2
+    for i in 0..expected.len() { assert std.bytes.load_u16_le(a.code, 2 * i) == expected[i] }
+}
+
+test "Thumb f32 divides in VFP single registers and refuses f64 arithmetic" {
+    let a = ThumbAsm {}
+    thumb_binary(mut a, .F32, .FloatDiv)?
+    let words: Vec<u16> = [0xee00, 0x0a10, 0xee00, 0x1a90, 0xee80, 0x0a20, 0xee10, 0x0a10]
+    let refused = try { thumb_binary(mut a, .F64, .FloatDiv)?; false } catch { BodyGap { .. } => true }
+    assert refused && a.error == "" && a.code.len() == 2 * words.len()
+    for i in 0..words.len() { assert std.bytes.load_u16_le(a.code, 2 * i) == words[i] }
+}

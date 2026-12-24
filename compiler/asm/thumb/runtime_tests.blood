@@ -1,0 +1,35 @@
+namespace compiler
+
+/// Golden halfwords from llvm-mc -triple=thumbv7em-none-eabihf -filetype=obj.
+/// A masked caller must stay masked on wake, so restore the saved value via
+/// MSR even if the task would normally enter with interrupts enabled.
+test "Thumb PRIMASK survives DSB and WFI" {
+    let a = ThumbAsm {}
+    let fr = ThumbFrame { regs: [4] }
+    try {
+        thumb_system(mut a, fr, .PrimaskDisable, .Some(0), .None)?
+        thumb_system(mut a, fr, .Dsb, .None, .None)?
+        thumb_system(mut a, fr, .Wfi, .None, .None)?
+        thumb_system(mut a, fr, .PrimaskRestore, .None, .Some(0))?
+    } catch { BodyGap { .. } => assert false }
+    let words: Vec<u16> = [
+        0xf3ef, 0x8010, 0xb672, 0x9001, 0xf3bf, 0x8f4f,
+        0xbf30, 0x9801, 0xf380, 0x8810,
+    ]
+    assert a.error == ""
+    assert a.code.len() == words.len() * 2
+    for i in 0..words.len() {
+        assert std.bytes.load_u16_le(a.code, i * 2) == words[i]
+    }
+}
+
+test "Thumb AtomicAddr zero extends the place pointer into its u64 home" {
+    let m = xt_base()
+    let f = xt_fn(0, .None, [], 1, [xt_slot(0, "cell", 1, .Local)], [1], [])
+    let fr = ThumbFrame { regs: [0], slots: [8], indirect: [false], size: 16 }
+    let memo = abi_memo_at(m, .B32)
+    let a = ThumbAsm {}
+    thumb_inst(mut a, m, mut memo, f, fr, .AtomicAddr { dst: 0, place: BirPlace { root: 0, projections: [] } })?
+    // add r4,sp,#8 / str r4,[sp] / movs r0,#0 / str r0,[sp,#4]
+    thumb_expect(a, [0xac02, 0x9400, 0x2000, 0x9001])
+}

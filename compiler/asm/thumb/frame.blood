@@ -1,0 +1,61 @@
+/// Thumb keeps SP fixed between the prologue and epilogue, including across calls.
+/// Allocate word-sized homes with the native backend's closed interference
+/// intervals. A narrow load may read the whole home, never an adjacent value.
+namespace compiler
+
+pub struct ThumbFrame {
+    pub regs: Vec<u32> = []
+    pub slots: Vec<u32> = []
+    pub indirect: Vec<bool> = []
+    pub size: u32 = 0
+    pub sret: u32 = 0
+}
+
+pub fn thumb_layout(m: BirModule, mut memo: AbiMemo, ty: u32) -> TypeLayout fails { BodyGap } {
+    type_layout(m, mut memo, ty) ?? fail BodyGap { reason: "no ARM layout for type $ty" }
+}
+
+priv fn thumb_homes(m: BirModule, mut memo: AbiMemo, f: BirFunction, indirect: Vec<bool>) -> NativeHomes fails { NativeGap, BodyGap } {
+    let lives = spill_lives(m, mut memo, f, .None)?
+    let order: Vec<(u64, u64)> = []
+    let out = NativeHomes {}
+    let n = f.reg_types.len()
+    for i in 0..lives.len() {
+        let ty = if i < n { f.reg_types[i] } else { f.slots[i - n].ty }
+        let layout = if i >= n && indirect[i - n] { TypeLayout { size: 4, align: 4 } }
+            else { thumb_layout(m, mut memo, ty)? }
+        if layout.align > 8 || layout.size > 4096 { fail BodyGap { reason: "unsupported Thumb stack layout for type $ty" } }
+        let bytes = (layout.size + 3) & ~3u64
+        let cell = NativeHome { size: std.num.max(4u64, bytes), align: std.num.max(4u64, layout.align) }
+        if !lives[i].pin && lives[i].first is .Some(first) {
+            order.push((first, i))
+        } else {
+            cell.depth = cell.below(out.used)?
+            out.used = cell.depth
+            out.peak += cell.size
+        }
+        out.cells.push(cell)
+    }
+    color_homes(move order, lives, mut out)?
+    out
+}
+
+priv fn thumb_frame(m: BirModule, mut memo: AbiMemo, f: BirFunction) -> ThumbFrame fails { BodyGap } {
+    let fr = ThumbFrame {}
+    for s in f.slots { fr.indirect.push(thumb_indirect(m, mut memo, f, s)) }
+    let homes = try { thumb_homes(m, mut memo, f, fr.indirect)? } catch {
+        BodyGap { reason } => fail BodyGap { reason }
+        _ => fail BodyGap { reason: "cannot allocate Thumb stack homes" }
+    }
+    let off = thumb_outgoing(m, mut memo, f)?.to_u64()
+    fr.sret = off.to_u32()
+    off += 4
+    let size = (off + homes.used + 7) & ~7u64
+    if size > 4096 { fail BodyGap { reason: "Thumb frame exceeds 4096 bytes ($size)" } }
+    fr.size = size.to_u32()
+    for i in 0..homes.cells.len() {
+        let at = (size - homes.cells[i].depth).to_u32()
+        if i < f.reg_types.len() { fr.regs.push(at) } else { fr.slots.push(at) }
+    }
+    fr
+}

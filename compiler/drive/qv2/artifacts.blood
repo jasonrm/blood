@@ -1072,7 +1072,8 @@ fn qv2_artifacts(
     // into the provider directory, which cannot outlive the disposable scratch dir.
     let native = !cold_oracle && !(env.cmd is .Build { strip_blame: true, .. }) && qv2_native(env.cmd, triple)
     let no_fallback = env.cmd is .Build { no_fallback: true, .. }
-    if no_fallback && !native {
+    let thumb = thumb_candidate(env.cmd, triple)
+    if no_fallback && !native && !thumb {
         fail HostRefusal { text: "native dev backend refused for this build (--no-fallback): target $triple, selected build flags, cold-oracle mode, or BLOOD_DEV_BACKEND require the LLVM backend" }
     }
     for ri in 0..env.roots.len() {
@@ -1110,6 +1111,15 @@ fn qv2_artifacts(
                 ef => fail HostRefusal { text: blood.diag.render_fault(blood.emit.emit_fault_to_fault(ef, root.name), .Compact) }
             }
             return .Ir(report)
+        }
+        if thumb {
+            blood.drive_core.advance_span(mut prof, mut phase, .Close)
+            let prog = try { cs.closed(root.product)? } catch {
+                why => fail HostRefusal { text: "${root.name}: ${qv2_query_fault_text(why)}" }
+            }
+            blood.drive_core.advance_span(mut prof, mut phase, .Emit)
+            thumb_build(prog, root.native, out, mut disk)?
+            return .Built { text: "ok: built ${root.name} -> $out\n" }
         }
         // Populate `sources` directly for unspecialized rows (memoizing only specialized rows
         // inside `qv2_collect_unit_sources` so the temporary memo drops before emit/close). The

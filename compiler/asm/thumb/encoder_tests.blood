@@ -1,0 +1,137 @@
+/// Golden halfwords from llvm-mc -triple=thumbv7em-none-eabihf
+/// -mcpu=cortex-m4 -show-encoding. Wide instructions list the first halfword first.
+namespace compiler
+
+priv fn thumb_expect(a: ThumbAsm, words: Vec<u16>) {
+    assert a.error == ""
+    assert a.code.len() == words.len() * 2
+    for i in 0..words.len() {
+        assert std.bytes.load_u16_le(a.code, i * 2) == words[i]
+    }
+}
+
+test "Thumb short and wide operands at addressing boundaries" {
+    let a = ThumbAsm {}
+    a.imm(12, 0xDEAD_ABCD)
+    a.mov(12, 13)
+    a.mem(false, 7, 7, 31, 1)
+    a.mem(true, 7, 7, 62, 2)
+    a.mem(false, 2, 3, 63, 2)
+    a.mem(true, 7, 13, 1020, 4)
+    a.mem(true, 8, 13, 4095, 4)
+    a.addr(7, 13, 1020)
+    a.addr(7, 13, 4095)
+    thumb_expect(a, [
+        0xF64A, 0x3CCD, 0xF6CD, 0x6CAD, 0x46EC, 0x77FF, 0x8FFF,
+        0xF8A3, 0x203F, 0x9FFF, 0xF8DD, 0x8FFF, 0xAFFF, 0xF60D, 0x77FF,
+    ])
+}
+
+test "Thumb MOVW round trips each immediate bit in every register" {
+    for reg in 0..13 {
+        for bit in 0..16 {
+            let a = ThumbAsm {}
+            let v: u32 = 0x8000 | (1u32 << bit.to_u32())
+            a.imm(reg.to_u32(), v)
+            assert a.error == "" && a.code.len() == 4
+            let hi = std.bytes.load_u16_le(a.code, 0).to_u32()
+            let lo = std.bytes.load_u16_le(a.code, 2).to_u32()
+            assert ((lo >> 8) & 15) == reg.to_u32()
+            let decoded = ((hi & 15) << 12) | ((hi & 0x400) << 1) | ((lo >> 4) & 0x700) | (lo & 255)
+            assert decoded == v
+        }
+    }
+}
+
+test "Thumb signed branch limits and independent J1 and J2 bits" {
+    let cases: Vec<(u32, i64, u16, u16)> = [
+        (14, 0 - 16777216, 0xF400, 0x9000), (14, 16777214, 0xF3FF, 0x97FF),
+        (14, 4194304, 0xF000, 0xB000), (14, 8388608, 0xF000, 0x9800),
+        (1, 0 - 1048576, 0xF440, 0x8000), (1, 1048574, 0xF07F, 0xAFFF),
+        (1, 262144, 0xF040, 0xA000), (1, 524288, 0xF040, 0x8800),
+    ]
+    for (cond, off, hi, lo) in cases {
+        let a = ThumbAsm {}
+        a.w(0, 0)
+        thumb_patch(mut a, 0, cond, off)
+        thumb_expect(a, [hi, lo])
+    }
+    let bad: Vec<(u32, i64)> = [(1, 1048576), (1, 0 - 1048578), (14, 16777216), (14, 0 - 16777218), (14, 1)]
+    for (cond, off) in bad {
+        let a = ThumbAsm {}
+        a.w(0, 0)
+        thumb_patch(mut a, 0, cond, off)
+        assert a.error != ""
+    }
+}
+
+test "Thumb branches reference byte positions biased by four across mixed widths" {
+    let a = ThumbAsm {}
+    let end = a.label()
+    a.branch(14, end)
+    a.bind(end)
+    a.h(0xBF00)
+    a.branch(1, end)
+    a.finish()
+    thumb_expect(a, [0xF000, 0xB800, 0xBF00, 0xF47F, 0xAFFD])
+}
+
+test "Thumb encoder rejects truncated memory operands and invalid labels" {
+    let bad: Vec<(u32, u32, u32, u32)> = [(13, 0, 0, 4), (0, 14, 0, 1), (0, 0, 4096, 2), (0, 0, 0, 3)]
+    for (rt, rn, off, width) in bad {
+        let a = ThumbAsm {}
+        a.mem(true, rt, rn, off, width)
+        assert a.error != "" && a.code.len() == 0
+    }
+    let a = ThumbAsm {}
+    let id = a.label()
+    a.branch(0, id)
+    a.finish()
+    assert a.error != ""
+    let b = ThumbAsm {}
+    let other = b.label()
+    b.bind(other)
+    b.bind(other)
+    assert b.error != ""
+}
+
+test "Thumb relaxation removes fallthroughs and remaps calls, symbols and loop edges" {
+    let a = ThumbAsm {}
+    let top = a.label()
+    let done = a.label()
+    a.bind(top)
+    a.branch(14, done)
+    a.branch(14, done)
+    a.bind(done)
+    a.symbol(1, "data")
+    a.branch(1, top)
+    a.call("callee")
+    a.relax()
+    a.finish()
+    thumb_expect(a, [0xF240, 0x0100, 0xF2C0, 0x0100, 0xD1FA, 0xF7FF, 0xFFFE])
+    assert a.relocs[0].at == 0 && a.relocs[1].at == 4 && a.relocs[2].at == 10
+}
+
+test "Thumb forward conditional accounts for self shrink at signed imm8 boundary" {
+    for count in 128..130 {
+        let a = ThumbAsm {}
+        let target = a.label()
+        let body = a.label()
+        a.branch(0, target)
+        a.branch(14, body)
+        a.bind(body)
+        for _ in 0..count { a.h(0xBF00) }
+        a.bind(target)
+        a.relax()
+        a.finish()
+        assert a.error == ""
+        if count == 128 {
+            assert a.code.len() == 258
+            assert std.bytes.load_u16_le(a.code, 0) == 0xD07F
+        } else {
+            assert a.code.len() == 262
+            assert std.bytes.load_u16_le(a.code, 0) == 0xF000
+            assert std.bytes.load_u16_le(a.code, 2) == 0x8081
+        }
+    }
+}

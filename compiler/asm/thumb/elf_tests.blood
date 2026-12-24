@@ -1,0 +1,55 @@
+namespace compiler
+
+test "ARM ELF relocations point to odd Thumb symbols while BSS consumes no file bytes" {
+    let len: u64 = 0
+    for reserve in [4u32, 16384u32] {
+        let obj = thumb_elf([
+            ThumbSection {
+                name: ".text.handler"
+                exec: true
+                bytes: [0x70, 0x47]
+                symbols: [ThumbSymbol { name: "handler", at: 0, size: 2 }]
+            },
+            ThumbSection {
+                name: ".bss"
+                bss: reserve
+                write: true
+                symbols: [ThumbSymbol { name: "scratch", at: 0, size: reserve, global: false }]
+            },
+            ThumbSection {
+                name: ".vectors"
+                align: 128
+                bytes: [0, 0, 0, 0]
+                relocs: [ThumbReloc { at: 0, name: "handler", kind: 2 }]
+            }
+        ])?
+        if len > 0 { assert obj.len() == len }
+        len = obj.len()
+        let b = obj.view_of()
+        let table = (binfmt.u32_le(b, 32) ?? 0).to_u64()
+        assert binfmt.u32_le(b, table + 80 + 4) == .Some(8)
+        assert binfmt.u32_le(b, table + 80 + 20) == .Some(reserve)
+        assert (binfmt.u32_le(b, table + 120 + 16) ?? 1) % 128 == 0
+        let rel = table + 160
+        assert binfmt.u32_le(b, rel + 28) == .Some(3)
+        let syms = table + (binfmt.u32_le(b, rel + 24) ?? 0).to_u64() * 40
+        let entry = (binfmt.u32_le(b, rel + 16) ?? 0).to_u64()
+        let info = binfmt.u32_le(b, entry + 4) ?? 0
+        assert (info & 255) == 2
+        let sym = (binfmt.u32_le(b, syms + 16) ?? 0).to_u64() + (info >> 8).to_u64() * 16
+        assert binfmt.u32_le(b, sym + 4) == .Some(1)
+        assert b[sym + 12] == 0x12
+        assert binfmt.u16_le(b, sym + 14) == .Some(1)
+    }
+}
+
+test "ARM ELF rejects truncated and misaligned call relocation fields" {
+    for at in [1u32, 4u32, 0xfffffffeu32] {
+        assert (try thumb_elf([ThumbSection {
+            name: ".text"
+            exec: true
+            bytes: [0, 0, 0, 0, 0, 0]
+            relocs: [ThumbReloc { at, name: "external", kind: 10 }]
+        }])) is .Err(_)
+    }
+}

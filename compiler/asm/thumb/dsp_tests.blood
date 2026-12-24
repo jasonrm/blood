@@ -1,0 +1,46 @@
+namespace compiler
+
+test "Thumb signed crossed products fuse only when the original temporaries die" {
+    let m = xt_base()
+    m.types.push(.Scalar { scalar: .I16 })
+    m.types.push(.Scalar { scalar: .I32 })
+    let slots: Vec<BirSlot> = []
+    let regs: Vec<u32> = []
+    let body: Vec<BirInst> = []
+    for id in 0u32..4u32 {
+        slots.push(xt_slot(id, "input", 4, .Local))
+        regs.push(3)
+        regs.push(4)
+        body.push(xt_const(id * 2, .I16, 32768))
+        body.push(xt_inst(.Cast { dst: id * 2 + 1, src_ty: 3, dst_ty: 4, kind: .IntExtendSigned, src: id * 2 }))
+        body.push(xt_store(id, id * 2 + 1))
+    }
+    slots.push(xt_slot(4, "real", 4, .Local))
+    for _ in 8u32..22u32 { regs.push(4) }
+    body.push(xt_load(8, 0))
+    body.push(xt_load(9, 2))
+    body.push(xt_bin(10, 4, .IntMulNoWrap, 8, 9))
+    body.push(xt_load(11, 1))
+    body.push(xt_load(12, 3))
+    body.push(xt_bin(13, 4, .IntMulNoWrap, 11, 12))
+    body.push(xt_bin(14, 4, .IntSubNoWrap, 10, 13))
+    body.push(xt_store(4, 14))
+    body.push(xt_load(15, 0))
+    body.push(xt_load(16, 3))
+    body.push(xt_bin(17, 4, .IntMulNoWrap, 15, 16))
+    body.push(xt_load(18, 1))
+    body.push(xt_load(19, 2))
+    body.push(xt_bin(20, 4, .IntMulNoWrap, 18, 19))
+    body.push(xt_bin(21, 4, .IntAddWrap, 17, 20))
+    let block = xt_block(0, body, .Return { value: 21, origin: .None })
+    let f = xt_fn(0, .None, [], 4, slots, regs, [block])
+    let fr = ThumbFrame { regs: Vec.filled(22, 20u32), slots: [0, 4, 8, 12, 16], indirect: Vec.filled(5, false), size: 24, sret: 0 }
+    let plan = thumb_dsp_plan(m, f, fr)
+    let a = ThumbAsm {}
+    for i in 12u64..27u64 { assert thumb_dsp(mut a, plan, i) }
+    assert a.error == "" && a.code.len() == 30
+    assert std.bytes.load_u32_le(a.code, 16) == 0xf102fb40
+    assert std.bytes.load_u32_le(a.code, 24) == 0xf312fb20
+    f.blocks[0].term = .Return { value: 10, origin: .None }
+    assert thumb_dsp_plan(m, f, fr).len() == 0
+}

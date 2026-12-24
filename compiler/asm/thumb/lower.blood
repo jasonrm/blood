@@ -1,0 +1,136 @@
+/// Direct Thumb-2 lowering from linked, verified BIR. No IR or assembler text
+/// crosses this boundary. The only unresolved addresses are ELF relocations.
+namespace compiler
+
+pub fn thumb_name(m: BirModule, def: u32) -> str {
+    for row in m.functions {
+        if row.def == def && row.function.export_name is .Some(name) { return name.clone() }
+    }
+    "__blood_fn_$def"
+}
+
+priv fn thumb_adjust(mut a: ThumbAsm, size: u32, down: bool) {
+    let words = size / 4
+    let opcode: u32 = if down { 0xb080 } else { 0xb000 }
+    while words != 0 {
+        let n = std.num.min(words, 127u32)
+        a.h(opcode | n)
+        words -= n
+    }
+}
+
+priv fn thumb_inst(mut a: ThumbAsm, m: BirModule, mut memo: AbiMemo, f: BirFunction, fr: ThumbFrame, op: BirOp) fails { BodyGap } {
+    if op is .ContractBegin | .ContractEnd { return }
+    if op is .LoadConstDef { dst, def_hash } {
+        let ty = f.reg_types[dst.to_u64()]
+        let value = baked_const_literal(m, def_hash, ty) ?? fail BodyGap { reason: "non-scalar constant $def_hash" }
+        if thumb_scalar(mut a, m, mut memo, f, fr, .Const { dst, value })? { return }
+    }
+    if thumb_scalar(mut a, m, mut memo, f, fr, op)? { return }
+    if thumb_memory(mut a, m, mut memo, f, fr, op)? { return }
+    if thumb_runtime(mut a, m, mut memo, f, fr, op)? { return }
+    if thumb_call(mut a, m, mut memo, f, fr, op)? { return }
+    fail BodyGap { reason: "unsupported operation ${bir_op_name(op)}" }
+}
+
+priv fn thumb_term(mut a: ThumbAsm, m: BirModule, mut memo: AbiMemo, f: BirFunction, fr: ThumbFrame, term: BirTerminator, labels: Vec<u32>, next: u32) fails { BodyGap } {
+    match term {
+        .Jump { target } => if target != next { a.branch(14, labels[target.to_u64()]) }
+        .Branch { cond, then_bb, else_bb, .. } => {
+            a.mem(true, 0, 13, fr.regs[cond.to_u64()], 1)
+            a.h(0x2800)
+            if then_bb == next { a.branch(0, labels[else_bb.to_u64()]) }
+            else {
+                a.branch(1, labels[then_bb.to_u64()])
+                if else_bb != next { a.branch(14, labels[else_bb.to_u64()]) }
+            }
+        }
+        .Switch { discr, discr_ty, cases, default_bb } => {
+            let width = bit_width(discr_ty).to_u32() / 8
+            if width > 4 { fail BodyGap { reason: "64-bit switch" } }
+            a.mem(true, 0, 13, fr.regs[discr.to_u64()], width)
+            for arm in cases {
+                a.imm(1, canonical_scalar_bits(discr_ty, arm.case).to_u32())
+                a.h(0x4288)
+                a.branch(0, labels[arm.block.to_u64()])
+            }
+            if default_bb != next { a.branch(14, labels[default_bb.to_u64()]) }
+        }
+        .Return { value, .. } => {
+            thumb_result(mut a, m, mut memo, f, fr, value)?
+            thumb_adjust(mut a, fr.size + 4, false)
+            a.h(0xbdf0)
+        }
+        .Trap => a.h(0xde00)
+        .Interrupt => fail BodyGap { reason: "host interrupt continuation" }
+    }
+}
+
+priv fn thumb_function(m: BirModule, mut memo: AbiMemo, f: BirFunction) -> ThumbSection fails { BodyGap } {
+    if f.fails is .Some || f.uses_arena { fail BodyGap { reason: "fallible or arena function" } }
+    let fr = thumb_frame(m, mut memo, f)?
+    let a = ThumbAsm {}
+    let labels: Vec<u32> = []
+    for _ in 0..f.blocks.len() { labels.push(a.label()) }
+    // PUSH r4-r7,lr plus a word of padding preserves AAPCS public SP alignment.
+    a.h(0xb5f0)
+    thumb_adjust(mut a, fr.size + 4, true)
+    thumb_params(mut a, m, mut memo, f, fr)?
+    let dsp = thumb_dsp_plan(m, f, fr)
+    let flat = 0u64
+    for b in f.blocks {
+        a.bind(labels[b.id.to_u64()])
+        for inst in b.insts {
+            if !thumb_dsp(mut a, dsp, flat) { thumb_inst(mut a, m, mut memo, f, fr, inst.op)? }
+            flat += 1
+        }
+        thumb_term(mut a, m, mut memo, f, fr, b.term, labels, b.id + 1)?
+    }
+    a.relax()
+    a.finish()
+    if a.error != "" { fail BodyGap { reason: a.error.clone() } }
+    let name = thumb_name(m, f.def)
+    let section = f.link_section.clone() ?? ".text.$name"
+    let sym = ThumbSymbol { name, at: 0, size: a.code.len().to_u32() }
+    ThumbSection { name: section, exec: true, align: 2, bytes: std.mem.take(mut a.code), relocs: std.mem.take(mut a.relocs), symbols: [sym] }
+}
+
+pub fn thumb_object(m: BirModule, roots: Vec<u32>) -> Vec<u8> fails { BodyGap } {
+    let memo = abi_memo_at(m, .B32)
+    let sections: Vec<ThumbSection> = []
+    let live = thumb_live(m, memo.functions, roots)?
+    for row in m.functions {
+        if !live.contains(row.def) { continue }
+        try {
+            sections.push(thumb_function(m, mut memo, row.function)?)
+        } catch {
+            BodyGap { reason } => {
+                let name = name_of(m, row.def) ?? thumb_name(m, row.def)
+                fail BodyGap { reason: "$name: $reason" }
+            }
+        }
+    }
+    thumb_elf(sections)?
+}
+
+/// The closed bundle includes the hosted runtime catalog. Only lower bodies
+/// reachable from the program or C roots, including address-taken functions.
+priv fn thumb_live(m: BirModule, index: FnIndex, roots: Vec<u32>) -> Set<u32> fails { BodyGap } {
+    let live = Set.new<u32>()
+    let work = roots.clone()
+    work.push(m.entry)
+    while work.len() > 0 {
+        let def = work.pop() ?? break
+        if !live.insert(def) { continue }
+        let row = fn_row(index, def) ?? fail BodyGap { reason: "missing function $def" }
+        for b in m.functions[row].function.blocks {
+            for inst in b.insts {
+                match inst.op {
+                    .Call { callee, .. } | .MakeFn { code: callee, .. } | .MakeStackFn { code: callee, .. } => work.push(callee)
+                    _ => ()
+                }
+            }
+        }
+    }
+    live
+}

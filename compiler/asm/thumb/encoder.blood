@@ -1,0 +1,238 @@
+/// ARMv7E-M Thumb instruction stream. Offsets count bytes. Even wide instructions
+/// start on halfword boundaries and put the first halfword at the lower address.
+namespace compiler
+
+/// ELF32 REL site. The instruction or data at the site holds the addend.
+pub struct ThumbReloc {
+    pub at: u32
+    pub name: str
+    pub kind: u32
+}
+
+priv struct ThumbFixup {
+    priv at: u64
+    priv cond: u32
+    priv id: u32
+    priv narrow: bool = false
+}
+
+pub struct ThumbAsm {
+    pub code: Vec<u8> = []
+    pub relocs: Vec<ThumbReloc> = []
+    pub error: str = ""
+    priv labels: Vec<Option<u64>> = []
+    priv fixups: Vec<ThumbFixup> = []
+}
+
+pub fn ThumbAsm.h(mut a: ThumbAsm, bits: u32) {
+    if bits > 65535 { a.error = "Thumb halfword out of range"; return }
+    a.code.push(bits.to_u8())
+    a.code.push((bits >> 8).to_u8())
+}
+
+pub fn ThumbAsm.w(mut a: ThumbAsm, first: u32, second: u32) {
+    a.h(first)
+    a.h(second)
+}
+
+/// MOVW/MOVT split a halfword immediate into imm4:i:imm3:imm8.
+priv fn thumb_half(mut a: ThumbAsm, op: u32, rd: u32, v: u32) {
+    a.w(op | (v >> 12) | ((v >> 1) & 0x400), ((v & 0x700) << 4) | (rd << 8) | (v & 255))
+}
+
+/// Load a constant without a literal pool. MOVS changes N and Z.
+pub fn ThumbAsm.imm(mut a: ThumbAsm, rd: u32, bits: u32) {
+    if rd > 12 { a.error = "invalid Thumb immediate register"; return }
+    if rd < 8 && bits < 256 {
+        a.h(0x2000 | (rd << 8) | bits)
+        return
+    }
+    thumb_half(mut a, 0xF240, rd, bits & 65535)
+    if bits > 65535 { thumb_half(mut a, 0xF2C0, rd, bits >> 16) }
+}
+
+pub fn ThumbAsm.mov(mut a: ThumbAsm, rd: u32, rm: u32) {
+    if rd > 14 || rm > 14 { a.error = "invalid Thumb move register"; return }
+    a.h(0x4600 | ((rd & 8) << 4) | (rm << 3) | (rd & 7))
+}
+
+/// R_ARM_THM_MOVW_ABS_NC and R_ARM_THM_MOVT_ABS, both with zero addend.
+pub fn ThumbAsm.symbol(mut a: ThumbAsm, rd: u32, name: str) {
+    if rd > 12 { a.error = "invalid Thumb symbol register"; return }
+    a.relocs.push(ThumbReloc { at: a.code.len().to_u32(), name: name.clone(), kind: 47 })
+    thumb_half(mut a, 0xF240, rd, 0)
+    a.relocs.push(ThumbReloc { at: a.code.len().to_u32(), name: name.clone(), kind: 48 })
+    thumb_half(mut a, 0xF2C0, rd, 0)
+}
+
+/// R_ARM_THM_CALL. BL #-4 accounts for the architectural PC bias.
+pub fn ThumbAsm.call(mut a: ThumbAsm, name: str) {
+    a.relocs.push(ThumbReloc { at: a.code.len().to_u32(), name: name.clone(), kind: 10 })
+    a.w(0xF7FF, 0xFFFE)
+}
+
+/// Unsigned byte offset, zero-extending loads. T1 scales the offset by width.
+pub fn ThumbAsm.mem(mut a: ThumbAsm, load: bool, rt: u32, rn: u32, off: u32, width: u32) {
+    if rt > 12 || rn > 13 || off > 4095 || (width != 1 && width != 2 && width != 4) {
+        a.error = "invalid Thumb load/store operands"
+        return
+    }
+    if rt < 8 && rn < 8 && off % width == 0 && off / width < 32 {
+        let op: u32 = match width { 1 => 0x7000, 2 => 0x8000, _ => 0x6000 }
+        let flag: u32 = if load { 0x800 } else { 0 }
+        a.h(op | flag | ((off / width) << 6) | (rn << 3) | rt)
+    } else if rt < 8 && rn == 13 && width == 4 && off % 4 == 0 && off < 1024 {
+        let op: u32 = if load { 0x9800 } else { 0x9000 }
+        a.h(op | (rt << 8) | (off >> 2))
+    } else {
+        let op: u32 = match width { 1 => 0xF880, 2 => 0xF8A0, _ => 0xF8C0 }
+        let flag: u32 = if load { 0x10 } else { 0 }
+        a.w(op | flag | rn, (rt << 12) | off)
+    }
+}
+
+/// ADD Rd, SP, #imm or ADDW Rd, Rn, #imm. Preserve condition flags.
+pub fn ThumbAsm.addr(mut a: ThumbAsm, rd: u32, rn: u32, off: u32) {
+    if rd > 12 || rn > 13 || off > 4095 { a.error = "invalid Thumb address"; return }
+    if off == 0 {
+        a.mov(rd, rn)
+    } else if rd < 8 && rn == 13 && off % 4 == 0 && off < 1024 {
+        a.h(0xA800 | (rd << 8) | (off >> 2))
+    } else {
+        a.w(0xF200 | ((off >> 1) & 0x400) | rn, ((off & 0x700) << 4) | (rd << 8) | (off & 255))
+    }
+}
+
+pub fn ThumbAsm.label(mut a: ThumbAsm) -> u32 {
+    let id = a.labels.len().to_u32()
+    a.labels.push(.None)
+    id
+}
+
+pub fn ThumbAsm.bind(mut a: ThumbAsm, id: u32) {
+    if id.to_u64() >= a.labels.len() || a.labels[id.to_u64()] is .Some {
+        a.error = "invalid or duplicate Thumb label"
+        return
+    }
+    a.labels[id.to_u64()] = .Some(a.code.len())
+}
+
+/// Reserve wide branches so resolving local labels cannot invalidate symbol offsets.
+pub fn ThumbAsm.branch(mut a: ThumbAsm, cond: u32, id: u32) {
+    if cond > 14 || id.to_u64() >= a.labels.len() {
+        a.error = "invalid Thumb branch"
+        return
+    }
+    a.fixups.push(ThumbFixup { at: a.code.len(), cond: cond, id: id })
+    a.w(0, 0)
+}
+
+/// T3 conditional branches use S:J2:J1:imm6:imm11:0. T4 encodes I1 and I2
+/// through J1 and J2 so short negative displacements preserve the old encoding.
+priv fn thumb_patch(mut a: ThumbAsm, at: u64, cond: u32, delta: i64) {
+    let limit: i64 = if cond == 14 { 16777216 } else { 1048576 }
+    if delta % 2 != 0 || delta < 0 - limit || delta >= limit {
+        a.error = "misaligned or out-of-range Thumb branch"
+        return
+    }
+    let d = delta.to_u32()
+    let lo: u32 = (d >> 1) & 0x7FF
+    let first: u32 = 0
+    let second: u32 = 0
+    if cond == 14 {
+        let s = (d >> 24) & 1
+        let j1 = 1 ^ s ^ ((d >> 23) & 1)
+        let j2 = 1 ^ s ^ ((d >> 22) & 1)
+        first = 0xF000 | (s << 10) | ((d >> 12) & 0x3FF)
+        second = 0x9000 | (j1 << 13) | (j2 << 11) | lo
+    } else {
+        first = 0xF000 | ((d >> 10) & 0x400) | (cond << 6) | ((d >> 12) & 63)
+        second = 0x8000 | ((d >> 5) & 0x2000) | ((d >> 8) & 0x800) | lo
+    }
+    a.code[at] = first.to_u8()
+    a.code[at + 1] = (first >> 8).to_u8()
+    a.code[at + 2] = second.to_u8()
+    a.code[at + 3] = (second >> 8).to_u8()
+}
+
+/// Shrink monotonically until no intervening branch can bring a target closer.
+/// All references index halfword boundaries. Labels and relocations use the
+/// same old-to-new map as branches, including the boundary just past the code.
+pub fn ThumbAsm.relax(mut a: ThumbAsm) {
+    if a.error != "" || a.fixups.len() == 0 { return }
+    let mapped = Vec.filled(a.code.len() / 2 + 1, 0u64)
+    loop {
+        let next: Vec<ThumbFixup> = []
+        let code: Vec<u8> = []
+        let pos: u64 = 0
+        for i in 0..a.fixups.len() {
+            let at = a.fixups[i].at
+            let cond = a.fixups[i].cond
+            let id = a.fixups[i].id
+            let .Some(target) = a.labels[id.to_u64()] else {
+                a.error = "unbound Thumb branch label"
+                return
+            }
+            while pos < at {
+                mapped[pos / 2] = code.len()
+                code.push(a.code[pos])
+                code.push(a.code[pos + 1])
+                pos += 2
+            }
+            mapped[at / 2] = code.len()
+            pos = at + 2
+            if !a.fixups[i].narrow { pos += 2 }
+            if cond == 14 && target == pos { continue }
+            // Account for the two bytes this very instruction would shed
+            // when its target follows it. PC always means site + 4.
+            let delta = target.to_i64() - at.to_i64() - 4
+            if target > at && !a.fixups[i].narrow { delta -= 2 }
+            let limit: i64 = if cond == 14 { 2048 } else { 256 }
+            let narrow = delta >= 0 - limit && delta < limit
+            next.push(ThumbFixup { at: code.len(), cond, id, narrow })
+            code.push(0)
+            code.push(0)
+            if !narrow {
+                code.push(0)
+                code.push(0)
+            }
+        }
+        while pos < a.code.len() {
+            mapped[pos / 2] = code.len()
+            code.push(a.code[pos])
+            code.push(a.code[pos + 1])
+            pos += 2
+        }
+        mapped[pos / 2] = code.len()
+        if code.len() == a.code.len() { return }
+        for i in 0..a.labels.len() {
+            if a.labels[i] is .Some(old) { a.labels[i] = .Some(mapped[old / 2]) }
+        }
+        for reloc in mut a.relocs {
+            let old = reloc.at.to_u64()
+            reloc.at = mapped[old / 2].to_u32()
+        }
+        a.code = move code
+        a.fixups = move next
+    }
+}
+
+pub fn ThumbAsm.finish(mut a: ThumbAsm) {
+    for i in 0..a.fixups.len() {
+        let at = a.fixups[i].at
+        let cond = a.fixups[i].cond
+        let .Some(target) = a.labels[a.fixups[i].id.to_u64()] else {
+            a.error = "unbound Thumb branch label"
+            return
+        }
+        let delta = target.to_i64() - at.to_i64() - 4
+        if a.fixups[i].narrow {
+            let d = delta.to_u32() >> 1
+            let bits: u32 = if cond == 14 { 0xE000 | (d & 0x7FF) } else { 0xD000 | (cond << 8) | (d & 255) }
+            a.code[at] = bits.to_u8()
+            a.code[at + 1] = (bits >> 8).to_u8()
+        } else {
+            thumb_patch(mut a, at, cond, delta)
+        }
+    }
+}

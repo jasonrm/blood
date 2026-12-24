@@ -1,0 +1,49 @@
+namespace compiler
+
+test "Thumb AAPCS32 register pairs skip odd lanes and align incoming stack" {
+    let word = ThumbShape { size: 4 }
+    let pair = ThumbShape { size: 8, pair: true }
+    let s = ThumbSignature { result: word }
+    thumb_add_argument(mut s, word)
+    thumb_add_argument(mut s, pair)
+    thumb_add_argument(mut s, word)
+    thumb_add_argument(mut s, pair)
+    assert s.args[1].lanes[0] is .Core(2)
+    assert s.args[1].lanes[1] is .Core(3)
+    assert s.args[2].lanes[0] is .Stack(0)
+    assert s.args[3].lanes[0] is .Stack(8)
+    assert s.args[3].lanes[1] is .Stack(12)
+    assert s.stack == 16
+}
+
+test "Thumb aggregate may split once across remaining core registers and stack" {
+    let word = ThumbShape { size: 4 }
+    let s = ThumbSignature { result: word, gp: 1 }
+    thumb_add_argument(mut s, ThumbShape { size: 17 })
+    thumb_add_argument(mut s, word)
+    assert s.args[0].lanes[0] is .Core(1)
+    assert s.args[0].lanes[2] is .Core(3)
+    assert s.args[0].lanes[3] is .Stack(0)
+    assert s.args[0].lanes[4] is .Stack(4)
+    assert s.args[1].lanes[0] is .Stack(8)
+}
+
+test "Thumb AAPCS-VFP backfills holes until the first HFA spill" {
+    let single = ThumbShape { size: 4, fp: true }
+    let pair = ThumbShape { size: 8, fp: true, pair: true }
+    let s = ThumbSignature { result: single }
+    thumb_add_argument(mut s, single)
+    thumb_add_argument(mut s, pair)
+    thumb_add_argument(mut s, single)
+    assert s.args[1].lanes[0] is .Single(2)
+    assert s.args[2].lanes[0] is .Single(1)
+    thumb_add_argument(mut s, single)
+    thumb_add_argument(mut s, ThumbShape { size: 32, fp: true, pair: true })
+    thumb_add_argument(mut s, ThumbShape { size: 16, fp: true })
+    thumb_add_argument(mut s, single)
+    thumb_add_argument(mut s, ThumbShape { size: 4 })
+    assert s.args[4].lanes[0] is .Single(6)
+    assert s.args[5].lanes[0] is .Stack(0)
+    assert s.args[6].lanes[0] is .Stack(16)
+    assert s.args[7].lanes[0] is .Core(0)
+}

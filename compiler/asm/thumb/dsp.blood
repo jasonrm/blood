@@ -1,0 +1,97 @@
+/// Fuse a straight-line complex product only after the shared signed-lane
+/// proof. Materialize results at their original definitions because stack
+/// coloring can reuse each home until that instruction.
+namespace compiler
+
+@derive(Copy)
+pub struct ThumbDsp {
+    pub first: u64
+    pub x: u32
+    pub y: u32
+    pub c: u32
+    pub s: u32
+    pub real: u32
+    pub slot: u32
+    pub imag: u32
+}
+
+priv fn thumb_dsp_site(ops: Vec<BirOp>, fr: ThumbFrame, at: u64, uses: Vec<u64>) -> Option<ThumbDsp> {
+    let .Binary { dst: real, .. } = ops[at] else { return .None }
+    let .Binary { dst: imag, .. } = ops[at + 8] else { return .None }
+    let .StorePlace { place, .. } = ops[at + 1] else { return .None }
+    if place.projections.len() != 0 || fr.indirect[place.root.to_u64()] { return .None }
+    // A second user of any eliminated temporary requires ordinary lowering.
+    for i in at - 6..at + 8 {
+        if i == at || i == at + 1 { continue }
+        let r = match ops[i] {
+            .LoadPlace { dst, .. } | .Binary { dst, .. } => dst
+            _ => return .None
+        }
+        if uses[r.to_u64()] != 1 { return .None }
+    }
+    let offsets: Vec<u32> = []
+    for delta in [6u64, 3, 5, 2] {
+        let .LoadPlace { place: src, .. } = ops[at - delta] else { return .None }
+        if fr.indirect[src.root.to_u64()] { return .None }
+        offsets.push(fr.slots[src.root.to_u64()])
+    }
+    .Some(ThumbDsp {
+        first: at - 6, x: offsets[0], y: offsets[1], c: offsets[2], s: offsets[3],
+        real: fr.regs[real.to_u64()], slot: fr.slots[place.root.to_u64()], imag: fr.regs[imag.to_u64()],
+    })
+}
+
+pub fn thumb_dsp_plan(m: BirModule, f: BirFunction, fr: ThumbFrame) -> Map<u64, ThumbDsp> {
+    let plan = Map.new<u64, ThumbDsp>()
+    let candidate = for b in f.blocks { if b.insts.len() >= 15 { break true } } else { false }
+    if !candidate { return plan }
+    let ops: Vec<BirOp> = []
+    for block in f.blocks { for inst in block.insts { ops.push(inst.op.clone()) } }
+    let sites = plan_thumb_complex(f, m, ops)
+    if sites.len() == 0 { return plan }
+    let uses = Vec.filled(f.reg_types.len(), 0u64)
+    let ids = LocalOperands { defs: [], reads: [], slots: [], writes: [], places: [] }
+    for op in ops {
+        slot_clear_locals(mut ids)
+        BirIds.push_locals(op, mut ids)
+        for reg in ids.reads { uses[reg.to_u64()] += 1 }
+    }
+    for block in f.blocks {
+        match block.term {
+            .Branch { cond: r, .. } | .Switch { discr: r, .. } | .Return { value: r, .. } => uses[r.to_u64()] += 1
+            _ => ()
+        }
+    }
+    for site in sites {
+        if thumb_dsp_site(ops, fr, site.flat, uses) is .Some(pair) {
+            for i in pair.first..pair.first + 15 { plan.insert(i, pair) }
+        }
+    }
+    plan
+}
+
+pub fn thumb_dsp(mut a: ThumbAsm, plan: Map<u64, ThumbDsp>, flat: u64) -> bool {
+    let pair = plan.lookup(flat) ?? return false
+    // No other instructions intervene. Keep the packed inputs in r0,r2.
+    match flat - pair.first {
+        0 => {
+            a.mem(true, 0, 13, pair.x, 4)
+            a.mem(true, 1, 13, pair.y, 4)
+            a.mem(true, 2, 13, pair.c, 4)
+            a.mem(true, 3, 13, pair.s, 4)
+            a.w(0xeac0, 0x4001) // pkhbt r0,r0,r1,lsl #16
+            a.w(0xeac2, 0x4203) // pkhbt r2,r2,r3,lsl #16
+        }
+        6 => {
+            a.w(0xfb40, 0xf102) // smusd r1,r0,r2
+            a.mem(false, 1, 13, pair.real, 4)
+        }
+        7 => a.mem(false, 1, 13, pair.slot, 4)
+        14 => {
+            a.w(0xfb20, 0xf312) // smuadx r3,r0,r2
+            a.mem(false, 3, 13, pair.imag, 4)
+        }
+        _ => ()
+    }
+    true
+}

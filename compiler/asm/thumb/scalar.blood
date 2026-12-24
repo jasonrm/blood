@@ -1,0 +1,375 @@
+/// Scalar operations use r0:r2 and r1:r3 as little-endian pairs. Narrow
+/// operands become canonical on load, so padding never affects a comparison.
+namespace compiler
+
+priv fn thumb_number(m: BirModule, ty: u32) -> BirScalar fails { BodyGap } {
+    try { native_scalar(m, ty)? } catch {
+        _ => fail BodyGap { reason: "Thumb expected scalar type $ty" }
+    }
+}
+
+priv fn thumb_extend(mut a: ThumbAsm, rd: u32, bits: u32, signed: bool) {
+    if bits >= 32 { return }
+    let base: u32 = if signed { 0xb200 } else { 0xb280 }
+    a.h(base + (if bits == 8 { 64 } else { 0 }) + rd * 9)
+}
+
+priv fn thumb_operand(mut a: ThumbAsm, off: u32, rd: u32, s: BirScalar) {
+    a.mem(true, rd, 13, off, 4)
+    thumb_extend(mut a, rd, bit_width(s).to_u32(), is_signed_int(s))
+    if bit_width(s) == 64 { a.mem(true, rd + 2, 13, off + 4, 4) }
+}
+
+/// Branch over one UDF when the operation is valid. The branch PC is
+/// already four bytes ahead of its own address.
+priv fn thumb_require(mut a: ThumbAsm, cond: u32) {
+    a.h(0xd000 | (cond << 8))
+    a.h(0xde00)
+}
+
+priv fn thumb_fits(mut a: ThumbAsm, bits: u32, signed: bool) {
+    a.mov(2, 0)
+    thumb_extend(mut a, 2, bits, signed)
+    a.h(0x4282) // cmp r2,r0
+    thumb_require(mut a, 0)
+}
+
+priv fn thumb_truth(mut a: ThumbAsm, cond: u32) {
+    // ITE cond, MOVcond r0,#1, MOV!cond r0,#0.
+    a.h(0xbf00 | (cond << 4) | (if (cond & 1) == 0 { 12 } else { 4 }))
+    a.h(0x2001)
+    a.h(0x2000)
+}
+
+priv fn thumb_relation(mut a: ThumbAsm, s: BirScalar, op: BirBinOp) fails { BodyGap } {
+    let signed = is_signed_int(s)
+    let fp = is_float(s)
+    let cond: u32 = match op {
+        .Eq => 0
+        .Ne => 1
+        .Lt => if signed { 11 } else { 3 }
+        .Ge => if signed || fp { 10 } else { 2 }
+        .Gt => if signed || fp { 12 } else { 8 }
+        .Le => if signed { 13 } else { 9 }
+        _ => fail BodyGap { reason: "Thumb invalid comparison" }
+    }
+    if fp {
+        a.w(0xeeb4, 0x0a60) // vcmp.f32 s0,s1
+        a.w(0xeef1, 0xfa10) // vmrs APSR_nzcv,FPSCR
+    } else if bit_width(s) == 64 {
+        // High words decide unless equal. In that case compare the low
+        // words unsigned, even for a signed pair.
+        let done = a.label()
+        a.h(0x429a) // cmp r2,r3
+        let low = a.label()
+        a.branch(0, low)
+        thumb_truth(mut a, cond)
+        a.branch(14, done)
+        a.bind(low)
+        a.h(0x4288)
+        thumb_truth(mut a, match op { .Lt => 3, .Ge => 2, .Gt => 8, .Le => 9, _ => cond })
+        a.bind(done)
+        return
+    } else {
+        a.h(0x4288) // cmp r0,r1
+    }
+    thumb_truth(mut a, cond)
+}
+
+priv fn thumb_unary(mut a: ThumbAsm, s: BirScalar, op: BirUnaryOp) {
+    let bits = bit_width(s).to_u32()
+    match op {
+        .IntNegWrap | .IntNegChecked | .IntNegNoWrap => {
+            if bits == 64 { a.imm(1, 0) }
+            a.h(0x4240) // rsbs r0,r0,#0
+            if bits == 64 {
+                a.h(0x4191) // sbcs r1,r2
+                a.mov(2, 1)
+            }
+            if op is .IntNegChecked {
+                if bits < 32 { thumb_fits(mut a, bits, true) }
+                else { thumb_require(mut a, 7) }
+            }
+        }
+        .BoolNot => { a.imm(1, 1); a.h(0x4048) }
+        .BitNot => { a.h(0x43c0); if bits == 64 { a.h(0x43d2) } }
+        .FloatNeg => {
+            a.imm(1, if bits == 16 { 0x8000 } else { 0x80000000 })
+            a.h(if bits == 64 { 0x404a } else { 0x4048 })
+        }
+        .SwapBytes => {
+            if bits == 16 { a.h(0xba40) }
+            if bits == 32 { a.h(0xba00) }
+            if bits == 64 { a.h(0xba01); a.h(0xba10); a.mov(2, 1) }
+        }
+        .TrailingZeros | .LeadingZeros => {
+            if bits == 64 {
+                if op is .LeadingZeros { a.mov(1, 0); a.mov(0, 2); a.mov(2, 1) }
+                a.imm(1, 0)
+                a.h(0x2800)
+                let count = a.label()
+                a.branch(1, count)
+                a.mov(0, 2)
+                a.imm(1, 32)
+                a.bind(count)
+            }
+            thumb_extend(mut a, 0, bits, false)
+            if op is .TrailingZeros {
+                if bits < 32 { a.imm(1, 1u32 << bits); a.h(0x4308) }
+                a.w(0xfa90, 0xf0a0) // rbit r0,r0
+            }
+            a.w(0xfab0, 0xf080) // clz r0,r0
+            if bits == 64 { a.h(0x1840); a.imm(2, 0) }
+            if bits < 32 && op is .LeadingZeros { a.h(0x3800 + (32 - bits)) }
+        }
+        .PopCount => {
+            thumb_extend(mut a, 0, bits, false)
+            a.imm(1, 0)
+            thumb_count_word(mut a)
+            if bits == 64 {
+                a.mov(0, 2)
+                thumb_count_word(mut a)
+                a.imm(2, 0)
+            }
+            a.mov(0, 1)
+        }
+    }
+}
+
+priv fn thumb_integer_product(mut a: ThumbAsm, s: BirScalar, op: BirBinOp) fails { BodyGap } {
+    let bits = bit_width(s).to_u32()
+    let signed = is_signed_int(s)
+    if bits == 64 {
+        if op is .IntMulChecked | .IntMulHigh { fail BodyGap { reason: "Thumb full 64-bit product" } }
+        // The high half is the upper word of the low product plus both
+        // cross products, all modulo 2^32.
+        a.w(0xfba0, 0x4501) // umull r4,r5,r0,r1
+        a.h(0x434a) // muls r2,r1
+        a.h(0x4343) // muls r3,r0
+        a.h(0x18d2) // adds r2,r2,r3
+        a.h(0x1952) // adds r2,r2,r5
+        a.mov(0, 4)
+    } else if bits == 32 && op is .IntMulChecked | .IntMulHigh {
+        a.w(if signed { 0xfb80 } else { 0xfba0 }, 0x2301)
+        if op is .IntMulHigh { a.mov(0, 3); return }
+        if signed { a.w(0xebb3, 0x7fe2) } // cmp r3,r2,asr #31
+        else { a.h(0x2b00) }
+        thumb_require(mut a, 0)
+        a.mov(0, 2)
+    } else {
+        a.h(0x4348)
+        if op is .IntMulChecked { thumb_fits(mut a, bits, signed) }
+        if op is .IntMulHigh { a.h(0x0800 | (bits << 6)) }
+    }
+}
+
+priv fn thumb_quotient(mut a: ThumbAsm, s: BirScalar, op: BirBinOp) fails { BodyGap } {
+    let bits = bit_width(s).to_u32()
+    if bits == 64 { fail BodyGap { reason: "Thumb 64-bit division" } }
+    let signed = is_signed_int(s)
+    if op is .IntDivChecked | .IntRemChecked {
+        a.h(0x2900)
+        thumb_require(mut a, 1)
+        if signed {
+            let skip = a.label()
+            a.imm(2, 0u32.wrapping_sub(1u32 << (bits - 1)))
+            a.h(0x4290)
+            a.branch(1, skip)
+            a.h(0x1c4a) // adds r2,r1,#1
+            thumb_require(mut a, 1)
+            a.bind(skip)
+        }
+    }
+    a.w(if signed { 0xfb90 } else { 0xfbb0 }, 0xf2f1)
+    if op is .IntRemChecked | .IntRemNonZero { a.w(0xfb02, 0x0011) }
+    else { a.mov(0, 2) }
+}
+
+priv fn thumb_binary(mut a: ThumbAsm, s: BirScalar, op: BirBinOp) fails { BodyGap } {
+    let bits = bit_width(s).to_u32()
+    let signed = is_signed_int(s)
+    if is_float(s) {
+        if !(s is .F32) { fail BodyGap { reason: "Thumb hardware requires f32" } }
+        a.w(0xee00, 0x0a10)
+        a.w(0xee00, 0x1a90)
+    }
+    match op {
+        .Eq | .Ne | .Lt | .Le | .Gt | .Ge => thumb_relation(mut a, s, op)?
+        .IntAddChecked | .IntAddWrap | .IntAddNoWrap | .IntSubChecked | .IntSubWrap | .IntSubNoWrap => {
+            let add = op is .IntAddChecked | .IntAddWrap | .IntAddNoWrap
+            a.h(if add { 0x1840 } else { 0x1a40 })
+            if bits == 64 { a.h(if add { 0x415a } else { 0x419a }) }
+            if op is .IntAddChecked | .IntSubChecked {
+                if bits < 32 { thumb_fits(mut a, bits, signed) }
+                else { thumb_require(mut a, if signed { 7 } else if add { 3 } else { 2 }) }
+            }
+        }
+        .IntMulWrap | .IntMulNoWrap | .IntMulChecked | .IntMulHigh => thumb_integer_product(mut a, s, op)?
+        .IntDivChecked | .IntDivNonZero | .IntRemChecked | .IntRemNonZero => thumb_quotient(mut a, s, op)?
+        .BitAnd | .BitOr | .BitXor => {
+            let base: u32 = if op is .BitAnd { 0x4000 } else if op is .BitOr { 0x4300 } else { 0x4040 }
+            a.h(base | 8)
+            if bits == 64 { a.h(base | 26) }
+        }
+        .ShlChecked | .ShlInRange | .ShlWrap | .ShrChecked | .ShrInRange | .ShrWrap => {
+            if bits == 64 { thumb_pair_shift(mut a, op, signed); return }
+            if op is .ShlChecked | .ShrChecked {
+                a.h(0x2900 | bits)
+                thumb_require(mut a, 3)
+            } else if op is .ShlWrap | .ShrWrap {
+                a.imm(2, bits - 1)
+                a.h(0x4011)
+            }
+            a.h(if op is .ShlChecked | .ShlInRange | .ShlWrap { 0x4088 } else if signed { 0x4108 } else { 0x40c8 })
+        }
+        .FloatAdd | .FloatSub | .FloatMul | .FloatDiv => {
+            match op {
+                .FloatAdd => a.w(0xee30, 0x0a20)
+                .FloatSub => a.w(0xee30, 0x0a60)
+                .FloatMul => a.w(0xee20, 0x0a20)
+                _ => a.w(0xee80, 0x0a20)
+            }
+            a.w(0xee10, 0x0a10)
+        }
+        _ => fail BodyGap { reason: "unsupported Thumb binary operation" }
+    }
+}
+
+priv fn thumb_cast(mut a: ThumbAsm, src: BirScalar, dst: BirScalar, kind: BirCastKind) fails { BodyGap } {
+    match kind {
+        .Bitcast | .IntTrunc => ()
+        .IntExtendSigned | .IntExtendUnsigned => {
+            let signed = kind is .IntExtendSigned
+            thumb_extend(mut a, 0, bit_width(src).to_u32(), signed)
+            if bit_width(dst) == 64 {
+                if signed { a.h(0x17c2) } // asrs r2,r0,#31
+                else { a.imm(2, 0) }
+            }
+        }
+        .IntToFloatSigned | .IntToFloatUnsigned if dst is .F32 && bit_width(src) <= 32 => {
+            a.w(0xee00, 0x0a10)
+            a.w(0xeeb8, if kind is .IntToFloatSigned { 0x0ac0 } else { 0x0a40 })
+            a.w(0xee10, 0x0a10)
+        }
+        .FloatToIntSatSigned | .FloatToIntSatUnsigned if src is .F32 && bit_width(dst) == 32 => {
+            a.w(0xee00, 0x0a10)
+            a.w(if kind is .FloatToIntSatSigned { 0xeebd } else { 0xeebc }, 0x0ac0)
+            a.w(0xee10, 0x0a10)
+        }
+        _ => fail BodyGap { reason: "unsupported Thumb numeric cast" }
+    }
+}
+
+pub fn thumb_scalar(mut a: ThumbAsm, m: BirModule, mut _memo: AbiMemo, f: BirFunction, fr: ThumbFrame, op: BirOp) -> bool fails { BodyGap } {
+    let dst = match op {
+        .Const { dst, value } => {
+            match value {
+                .Unit => return true
+                .Bool { value: b } => a.imm(0, if b { 1 } else { 0 })
+                .Scalar { scalar, bits } => {
+                    a.imm(0, bits.to_u32())
+                    if bit_width(scalar) == 64 { a.imm(2, (bits >> 32).to_u32()) }
+                }
+            }
+            dst
+        }
+        .Unary { dst, ty, op: unary, src } => {
+            let s = thumb_number(m, ty)?
+            thumb_operand(mut a, fr.regs[src.to_u64()], 0, s)
+            thumb_unary(mut a, s, unary)
+            dst
+        }
+        .Binary { dst, operand_ty, op: bin, lhs, rhs } => {
+            if m.types[operand_ty.to_u64()] is .Unit {
+                a.imm(0, if bin is .Eq { 1 } else { 0 })
+            } else {
+                let s = thumb_number(m, operand_ty)?
+                thumb_operand(mut a, fr.regs[lhs.to_u64()], 0, s)
+                thumb_operand(mut a, fr.regs[rhs.to_u64()], 1, s)
+                thumb_binary(mut a, s, bin)?
+            }
+            dst
+        }
+        .Cast { dst, src_ty, dst_ty, kind, src } => {
+            let s = thumb_number(m, src_ty)?
+            thumb_operand(mut a, fr.regs[src.to_u64()], 0, s)
+            thumb_cast(mut a, s, thumb_number(m, dst_ty)?, kind)?
+            dst
+        }
+        .MathUnary { dst, scalar: .F32, op: math, src } => {
+            thumb_operand(mut a, fr.regs[src.to_u64()], 0, .F32)
+            a.w(0xee00, 0x0a10)
+            match math {
+                .Sqrt => a.w(0xeeb1, 0x0ac0)
+                .Abs => a.w(0xeeb0, 0x0ac0)
+                _ => fail BodyGap { reason: "unsupported Thumb f32 rounding" }
+            }
+            a.w(0xee10, 0x0a10)
+            dst
+        }
+        _ => return false
+    }
+    let off = fr.regs[dst.to_u64()]
+    a.mem(false, 0, 13, off, 4)
+    if bit_width(thumb_number(m, f.reg_types[dst.to_u64()])?) == 64 { a.mem(false, 2, 13, off + 4, 4) }
+    true
+}
+
+/// Clear the lowest set bit of r0 on each iteration. Accumulate in r1.
+priv fn thumb_count_word(mut a: ThumbAsm) {
+    let start = a.label()
+    let done = a.label()
+    a.h(0x2800)
+    a.branch(0, done)
+    a.bind(start)
+    a.h(0x3101) // adds r1,#1
+    a.h(0x1e43) // subs r3,r0,#1
+    a.h(0x4018) // ands r0,r3
+    a.branch(1, start)
+    a.bind(done)
+}
+
+/// The shift count is in r3:r1. With n < 32, the other word supplies
+/// 32-n displaced bits. For larger counts only one input word survives.
+priv fn thumb_pair_shift(mut a: ThumbAsm, op: BirBinOp, signed: bool) {
+    if op is .ShlChecked | .ShrChecked {
+        a.h(0x2b00)
+        thumb_require(mut a, 0)
+        a.h(0x2940)
+        thumb_require(mut a, 3)
+    } else if op is .ShlWrap | .ShrWrap {
+        a.imm(3, 63)
+        a.h(0x4019)
+    }
+    let left = op is .ShlChecked | .ShlInRange | .ShlWrap
+    let small = a.label()
+    let done = a.label()
+    a.h(0x2920)
+    a.branch(3, small)
+    a.h(0x3920) // subs r1,#32
+    if left {
+        a.mov(2, 0)
+        a.h(0x408a)
+        a.imm(0, 0)
+    } else {
+        a.mov(0, 2)
+        a.h(if signed { 0x4108 } else { 0x40c8 })
+        if signed { a.h(0x17d2) } else { a.imm(2, 0) }
+    }
+    a.branch(14, done)
+    a.bind(small)
+    a.imm(4, 32)
+    a.h(0x1a64) // subs r4,r4,r1
+    if left {
+        a.w(0xfa30, 0xf304) // lsrs r3,r0,r4
+        a.h(0x408a)
+        a.h(0x431a)
+        a.h(0x4088)
+    } else {
+        a.w(0xfa12, 0xf304) // lsls r3,r2,r4
+        a.h(0x40c8)
+        a.h(0x4318)
+        a.h(if signed { 0x410a } else { 0x40ca })
+    }
+    a.bind(done)
+}

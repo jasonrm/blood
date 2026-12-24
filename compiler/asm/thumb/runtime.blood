@@ -1,0 +1,194 @@
+/// Cortex-M instructions execute in BIR order. No startup state, TLS, or host calls.
+namespace compiler
+
+priv fn thumb_mmio_width(scalar: BirScalar) -> u32 fails { BodyGap } {
+    match scalar {
+        BirScalar.U8 => 1
+        BirScalar.U16 => 2
+        BirScalar.U32 => 4
+        _ => fail BodyGap { reason: "Thumb MMIO requires u8, u16 or u32" }
+    }
+}
+
+priv fn thumb_dmb(mut a: ThumbAsm) {
+    a.w(0xf3bf, 0x8f5f)
+}
+
+priv fn thumb_system(mut a: ThumbAsm, fr: ThumbFrame, kind: ArmSysKind, dst: Option<u32>, arg: Option<u32>) fails { BodyGap } {
+    match kind {
+        ArmSysKind.Wfe => a.h(0xbf20)
+        ArmSysKind.Wfi => a.h(0xbf30)
+        ArmSysKind.Sev => a.h(0xbf40)
+        ArmSysKind.Dmb => thumb_dmb(mut a)
+        ArmSysKind.Dsb => a.w(0xf3bf, 0x8f4f)
+        ArmSysKind.Isb => a.w(0xf3bf, 0x8f6f)
+        ArmSysKind.Bkpt => a.h(0xbe00)
+        ArmSysKind.Cpsie => a.h(0xb662)
+        ArmSysKind.Cpsid => a.h(0xb672)
+        ArmSysKind.PrimaskDisable => {
+            let d = dst ?? fail BodyGap { reason: "arm_primask_disable missing result" }
+            a.w(0xf3ef, 0x8010) // mrs r0, primask
+            a.h(0xb672) // cpsid i
+            a.mem(false, 0, 13, fr.regs[d.to_u64()], 4)
+        }
+        ArmSysKind.PrimaskRestore => {
+            let v = arg ?? fail BodyGap { reason: "arm_primask_restore missing argument" }
+            a.mem(true, 0, 13, fr.regs[v.to_u64()], 4)
+            a.w(0xf380, 0x8810) // msr primask, r0
+        }
+    }
+}
+
+/// Keep the address in r4 across retries. Treat all orders, including dynamic
+/// ones, as sequentially consistent. M4 lacks doubleword exclusives.
+priv fn thumb_atomic_begin(mut a: ThumbAsm, m: BirModule, mut memo: AbiMemo, f: BirFunction, fr: ThumbFrame, target: AtomTarget, width: AtomWidth) -> u32 fails { BodyGap } {
+    match target {
+        AtomTarget.Place { place } => { let _ = thumb_place(mut a, m, mut memo, f, fr, place)? }
+        AtomTarget.Addr { addr } => a.mem(true, 4, 13, fr.regs[addr.to_u64()], 4)
+    }
+    thumb_dmb(mut a)
+    match width {
+        AtomWidth.U8 => 1
+        AtomWidth.U16 => 2
+        AtomWidth.U32 => 4
+        AtomWidth.U64 => fail BodyGap { reason: "Thumb 64-bit atomics need a critical section" }
+    }
+}
+
+/// LDREX r0, [r4]. No stack access between the exclusive load and store.
+priv fn thumb_exclusive_load(mut a: ThumbAsm, bytes: u32) -> u32 {
+    let retry = a.label()
+    a.bind(retry)
+    if bytes == 1 { a.w(0xe8d4, 0x0f4f) }
+    else if bytes == 2 { a.w(0xe8d4, 0x0f5f) }
+    else { a.w(0xe854, 0x0f00) }
+    retry
+}
+
+/// STREX r3, r2, [r4]. An exception clears the monitor, forcing a retry.
+priv fn thumb_exclusive_store(mut a: ThumbAsm, bytes: u32, retry: u32) {
+    if bytes == 1 { a.w(0xe8c4, 0x2f43) }
+    else if bytes == 2 { a.w(0xe8c4, 0x2f53) }
+    else { a.w(0xe844, 0x2300) }
+    a.h(0x2b00)
+    a.branch(1, retry)
+}
+
+priv fn thumb_rmw(mut a: ThumbAsm, bytes: u32, kind: AtomRmwOp) {
+    let retry = thumb_exclusive_load(mut a, bytes)
+    match kind {
+        AtomRmwOp.Xchg => a.mov(2, 1)
+        AtomRmwOp.Add => a.h(0x1842)
+        AtomRmwOp.Sub => a.h(0x1a42)
+        AtomRmwOp.And => { a.mov(2, 0); a.h(0x400a) }
+        AtomRmwOp.Or => { a.mov(2, 0); a.h(0x430a) }
+        AtomRmwOp.Xor => { a.mov(2, 0); a.h(0x404a) }
+    }
+    thumb_exclusive_store(mut a, bytes, retry)
+}
+
+/// Return (old, success) in r0 and r3. Compare only the indicated width.
+priv fn thumb_cmpxchg(mut a: ThumbAsm, bytes: u32) {
+    let mismatch = a.label()
+    let done = a.label()
+    let retry = thumb_exclusive_load(mut a, bytes)
+    a.h(0x4288) // cmp r0, r1
+    a.branch(1, mismatch)
+    thumb_exclusive_store(mut a, bytes, retry)
+    a.imm(3, 1)
+    a.branch(14, done)
+    a.bind(mismatch)
+    a.w(0xf3bf, 0x8f2f) // clrex
+    a.imm(3, 0)
+    a.bind(done)
+}
+
+priv fn thumb_rt_address(mut a: ThumbAsm, fr: ThumbFrame, base: u32, off: u32) {
+    a.mem(true, 4, 13, fr.regs[base.to_u64()], 4)
+    a.mem(true, 5, 13, fr.regs[off.to_u64()], 4)
+    a.h(0x1964) // adds r4, r4, r5
+}
+
+pub fn thumb_runtime(mut a: ThumbAsm, m: BirModule, mut memo: AbiMemo, f: BirFunction, fr: ThumbFrame, op: BirOp) -> bool fails { BodyGap } {
+    match op {
+        BirOp.MmioRead { dst, addr, scalar } => {
+            let bytes = thumb_mmio_width(scalar)?
+            a.mem(true, 1, 13, fr.regs[addr.to_u64()], 4)
+            a.mem(true, 0, 1, 0, bytes)
+            a.mem(false, 0, 13, fr.regs[dst.to_u64()], 4)
+        }
+        BirOp.MmioWrite { addr, val, scalar } => {
+            let bytes = thumb_mmio_width(scalar)?
+            a.mem(true, 1, 13, fr.regs[addr.to_u64()], 4)
+            a.mem(true, 0, 13, fr.regs[val.to_u64()], 4)
+            a.mem(false, 0, 1, 0, bytes)
+        }
+        BirOp.ArmSysOp { dst, op: kind, arg } => thumb_system(mut a, fr, kind, dst, arg)?
+        BirOp.AtomicAddr { dst, place } => {
+            let _ = thumb_place(mut a, m, mut memo, f, fr, place)?
+            let d = fr.regs[dst.to_u64()]
+            a.mem(false, 4, 13, d, 4)
+            a.imm(0, 0)
+            a.mem(false, 0, 13, d + 4, 4)
+        }
+        BirOp.AtomicFence { .. } => thumb_dmb(mut a)
+        BirOp.AtomicLoad { dst, target, width, .. } => {
+            let bytes = thumb_atomic_begin(mut a, m, mut memo, f, fr, target, width)?
+            a.mem(true, 0, 4, 0, bytes)
+            thumb_dmb(mut a)
+            a.mem(false, 0, 13, fr.regs[dst.to_u64()], 4)
+        }
+        BirOp.AtomicStore { target, val, width, .. } => {
+            let bytes = thumb_atomic_begin(mut a, m, mut memo, f, fr, target, width)?
+            a.mem(true, 0, 13, fr.regs[val.to_u64()], 4)
+            a.mem(false, 0, 4, 0, bytes)
+            thumb_dmb(mut a)
+        }
+        BirOp.AtomicRmw { dst, target, val, width, op: kind, .. } => {
+            let bytes = thumb_atomic_begin(mut a, m, mut memo, f, fr, target, width)?
+            a.mem(true, 1, 13, fr.regs[val.to_u64()], 4)
+            thumb_rmw(mut a, bytes, kind)
+            thumb_dmb(mut a)
+            a.mem(false, 0, 13, fr.regs[dst.to_u64()], 4)
+        }
+        BirOp.AtomicCmpXchg { dst, target, expected, desired, width, .. } => {
+            let bytes = thumb_atomic_begin(mut a, m, mut memo, f, fr, target, width)?
+            a.mem(true, 1, 13, fr.regs[expected.to_u64()], bytes)
+            a.mem(true, 2, 13, fr.regs[desired.to_u64()], bytes)
+            thumb_cmpxchg(mut a, bytes)
+            thumb_dmb(mut a)
+            let d = fr.regs[dst.to_u64()]
+            a.mem(false, 0, 13, d, bytes)
+            a.mem(false, 3, 13, d + bytes, 1)
+        }
+        BirOp.TypeSize { dst, ty, query } => {
+            let layout = thumb_layout(m, mut memo, ty)?
+            let bits = match query { LayoutQuery.Size => layout.size, LayoutQuery.Align => layout.align }
+            let d = fr.regs[dst.to_u64()]
+            a.imm(0, bits.to_u32())
+            a.mem(false, 0, 13, d, 4)
+            a.imm(0, (bits >> 32).to_u32())
+            a.mem(false, 0, 13, d + 4, 4)
+        }
+        BirOp.RtLoadU8 { dst, base, off } | BirOp.RtLoadU64 { dst, base, off } => {
+            thumb_rt_address(mut a, fr, base, off)
+            let bytes: u32 = if op is BirOp.RtLoadU8 { 1 } else { 8 }
+            // Runtime pointers promise only byte alignment, even for u64.
+            for i in 0..bytes.to_u64() {
+                a.mem(true, 0, 4, i.to_u32(), 1)
+                a.mem(false, 0, 13, fr.regs[dst.to_u64()] + i.to_u32(), 1)
+            }
+        }
+        BirOp.RtStoreU8 { base, off, val } | BirOp.RtStoreU64 { base, off, val } => {
+            thumb_rt_address(mut a, fr, base, off)
+            let bytes: u32 = if op is BirOp.RtStoreU8 { 1 } else { 8 }
+            for i in 0..bytes.to_u64() {
+                a.mem(true, 0, 13, fr.regs[val.to_u64()] + i.to_u32(), 1)
+                a.mem(false, 0, 4, i.to_u32(), 1)
+            }
+        }
+        BirOp.RtTrap { .. } => a.h(0xde00) // udf #0
+        _ => return false
+    }
+    true
+}

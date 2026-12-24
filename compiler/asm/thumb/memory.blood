@@ -1,0 +1,268 @@
+namespace compiler
+
+/// Copy disjoint cells or identical addresses. Only r7 is scratch.
+pub fn thumb_copy(mut a: ThumbAsm, dst: u32, src: u32, size: u32) {
+    thumb_transfer(mut a, dst, 0, src, 0, size)
+}
+
+priv fn thumb_chunk(left: u32) -> u32 {
+    if left >= 4 { 4 } else if left >= 2 { 2 } else { 1 }
+}
+
+priv fn thumb_transfer(mut a: ThumbAsm, dst: u32, to: u32, src: u32, from: u32, size: u32) {
+    if size > 4096 { a.error = "Thumb copy exceeds addressing range"; return }
+    let i = 0u32
+    while i < size {
+        let w = thumb_chunk(size - i)
+        a.mem(true, 7, src, from + i, w)
+        a.mem(false, 7, dst, to + i, w)
+        i += w
+    }
+}
+
+priv fn thumb_field(m: BirModule, mut memo: AbiMemo, ty: u32, vi: Option<u32>, i: u64) -> u32 fails { BodyGap } {
+    let gap = BodyGap { reason: "Thumb field layout for type $ty" }
+    if vi is .Some(v) {
+        let .Enum { def } = m.types[ty.to_u64()] else { fail gap }
+        let row = memo_enum_row(memo, def) ?? fail gap
+        if is_cell(m.enums[row.to_u64()], m, v) { fail BodyGap { reason: "Thumb recursive enum cell" } }
+        return (variant_field_offset(m, mut memo, ty, v, i) ?? fail gap).to_u32()
+    }
+    if m.types[ty.to_u64()] is .Array { elem, len } && i < len.to_u64() {
+        return (thumb_layout(m, mut memo, elem)?.size * i).to_u32()
+    }
+    (field_offset(m, mut memo, ty, i) ?? fail gap).to_u32()
+}
+
+/// Resolve sequence to r4 = data, r6 = length. Blood slice lengths are
+/// u64 even on this target. Refuse lengths beyond the address space.
+priv fn thumb_sequence(mut a: ThumbAsm, m: BirModule, ty: u32) fails { BodyGap } {
+    match m.types[ty.to_u64()] {
+        .Array { len, .. } => a.imm(6, len)
+        .View { elem } | .Mut { elem } => {
+            if !view_is_pair(m, elem) { a.mem(true, 4, 4, 0, 4) }
+            thumb_sequence(mut a, m, elem)?
+        }
+        .Slice => {
+            a.mem(true, 6, 4, 12, 4)
+            a.h(0x2e00) // cmp r6, #0
+            a.h(0xd000) // beq past udf
+            a.h(0xde00)
+            a.mem(true, 6, 4, 8, 4)
+            a.mem(true, 4, 4, 0, 4)
+        }
+        _ => fail BodyGap { reason: "Thumb sequence type $ty" }
+    }
+}
+
+/// r5 = index. Compare both words before narrowing the index to a pointer.
+priv fn thumb_index(mut a: ThumbAsm, at: u32, check: bool) {
+    if check {
+        a.mem(true, 5, 13, at + 4, 4)
+        a.h(0x2d00) // cmp r5, #0
+        a.h(0xd000) // beq past udf
+        a.h(0xde00)
+    }
+    a.mem(true, 5, 13, at, 4)
+    if check {
+        a.h(0x42b5) // cmp r5, r6
+        a.h(0xd300) // blo past udf
+        a.h(0xde00)
+    }
+}
+
+/// Keep unprojected locals SP-relative. Projected or indirect accesses
+/// still use the full place walker, including its dynamic bounds checks.
+priv fn thumb_location(mut a: ThumbAsm, m: BirModule, mut memo: AbiMemo, f: BirFunction, fr: ThumbFrame, place: BirPlace) -> (u32, u32, u32) fails { BodyGap } {
+    let i = place.root.to_u64()
+    if place.projections.len() == 0 && !fr.indirect[i] {
+        return (13, fr.slots[i], f.slots[i].ty)
+    }
+    (4, 0, thumb_place(mut a, m, mut memo, f, fr, place)?)
+}
+
+/// Walk a place into r4 using only r5-r7 as scratch, including during call setup.
+pub fn thumb_place(mut a: ThumbAsm, m: BirModule, mut memo: AbiMemo, f: BirFunction, fr: ThumbFrame, place: BirPlace) -> u32 fails { BodyGap } {
+    let i = place.root.to_u64()
+    let ty = f.slots[i].ty
+    if fr.indirect[i] { a.mem(true, 4, 13, fr.slots[i], 4) }
+    else { a.addr(4, 13, fr.slots[i]) }
+    for step in place.projections {
+        match step {
+            .Field { field_idx, .. } | .Variant { field_idx, .. } => {
+                let vi: Option<u32> = if step is .Variant { variant_idx, .. } { Option<u32>.Some(variant_idx) } else { Option<u32>.None }
+                let off = thumb_field(m, mut memo, ty, vi, field_idx)?
+                if off != 0 { a.addr(4, 4, off) }
+            }
+            .UnionField => ()
+            .Deref { elem_ty, .. } => if !view_is_pair(m, elem_ty) { a.mem(true, 4, 4, 0, 4) }
+            .Index { index, elem_ty, bounds } => {
+                thumb_sequence(mut a, m, ty)?
+                thumb_index(mut a, fr.regs[index.to_u64()], !(bounds is .Proved))
+                let stride = thumb_layout(m, mut memo, elem_ty)?.size.to_u32()
+                if stride != 1 {
+                    a.imm(6, stride)
+                    a.h(0x4375) // muls r5, r6
+                }
+                a.h(0x1964) // adds r4, r4, r5
+            }
+        }
+        ty = proj_ty(step)
+    }
+    ty
+}
+
+priv fn thumb_bytes(m: BirModule, mut memo: AbiMemo, f: BirFunction, reg: u32) -> u32 fails { BodyGap } {
+    thumb_layout(m, mut memo, f.reg_types[reg.to_u64()])?.size.to_u32()
+}
+
+priv fn thumb_fields(mut a: ThumbAsm, m: BirModule, mut memo: AbiMemo, f: BirFunction, fr: ThumbFrame, dst: u32, vi: Option<u32>, fields: Vec<u32>) fails { BodyGap } {
+    let ty = f.reg_types[dst.to_u64()]
+    let base = fr.regs[dst.to_u64()]
+    let size = thumb_bytes(m, mut memo, f, dst)?
+    if size > 4096 { fail BodyGap { reason: "Thumb aggregate exceeds addressing range" } }
+    if size > 0 {
+        a.imm(7, 0)
+        let i = 0u32
+        while i < size {
+            let w = thumb_chunk(size - i)
+            a.mem(false, 7, 13, base + i, w)
+            i += w
+        }
+    }
+    for i in 0..fields.len() {
+        let src = fields[i]
+        let off = thumb_field(m, mut memo, ty, vi, i)?
+        let n = thumb_bytes(m, mut memo, f, src)?
+        if off > size || n > size - off { fail BodyGap { reason: "Thumb aggregate field exceeds cell" } }
+        thumb_transfer(mut a, 13, base + off, 13, fr.regs[src.to_u64()], n)
+    }
+}
+
+priv fn thumb_tag_layout(m: BirModule, mut memo: AbiMemo, def: u32) -> EnumLayout fails { BodyGap } {
+    let l = enum_layout(m, mut memo, def) ?? fail BodyGap { reason: "Thumb enum layout" }
+    if l.encoding is .Uninhabited || l.tag_size > 4 { fail BodyGap { reason: "Thumb enum tag representation" } }
+    l
+}
+
+pub fn thumb_memory(mut a: ThumbAsm, m: BirModule, mut memo: AbiMemo, f: BirFunction, fr: ThumbFrame, op: BirOp) -> bool fails { BodyGap } {
+    match op {
+        .Copy { dst, src } | .BlackBox { dst, src, .. } | .RtBindBorrow { dst, src, .. } =>
+            thumb_transfer(mut a, 13, fr.regs[dst.to_u64()], 13, fr.regs[src.to_u64()], thumb_bytes(m, mut memo, f, dst)?)
+        .LoadPlace { dst, place } => {
+            let (base, off, ty) = thumb_location(mut a, m, mut memo, f, fr, place)?
+            if m.types[ty.to_u64()] is .Str { fail BodyGap { reason: "Thumb string place" } }
+            thumb_transfer(mut a, 13, fr.regs[dst.to_u64()], base, off, thumb_bytes(m, mut memo, f, dst)?)
+        }
+        .StorePlace { place, src } => {
+            let (base, off, _) = thumb_location(mut a, m, mut memo, f, fr, place)?
+            thumb_transfer(mut a, base, off, 13, fr.regs[src.to_u64()], thumb_bytes(m, mut memo, f, src)?)
+        }
+        .TakeSlot { dst, slot } => {
+            let (base, off, _) = thumb_location(mut a, m, mut memo, f, fr, BirPlace { root: slot, projections: [] })?
+            thumb_transfer(mut a, 13, fr.regs[dst.to_u64()], base, off, thumb_bytes(m, mut memo, f, dst)?)
+        }
+        .DropSlot { slot } => if !(f.slots[slot.to_u64()].ownership is .Ordinary) { fail BodyGap { reason: "Thumb slot requires drop glue" } }
+        .SwapPlaces { a: lhs, b: rhs } => {
+            let ty = thumb_place(mut a, m, mut memo, f, fr, lhs)?
+            a.mov(0, 4)
+            let _ = thumb_place(mut a, m, mut memo, f, fr, rhs)?
+            let n = thumb_layout(m, mut memo, ty)?.size.to_u32()
+            if n > 4096 { fail BodyGap { reason: "Thumb swap exceeds addressing range" } }
+            let i = 0u32
+            while i < n {
+                let w = thumb_chunk(n - i)
+                a.mem(true, 5, 0, i, w)
+                a.mem(true, 6, 4, i, w)
+                a.mem(false, 5, 4, i, w)
+                a.mem(false, 6, 0, i, w)
+                i += w
+            }
+        }
+        .LendPlace { dst, place } => {
+            let ty = thumb_place(mut a, m, mut memo, f, fr, place)?
+            let at = fr.regs[dst.to_u64()]
+            let is_pair = match m.types[f.reg_types[dst.to_u64()].to_u64()] {
+                .View { elem } | .Mut { elem } => view_is_pair(m, elem),
+                _ => false,
+            }
+            if is_pair {
+                thumb_sequence(mut a, m, ty)?
+                a.imm(7, 0)
+                a.mem(false, 7, 13, at + 4, 4)
+                a.mem(false, 6, 13, at + 8, 4)
+                a.mem(false, 7, 13, at + 12, 4)
+            }
+            a.mem(false, 4, 13, at, 4)
+        }
+        .CheckBounds { place, index } => {
+            let ty = thumb_place(mut a, m, mut memo, f, fr, place)?
+            thumb_sequence(mut a, m, ty)?
+            thumb_index(mut a, fr.regs[index.to_u64()], true)
+        }
+        .SliceLen { dst, place } => {
+            let ty = thumb_place(mut a, m, mut memo, f, fr, place)?
+            thumb_sequence(mut a, m, ty)?
+            a.mem(false, 6, 13, fr.regs[dst.to_u64()], 4)
+            a.imm(7, 0)
+            a.mem(false, 7, 13, fr.regs[dst.to_u64()] + 4, 4)
+        }
+        .MakeStruct { dst, fields, .. } | .MakeTuple { dst, elems: fields, .. } =>
+            thumb_fields(mut a, m, mut memo, f, fr, dst, .None, fields)?
+        .MakeArrayRepeat { dst, elem_ty, len, elem } => {
+            let n = thumb_layout(m, mut memo, elem_ty)?.size.to_u32()
+            if len > 0 && n > 0 {
+                a.addr(4, 13, fr.regs[dst.to_u64()])
+                a.imm(5, len)
+                let top = a.label()
+                a.bind(top)
+                thumb_transfer(mut a, 4, 0, 13, fr.regs[elem.to_u64()], n)
+                a.addr(4, 4, n)
+                a.h(0x3d01) // subs r5, #1
+                a.branch(1, top)
+            }
+        }
+        .ExtractField { dst, base_ty, base, field_idx } => {
+            let off = thumb_field(m, mut memo, base_ty, .None, field_idx)?
+            thumb_transfer(mut a, 13, fr.regs[dst.to_u64()], 13, fr.regs[base.to_u64()] + off, thumb_bytes(m, mut memo, f, dst)?)
+        }
+        .ExtractEnumField { dst, variant_idx, field_idx, src, .. } => {
+            let off = thumb_field(m, mut memo, f.reg_types[src.to_u64()], .Some(variant_idx), field_idx)?
+            thumb_transfer(mut a, 13, fr.regs[dst.to_u64()], 13, fr.regs[src.to_u64()] + off, thumb_bytes(m, mut memo, f, dst)?)
+        }
+        .MakeEnum { dst, enum_hash, variant_idx, fields } => {
+            let l = thumb_tag_layout(m, mut memo, enum_hash)?
+            thumb_fields(mut a, m, mut memo, f, fr, dst, .Some(variant_idx), fields)?
+            let bits = if l.encoding is .Niche { niche } {
+                if variant_idx == niche.dataful_variant { return true }
+                (encoded_unit(l, variant_idx) ?? fail BodyGap { reason: "Thumb invalid niche variant" }).to_u32()
+            } else { variant_idx }
+            a.imm(7, bits)
+            a.mem(false, 7, 13, fr.regs[dst.to_u64()] + niche_offset(l).to_u32(), l.tag_size.to_u32())
+        }
+        .ExtractEnumTag { dst, enum_hash, src } => {
+            let l = thumb_tag_layout(m, mut memo, enum_hash)?
+            if m.types[f.reg_types[src.to_u64()].to_u64()] is .View | .Mut { a.mem(true, 4, 13, fr.regs[src.to_u64()], 4) }
+            else { a.addr(4, 13, fr.regs[src.to_u64()]) }
+            a.mem(true, 5, 4, niche_offset(l).to_u32(), l.tag_size.to_u32())
+            if l.encoding is .Niche { niche } {
+                let row = memo_enum_row(memo, enum_hash) ?? fail BodyGap { reason: "Thumb enum missing" }
+                a.imm(7, niche.dataful_variant)
+                for i in 0..m.enums[row.to_u64()].variants.len() {
+                    if encoded_unit(l, i.to_u32()) is .Some(bits) {
+                        a.imm(6, bits.to_u32())
+                        a.h(0x42b5) // cmp r5, r6
+                        let skip = a.label()
+                        a.branch(1, skip)
+                        a.imm(7, i.to_u32())
+                        a.bind(skip)
+                    }
+                }
+                a.mov(5, 7)
+            }
+            a.mem(false, 5, 13, fr.regs[dst.to_u64()], 4)
+        }
+        _ => return false
+    }
+    true
+}

@@ -1,0 +1,57 @@
+/// Direct bare-metal builds consume the closed, target-specialized BIR. Only
+/// the final ELF link needs an external tool, selected by the bare-metal plan.
+namespace blood.drive;
+
+priv fn thumb_candidate(cmd: Command, triple: str) -> bool needs { std.os.Libc } {
+    let .Build { dev: true, symbols: false, strip_blame: false, emit_ir: false, kind: .Executable, state_type: .None, emit_header: .None, sanitizer: compiler.Sanitizer.None, opt, .. } = cmd else { return false }
+    if opt is .Some(level) && blood.drive_core.opt_level_is_optimized(level) { return false }
+    compiler.target_from_triple(triple) is .Some(.Thumbv7emNoneEabihf) && blood.drive_core.env_text("BLOOD_DEV_BACKEND").trim() == ""
+}
+
+priv fn thumb_build(prog: blood.query.ClosedBundle, spec: blood.emit.NativeLinkSpec, out: str, mut disk: blood.drive_core.Disk) needs { std.os.Libc } fails { HostRefusal } {
+    if spec.c_sources.len() != 0 { fail HostRefusal { text: "native Thumb does not compile C sources" } }
+    if prog.const_trap is .Trapped { fail HostRefusal { text: "native Thumb: constant evaluation trapped" } }
+    let .Main { entry_unit, .. } = prog.entry else { fail HostRefusal { text: "native Thumb requires a program entry" } }
+    // Include every closed unit, including handlers reached only via C or vector relocations.
+    let entry = prog.units[entry_unit].unit.id
+    let units: Vec<blood.link.LinkUnit> = [u.unit.clone() for u in prog.units]
+    let consts: Vec<blood.Baked> = [c.baked.clone() for c in prog.consts]
+    let rt: Vec<blood.link.RtBinding> = [blood.link.RtBinding { name: r.name.clone(), id: prog.units[r.unit_index].content } for r in prog.runtime]
+    try {
+        let linked = blood.link.link_bir_named(units, prog.sigs, consts, [], rt, prog.target, prog.entry_abi, .Some(entry), .AllowWithProof, .Refuse)?
+        let roots: Vec<u32> = []
+        let exports = Set.new<blood.Hash>()
+        for id in prog.native_roots {
+            let i = prog.unit_by_id.lookup(id) ?? fail compiler.BodyGap { reason: "missing C root" }
+            let _ = exports.insert(prog.units[i].unit.id)
+        }
+        for i in 0..linked.row_hashes.len() {
+            if exports.contains(linked.row_hashes[i]) { roots.push(i.to_u32()) }
+        }
+        let types = linked.wire.module.types
+        for i in 0..linked.wire.module.functions.len() {
+            if compiler.needs_target_prune(linked.wire.module.functions[i].function) {
+                compiler.prune_target_blocks(mut linked.wire.module.functions[i].function, types, .Thumbv7emNoneEabihf, prog.target)?
+            }
+        }
+        let bytes = compiler.thumb_object(linked.wire.module, roots)?
+        let dir = blood.drive_core.scratch_work_dir("blood-thumb")?
+        defer { std.os.remove_all(dir) ?? () }
+        let obj = "$dir/program.o"
+        blood.drive_core.disk_replace_fast(mut disk, obj, bytes)?
+        let plan = blood.drive_core.LinkPlan {
+            objects: [obj], out_path: out.clone(), purpose: .Dev, target: blood.drive_core.THUMBV7EM_NONE_EABIHF
+        }
+        let _ = blood.drive_core.link_objects_with(plan, spec.inputs, blood.drive_core.cc_program())?
+    } catch {
+        compiler.InvalidBir { rule } => fail HostRefusal { text: "native Thumb: invalid BIR rule ${compiler.rule_code(rule)}" }
+        std.Malformed { at } => fail HostRefusal { text: "native Thumb: malformed BIR at $at" }
+        compiler.BodyGap { reason } => fail HostRefusal { text: "native Thumb: $reason" }
+        blood.link.RtMissing { names, .. } => fail HostRefusal { text: "native Thumb: missing runtime: ${std.text.join(names, ", ")}" }
+        blood.Unsupported { rule, .. } => fail HostRefusal { text: "native Thumb: unsupported link rule $rule" }
+        blood.drive_core.IoFailed { path, code } => fail HostRefusal { text: blood.drive_core.io_code_text(path, code) }
+        std.os.Errno { code } => fail HostRefusal { text: blood.drive_core.io_code_text(out, code) }
+        blood.drive_core.LinkFault.Spawn { at, path } => fail HostRefusal { text: "$at: cannot start $path" }
+        blood.drive_core.LinkFault.Cc { at, exit, stderr } => fail HostRefusal { text: "$at: linker exited $exit: $stderr" }
+    }
+}
