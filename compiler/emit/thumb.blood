@@ -20,11 +20,12 @@ pub fn thumb_optimize(mut m: compiler.BirModule, roots: Vec<u32>) fails { compil
         let syms = compiler.symbol_fn_syms(sym, .Infallible)?
         let leaf = f.clone()
         if !compiler.budget_saves_deadline(m, mut memo, f) { leaf.budget = .None }
+        if compiler.checks_contract(f) && !thumb_lower_contract(mut vm, mut leaf) { continue }
         leaves.push(compiler.UnitLeaf { sym: compiler.unit_sym_text(syms.fn_sym), function: move leaf })
         callees.push(compiler.UnitCallee {
             def: row.def, syms, return_type: f.return_type, fails: .None,
             params: [compiler.BirFnParam { ty: p.ty, convention: p.convention } for p in f.params],
-            caller_site: compiler.checks_requires(f), cold: f.cold,
+            caller_site: false, cold: f.cold,
         })
     }
     let replacements: Vec<(u64, compiler.BirFunction)> = []
@@ -35,8 +36,35 @@ pub fn thumb_optimize(mut m: compiler.BirModule, roots: Vec<u32>) fails { compil
         // Omit byte-load merging. Thumb lacks LoadLe and may require aligned loads.
         let sroa = quick_opt_sroa_vm(m, mut vm, mut f)
         let jump = quick_opt_jump_to_match_vm(m, mut vm, mut f)
-        if inl.changed { let _ = qo_reprove_after_inline(mut vm, mut f) }
-        if inl.changed || sroa.changed || jump.changed { replacements.push((i, move f)) }
+        let folded = thumb_fold(mut vm, m, mut f)
+        if folded || inl.changed { let _ = qo_reprove_after_inline(mut vm, mut f) }
+        if folded || inl.changed || sroa.changed || jump.changed { replacements.push((i, move f)) }
     }
     for (i, f) in move replacements { m.functions[i].function = move f }
+}
+
+/// Thumb has no caller-site argument or blame reporting. All trap kinds emit
+/// UDF #0. Normalize the private leaf copy before witness validation, keeping
+/// the original guard, origin and trap edge. Never erase an ownership action.
+priv fn thumb_lower_contract(mut vm: blood.prove.VerifiedModule, mut f: compiler.BirFunction) -> bool {
+    let .Some(own) = f.counted.clone() else { return false }
+    if !compiler.counted_bounds_ok(own, f) { return false }
+    for bi in 0..f.blocks.len() {
+        if f.blocks[bi].term is .Trap { kind: .RequiresViolation | .EnsuresViolation, origin } {
+            f.blocks[bi].term = .Trap { kind: .AssertionFailed, origin }
+        }
+        let n = f.blocks[bi].insts.len()
+        for i in 0..n {
+            let j = n - i - 1
+            let inst = f.blocks[bi].insts[j]
+            if !(inst.op is .ContractBegin | .ContractEnd) { continue }
+            if inst.ownership is .Some || !cbr_io_empty(own.blocks[bi].insts[j]) { return false }
+            let _ = f.blocks[bi].insts.try_remove(j)
+            let _ = own.blocks[bi].insts.try_remove(j)
+        }
+    }
+    f.counted = .Some(move own)
+    f.always_inline = true
+    try { vm.check_unit(f)? } catch { blood.prove.BirFault { .. } => return false }
+    true
 }

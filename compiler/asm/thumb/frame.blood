@@ -10,6 +10,7 @@ pub struct ThumbFrame {
     pub size: u32 = 0
     pub sret: u32 = 0
     pub extents: Vec<u32> = []
+    pub narrow_indices: Vec<bool> = []
 }
 
 pub fn thumb_layout(m: BirModule, mut memo: AbiMemo, ty: u32) -> TypeLayout fails { BodyGap } {
@@ -18,6 +19,7 @@ pub fn thumb_layout(m: BirModule, mut memo: AbiMemo, ty: u32) -> TypeLayout fail
 
 priv fn thumb_homes(m: BirModule, mut memo: AbiMemo, f: BirFunction, indirect: Vec<bool>) -> NativeHomes fails { NativeGap, BodyGap } {
     let lives = spill_lives(m, mut memo, f, .None)?
+    let aliases = thumb_results(m, mut memo, f, mut lives)?
     let order: Vec<(u64, u64)> = []
     let out = NativeHomes {}
     let n = f.reg_types.len()
@@ -28,6 +30,7 @@ priv fn thumb_homes(m: BirModule, mut memo: AbiMemo, f: BirFunction, indirect: V
         if layout.align > 8 || layout.size > 4096 { fail BodyGap { reason: "unsupported Thumb stack layout for type $ty" } }
         let bytes = (layout.size + 3) & ~3u64
         let cell = NativeHome { size: std.num.max(4u64, bytes), align: std.num.max(4u64, layout.align) }
+        if i < n && aliases[i] is .Some { out.cells.push(cell); continue }
         if !lives[i].pin && lives[i].first is .Some(first) {
             order.push((first, i))
         } else {
@@ -38,11 +41,15 @@ priv fn thumb_homes(m: BirModule, mut memo: AbiMemo, f: BirFunction, indirect: V
         out.cells.push(cell)
     }
     color_homes(move order, lives, mut out)?
+    for i in 0..n {
+        if aliases[i] is .Some(slot) { out.cells[i].depth = out.cells[n + slot.to_u64()].depth }
+    }
     out
 }
 
 priv fn thumb_frame(m: BirModule, mut memo: AbiMemo, f: BirFunction) -> ThumbFrame fails { BodyGap } {
     let fr = ThumbFrame {}
+    fr.narrow_indices = thumb_narrow_indices(m, f)
     for s in f.slots { fr.indirect.push(thumb_indirect(m, mut memo, f, s)) }
     let homes = try { thumb_homes(m, mut memo, f, fr.indirect)? } catch {
         BodyGap { reason } => fail BodyGap { reason }

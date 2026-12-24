@@ -47,11 +47,11 @@ The driver closes the selected program, links BIR, prunes target branches and st
 
 Extending the hosted emitters would require changing their register and pointer assumptions. A wholly separate compiler would duplicate layout, liveness and linking. The Thumb lowerer instead shares 32-bit layouts, native live intervals and stack coloring, plus the existing signed complex-product analysis. Its own AAPCS32 and VFP argument assignment, frame and instruction encoders live under `compiler/asm/thumb/`. BIR values have stack homes. Scratch registers hold operands, including register pairs for wide integers. SP stays aligned to eight bytes at calls. Local branches shrink to a fixed point and remap relocations. MOVW and MOVT avoid literal pools.
 
-The driver runs the shared witness-validated BIR inliner, scalar replacement and jump simplification on reachable functions before Thumb instruction selection. Inlining uses a snapshot of the linked bodies. Only the inliner’s private copy can lose a heap-only budget, after the BIR allocation analysis proves no charges. Step and copy budget annotations still prevent inlining. The original definitions keep their annotations.
+The driver runs the shared witness-validated BIR inliner, scalar replacement and jump simplification on reachable functions before Thumb instruction selection. Inlining uses a snapshot of the linked bodies. Only the inliner’s private copy can lose a heap-only budget, after the BIR allocation analysis proves no charges. Step and copy budget annotations still prevent inlining. The original definitions keep their annotations. For small contract leaves the private copy retains guard branches and normalizes contract violations to the same Thumb UDF trap. Integer literal propagation follows single-definition registers and unaliased locals with one reachable store. The verifier checks the transformed body before replacement.
 
 The Thumb selector threads empty jumps, schedules fallthroughs and folds single-use comparisons into branches. It uses immediate forms for word constants, including checked additions with carry or overflow guards. Power-of-two array strides use a shifted add after bounds checks.
 
-The encoder records register effects alongside the bytes. Backward control-flow analysis tracks core registers and individual stack bytes, including back edges. Forwarding stops at joins and respects call clobbers. The allocator promotes frequently accessed private homes into unused low registers. It preserves address-taken ranges, outgoing arguments and memory accessed through pointers. A final pass compacts the frame in eight-byte units, saves only the required registers plus alignment padding and updates incoming argument offsets before branch relaxation.
+The encoder records register effects alongside the bytes. Backward control-flow analysis tracks core registers and individual stack bytes, including back edges. Forwarding stops at joins and respects call clobbers. The allocator assigns frequently accessed private words to low registers. It checks interference against other live words and fixed operands on every control-flow edge. Arithmetic and logical instructions can consume the original register while its value survives. A fresh whole local can receive an indirect result directly when the call has exclusive access to it. It preserves address-taken ranges, outgoing arguments and memory accessed through pointers. A final pass places private words in four-byte gaps around aligned escaped ranges, saves only the required registers plus alignment padding and updates incoming argument offsets before branch relaxation.
 
 The board supplies startup, vectors, stack symbols and interrupt policy. Enable CP10 and CP11 and execute DSB and ISB before executing any FP instruction. The compiler does not initialize the FPU automatically. Hardware arithmetic supports single precision. MMIO retains access width and order. Atomics through 32 bits use barriers and exclusive operations for read-modify-write. Checked arithmetic failures trap with UDF.
 
@@ -61,16 +61,16 @@ Linker independence remains a separate project.
 
 ## Measured results
 
-Blood 0.0.22 build `4fd250aa` on an Apple M1 Ultra with six Blood jobs, LLVM and LLD 21.1.8, QEMU 11.1.2. These are single wall-time samples in seconds. Flash includes the vector table. Initialized data and BSS were zero bytes for all four images.
+Blood 0.0.22 build `29f14dec` on an Apple M1 Ultra with six Blood jobs, LLVM and LLD 21.1.8, QEMU 11.1.2. These are single wall-time samples in seconds. Flash includes the vector table. Initialized data and BSS were zero bytes for all four images.
 
 | Build | Flash bytes | Observed stack bytes | Instructions per digit | First build | Repeat |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| LLVM `--opt s` | 816 | 88 | 203 | 2.51 | 0.32 |
-| LLVM `--opt 3` | 1,204 | 88 | 201 | 2.54 | 0.33 |
-| LLVM `--opt 2` | 1,200 | 88 | 199 | 2.55 | 0.33 |
-| Direct `--dev --no-fallback` | 2,772 | 376 | 1,003 | 2.58 | 0.45 |
+| LLVM `--opt s` | 816 | 88 | 203 | 2.48 | 0.33 |
+| LLVM `--opt 3` | 1,204 | 88 | 201 | 2.53 | 0.32 |
+| LLVM `--opt 2` | 1,200 | 88 | 199 | 2.54 | 0.32 |
+| Direct `--dev --no-fallback` | 2,292 | 240 | 835 | 2.55 | 0.44 |
 
-All four traces passed the checker. The strict image had initial SP `0x20020000` and entry `0x08000679`. Rebuilding with a fresh database, an empty executable search path, unavailable Clang and an explicit path to LLD produced identical bytes. Forcing the LLVM backend in strict mode produced a refusal.
+All four traces passed the checker. The strict image had initial SP `0x20020000` and entry `0x08000535`. Rebuilding with a fresh database, an empty executable search path, unavailable Clang and an explicit path to LLD produced identical bytes. Forcing the LLVM backend in strict mode produced a refusal.
 
 ## Optimization measurements
 
@@ -87,11 +87,16 @@ The original direct backend used 5,556 flash bytes, 784 observed stack bytes and
 | Copy coalescing and narrow register promotion | 2,916 | 376 | 1,066 |
 | Direct comparison operands | 2,840 | 376 | 1,046 |
 | High-register experiment, excluded | 2,864 | 352 | 1,038 |
+| Shifted immediates, scaled addressing and repeated elimination | 2,772 | 376 | 1,003 |
+| Low-register interference analysis | 2,692 | 312 | 967 |
+| Arithmetic operands, frame packing, index proofs and BIR folding | 2,644 | 288 | 910 |
+| Direct logical operands and register copy propagation | 2,604 | 288 | 876 |
+| Out-of-order result forwarding, immediate bounds and dead constants | 2,292 | 240 | 835 |
 
-The high-register variant replaced many spills with moves. Dynamic MOV counts rose from 155 to 290. Wider saves and memory operands cost 24 flash bytes for eight fewer instructions per digit. The selected build keeps low registers and adds shifted immediates, scaled addressing and repeated elimination of dead stack transfers.
+The high-register variant replaced many spills with moves. Dynamic MOV counts rose from 155 to 290. Wider saves and memory operands cost 24 flash bytes for eight fewer instructions per digit. The next build kept low registers and added shifted immediates, scaled addressing and repeated elimination of dead stack transfers.
 
-In the selected build, 167 MOV, 139 LDR and 89 STR instructions accounted for 395 of 1,003 entries even before counting narrow accesses. The interval included 19 calls, four saves and restores of PRIMASK and two WFI instructions. The two busiest functions accounted for 503 entries together. Neither the 2 KiB flash goal nor the 2× instruction goal was met.
+The allocator and operand changes reduced SP-relative memory accesses from 225 to 78 per digit. The 44-byte indirect result now goes straight into the caller’s local. The largest observed call chain still includes a 96-byte firmware frame and a 56-byte executor frame. These figures include saved registers.
 
-The allocator still brings most arithmetic inputs to fixed scratch registers. Assigning operand registers directly during instruction selection should reduce moves. A second opportunity is propagating constant arguments through small calls and eliminating proven bounds checks. Interrupt-visible values must stay observable. Check machine code size and traces together because the high-register and inlining experiments showed that these metrics can diverge.
+Plain MOV instructions increased from 167 to 172. The measured interval still includes 19 calls. The two busiest functions, next_ready and advance, account for 407 of 835 instructions. The remaining work includes carrying comparison flags directly into branches across BIR block boundaries and avoiding fixed scratch registers in shifts, scaled addressing and call setup. The 2 KiB flash and 2× instruction goals remain unmet.
 
 Once the freestanding subset and code quality reach parity, candidates for retirement include the Thumb LLVM IR helpers in `compiler/llvm/runtime/thumb.blood`, target-specific intrinsic emission and the LLVM emission half of the DSP optimization. Preserve the BIR matcher, target layout, hardware APIs, linker scripts and shared freestanding support. Keep both implementations until representative programs pass differential execution and hardware validation.

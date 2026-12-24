@@ -1,0 +1,64 @@
+namespace compiler
+
+/// Forward an indirect call result into a fresh local. Inlining can append
+/// predecessors after the continuation, so layout alone cannot prove freshness.
+priv fn thumb_results(m: BirModule, mut memo: AbiMemo, f: BirFunction, mut lives: Vec<SpillLife>) -> Vec<Option<u32>> fails { BodyGap } {
+    let n = f.reg_types.len()
+    let aliases = Vec.filled(n, Option<u32>.None)
+    let preds: Vec<Vec<u64>> = [[] for _ in f.blocks]
+    for i in 0..f.blocks.len() {
+        for succ in successors(f.blocks[i].term) { preds[succ.to_u64()].push(i) }
+    }
+    // Match spill_lives numbering, including two positions per terminator.
+    let start = 0u64
+    for i in 0..f.blocks.len() {
+        let b = f.blocks[i]
+        for j in 0..b.insts.len() {
+            let .Call { dst, .. } = b.insts[j].op else { continue }
+            if j + 1 >= b.insts.len() { continue }
+            let store = b.insts[j + 1]
+            let .StorePlace { place, src } = store.op else { continue }
+            if src != dst || !slot_whole_access_ok(f, false, place, src) { continue }
+            let r = src.to_u64()
+            let s = place.root.to_u64()
+            let slot = f.slots[s]
+            if !(slot.kind is .Temp | .Local) || slot.guarded || !(slot.ownership is .Ordinary) { continue }
+            if store.ownership is .Some(row) && !(row is .Fill) { continue }
+            let at = start + j + 1
+            if lives[r].pin || lives[r].first != .Some(at) || lives[r].last != at + 1 { continue }
+            if lives[n + s].first != .Some(at + 1) { continue }
+            if !thumb_site(m, mut memo, f, b.insts[j].op)?.result.sret { continue }
+            if !thumb_fresh(f, preds, i, place.root) { continue }
+            // Closed intervals keep every call input disjoint from this
+            // result, even when an argument dies at the call.
+            lives[n + s].first = .Some(at)
+            aliases[r] = .Some(place.root)
+        }
+        start += b.insts.len() + 2
+    }
+    aliases
+}
+
+/// Earlier layout positions were checked by spill_lives. Inspect every
+/// later predecessor for an earlier loan and reject re-entry into this block.
+priv fn thumb_fresh(f: BirFunction, preds: Vec<Vec<u64>>, block: u64, slot: u32) -> bool {
+    let visited = Vec.filled(preds.len(), false)
+    let pending = preds[block].clone()
+    let ids = LocalOperands { defs: [], reads: [], slots: [], writes: [], places: [] }
+    loop {
+        let i = pending.pop() ?? break
+        if i == block { return false }
+        if visited[i] { continue }
+        visited[i] = true
+        if i > block {
+            for inst in f.blocks[i].insts {
+                slot_clear_locals(mut ids)
+                BirIds.push_locals(inst.op, mut ids)
+                for s in ids.slots { if s == slot { return false } }
+                for s in ids.writes { if s == slot { return false } }
+            }
+        }
+        pending.append_copy(preds[i])
+    }
+    true
+}

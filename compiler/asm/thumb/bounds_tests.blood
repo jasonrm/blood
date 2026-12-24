@@ -1,0 +1,50 @@
+namespace compiler
+
+test "Thumb zero-extended indices still check the low word against the length" {
+    let m = xt_base()
+    m.types.push(.Scalar { scalar: .U32 })
+    let block = xt_res([
+        xt_const(0, .U32, 0xffffffff),
+        xt_inst(.Cast { dst: 1, src_ty: 3, dst_ty: 1, kind: .IntExtendUnsigned, src: 0 })
+    ], 1)
+    let f = xt_fn(0, .None, [], 1, [], [3, 1], [block])
+    let fr = ThumbFrame { regs: [8, 0], narrow_indices: thumb_narrow_indices(m, f) }
+    let a = ThumbAsm {}
+    thumb_index(mut a, fr, 1, true, .None)
+    thumb_expect(a, [0x9d00, 0x42b5, 0xd300, 0xde00])
+    f.blocks[0].insts.push(xt_const(1, .U64, 0x100000000))
+    assert !thumb_narrow_indices(m, f)[1]
+}
+
+test "Thumb signed extensions retain both index checks" {
+    let m = xt_base()
+    m.types.push(.Scalar { scalar: .I32 })
+    let block = xt_res([
+        xt_const(0, .I32, 0xffffffff),
+        xt_inst(.Cast { dst: 1, src_ty: 3, dst_ty: 1, kind: .IntExtendSigned, src: 0 })
+    ], 1)
+    let f = xt_fn(0, .None, [], 1, [], [3, 1], [block])
+    assert !thumb_narrow_indices(m, f)[1]
+}
+
+test "Thumb transfers omit identical cells but keep distinct offsets" {
+    let a = ThumbAsm {}
+    thumb_transfer(mut a, 13, 4, 13, 4, 4)
+    thumb_transfer(mut a, 13, 8, 13, 4, 4)
+    thumb_expect(a, [0x9f01, 0x9702])
+    thumb_transfer(mut a, 13, 4, 13, 4, 4097)
+    assert a.error != ""
+}
+
+test "Thumb array bounds use immediate compares only through 255" {
+    let m = xt_base()
+    let fr = ThumbFrame { regs: [0], narrow_indices: [true] }
+    for n in [0u32, 1u32, 255u32, 256u32] {
+        let ty = m.types.len().to_u32()
+        m.types.push(.Array { elem: 1, len: n })
+        let a = ThumbAsm {}
+        thumb_checked_index(mut a, m, fr, ty, 0, true)?
+        if n < 256 { thumb_expect(a, [0x9d00, (0x2d00 | n).to_u16(), 0xd300, 0xde00]) }
+        else { thumb_expect(a, [0xf240, 0x1600, 0x9d00, 0x42b5, 0xd300, 0xde00]) }
+    }
+}

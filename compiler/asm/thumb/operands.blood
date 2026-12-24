@@ -1,0 +1,47 @@
+namespace compiler
+
+/// The low four bits of a value ID identify its defining register. A copy
+/// can use that register directly until another definition replaces it.
+priv fn thumb_origin(regs: Vec<ThumbValue>, r: u32) -> u32 {
+    let id = regs[r.to_u64()].id
+    let src = id & 15
+    if src < 8 && regs[src].id == id { src.to_u32() } else { r }
+}
+
+priv fn thumb_operands(mut e: ThumbEffect, regs: Vec<ThumbValue>) {
+    if e.kind is .Alu {
+        let h = e.off
+        let lhs = thumb_origin(regs, (h >> 3) & 7)
+        h = (h & ~56u32) | (lhs << 3)
+        e.reads = 1u32 << lhs
+        if h >= 0x1800 && h < 0x1c00 {
+            let rhs = thumb_origin(regs, (h >> 6) & 7)
+            h = (h & ~448u32) | (rhs << 6)
+            e.reads |= 1u32 << rhs
+        }
+        e.off = h
+    } else if e.kind is .Logic {
+        e.rn = thumb_origin(regs, e.rn)
+        e.off = thumb_origin(regs, e.off)
+        e.reads = (1u32 << e.rn) | (1u32 << e.off)
+    } else if e.kind is .Compare {
+        e.rn = thumb_origin(regs, e.rn)
+        e.reads = 1u32 << e.rn
+        if e.width == 0 {
+            e.rt = thumb_origin(regs, e.rt)
+            e.reads |= 1u32 << e.rt
+        }
+    }
+}
+
+/// AND, EOR and ORR commute. BIC cannot exchange operands. Both forms
+/// update NZ and preserve carry for an unshifted register.
+priv fn thumb_logic(mut a: ThumbAsm, e: ThumbEffect) {
+    if e.rt == e.rn || (e.width != 14 && e.rt == e.off) {
+        let other = if e.rt == e.rn { e.off } else { e.rn }
+        a.h(0x4000 | (e.width << 6) | (other << 3) | e.rt)
+    } else {
+        let op: u32 = match e.width { 0 => 0xea10, 1 => 0xea90, 12 => 0xea50, _ => 0xea30 }
+        a.w(op | e.rn, (e.rt << 8) | e.off)
+    }
+}

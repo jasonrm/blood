@@ -1,0 +1,144 @@
+namespace blood.emit;
+
+/// A non-escaping local with one reachable store has the same literal at
+/// every initialized read. Reject projections, borrows, calls and aliases.
+priv fn thumb_stores(f: compiler.BirFunction, live: Vec<bool>, mut loc: compiler.LocalOperands) -> Vec<Option<u32>> {
+    let blocked = [!(s.kind is .Temp | .Local) || s.guarded || !(s.ownership is .Ordinary) for s in f.slots]
+    let stores = Vec.filled(f.slots.len(), Option<u32>.None)
+    for b in f.blocks {
+        if !live[b.id.to_u64()] { continue }
+        for inst in b.insts {
+            match inst.op {
+                .LoadPlace { place, .. } if place.projections.len() == 0 => continue
+                .TakeSlot => continue
+                .StorePlace { place, src } if place.projections.len() == 0 => {
+                    let i = place.root.to_u64()
+                    if stores[i] is .Some { blocked[i] = true }
+                    stores[i] = .Some(src)
+                }
+                _ => {
+                    cbr_clear_locals(mut loc)
+                    compiler.BirIds.push_locals(inst.op, mut loc)
+                    for slot in loc.slots { blocked[slot.to_u64()] = true }
+                    for slot in loc.writes { blocked[slot.to_u64()] = true }
+                }
+            }
+        }
+    }
+    for i in 0..blocked.len() { if blocked[i] { stores[i] = .None } }
+    stores
+}
+
+priv fn thumb_eval_literal(
+    m: compiler.BirModule,
+    op: compiler.BirOp,
+    ty: u32,
+    regs: Vec<Option<compiler.BirLiteral>>,
+    stores: Vec<Option<u32>>,
+) -> Option<compiler.BirLiteral> {
+    let value = match op {
+        .Const { value, .. } => return .Some(value)
+        .LoadConstDef { def_hash, .. } => return compiler.baked_const_literal(m, def_hash, ty)
+        .LoadPlace { place, .. } if place.projections.len() == 0 => {
+            let src = stores[place.root.to_u64()] ?? return .None
+            return regs[src.to_u64()]
+        }
+        .TakeSlot { slot, .. } => {
+            let src = stores[slot.to_u64()] ?? return .None
+            return regs[src.to_u64()]
+        }
+        .Binary { operand_ty, op: bin, lhs, rhs, .. } => {
+            let t = m.types[operand_ty.to_u64()]
+            if t is .Scalar { scalar } && compiler.is_float(scalar) { return .None }
+            let a = regs[lhs.to_u64()] ?? return .None
+            let b = regs[rhs.to_u64()] ?? return .None
+            blood.eval.scalar_fold_binary(t, bin, blood.eval.scalar_literal(a), blood.eval.scalar_literal(b))
+        }
+        .Cast { src_ty, dst_ty, kind, src, .. } => {
+            let .Scalar { scalar: a } = m.types[src_ty.to_u64()] else { return .None }
+            let .Scalar { scalar: b } = m.types[dst_ty.to_u64()] else { return .None }
+            if compiler.is_float(a) || compiler.is_float(b) { return .None }
+            let v = regs[src.to_u64()] ?? return .None
+            blood.eval.scalar_fold_cast(a, b, kind, blood.eval.scalar_literal(v))
+        }
+        _ => return .None
+    }
+    match value {
+        .Some(.Bool { b }) => .Some(.Bool { value: b })
+        .Some(.Bits { bits }) => {
+            let .Scalar { scalar } = m.types[ty.to_u64()] else { return .None }
+            .Some(.Scalar { scalar, bits })
+        }
+        _ => .None
+    }
+}
+
+/// Short-circuit guards can assign one temporary on several paths. Recompute
+/// store uniqueness after pruning a proven edge. Limit work on deep CFGs.
+priv fn thumb_fold(mut vm: blood.prove.VerifiedModule, m: compiler.BirModule, mut f: compiler.BirFunction) -> bool {
+    let .Some(own) = f.counted else { return false }
+    if !compiler.counted_bounds_ok(own, f) { return false }
+    let cand = f.clone()
+    let loc = compiler.LocalOperands { defs: [], reads: [], slots: [], writes: [], places: [] }
+    let stats = cbr_collect_reg_stats(f, mut loc)
+    let regs = Vec.filled(f.reg_types.len(), Option<compiler.BirLiteral>.None)
+    let changed = false
+    for _ in 0..8u64 {
+        let live = cbr_reachable_blocks(cand)
+        let stores = thumb_stores(cand, live, mut loc)
+        let progress = false
+        for bi in 0..cand.blocks.len() {
+            if !live[bi] { continue }
+            for ii in 0..cand.blocks[bi].insts.len() {
+                let inst = cand.blocks[bi].insts[ii]
+                let (.Some(dst), .None) = compiler.op_defs(inst.op) else { continue }
+                let r = dst.to_u64()
+                if stats.def_count[r] != 1 || regs[r] is .Some { continue }
+                let value = thumb_eval_literal(m, inst.op, f.reg_types[r], regs, stores) ?? continue
+                regs[r] = .Some(value)
+                progress = true
+                if (inst.op is .Binary | .Cast | .LoadConstDef && inst.ownership is .None)
+                    || (inst.op is .LoadPlace && inst.ownership is .Some(.Copy { access: .Root, .. })
+                        && cbr_io_empty(own.blocks[bi].insts[ii]))
+                {
+                    cand.blocks[bi].insts[ii].ownership = .None
+                    cand.blocks[bi].insts[ii].op = .Const { dst, value }
+                    changed = true
+                }
+            }
+            if cand.blocks[bi].term is .Branch { cond, then_bb, else_bb, .. }
+                && regs[cond.to_u64()] is .Some(.Bool { value })
+            {
+                cand.blocks[bi].term = .Jump { target: if value { then_bb } else { else_bb } }
+                progress = true
+                changed = true
+            }
+        }
+        if !progress { break }
+    }
+    if !changed { return false }
+    thumb_remove_literals(mut cand, mut loc)
+    try { vm.check_unit(cand)? } catch { blood.prove.BirFault { .. } => return false }
+    f = move cand
+    true
+}
+
+/// A folded computation can orphan its literal operands. Preserve counted
+/// ownership rows and definitions referenced by the ownership plan.
+priv fn thumb_remove_literals(mut f: compiler.BirFunction, mut loc: compiler.LocalOperands) {
+    let .Some(own) = f.counted.clone() else { return }
+    let stats = cbr_collect_reg_stats(f, mut loc)
+    for bi in 0..f.blocks.len() {
+        let n = f.blocks[bi].insts.len()
+        for i in 0..n {
+            let j = n - i - 1
+            let inst = f.blocks[bi].insts[j]
+            let .Const { dst, .. } = inst.op else { continue }
+            if stats.use_count[dst.to_u64()] != 0 || stats.own_reg_used[dst.to_u64()] { continue }
+            if inst.ownership is .Some || !cbr_io_empty(own.blocks[bi].insts[j]) { continue }
+            let _ = f.blocks[bi].insts.try_remove(j)
+            let _ = own.blocks[bi].insts.try_remove(j)
+        }
+    }
+    f.counted = .Some(move own)
+}

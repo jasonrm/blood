@@ -11,6 +11,7 @@ priv fn thumb_chunk(left: u32) -> u32 {
 
 priv fn thumb_transfer(mut a: ThumbAsm, dst: u32, to: u32, src: u32, from: u32, size: u32) {
     if size > 4096 { a.error = "Thumb copy exceeds addressing range"; return }
+    if dst == src && to == from { return }
     let i = 0u32
     while i < size {
         let w = thumb_chunk(size - i)
@@ -55,9 +56,11 @@ priv fn thumb_sequence(mut a: ThumbAsm, m: BirModule, ty: u32) fails { BodyGap }
     }
 }
 
-/// r5 = index. Compare both words before narrowing the index to a pointer.
-priv fn thumb_index(mut a: ThumbAsm, at: u32, check: bool) {
-    if check {
+/// r5 = index. Only the high-word check follows from a zero extension.
+priv fn thumb_index(mut a: ThumbAsm, fr: ThumbFrame, index: u32, check: bool, length: Option<u32>) {
+    let i = index.to_u64()
+    let at = fr.regs[i]
+    if check && !(i < fr.narrow_indices.len() && fr.narrow_indices[i]) {
         a.mem(true, 5, 13, at + 4, 4)
         a.h(0x2d00) // cmp r5, #0
         a.h(0xd000) // beq past udf
@@ -65,7 +68,8 @@ priv fn thumb_index(mut a: ThumbAsm, at: u32, check: bool) {
     }
     a.mem(true, 5, 13, at, 4)
     if check {
-        a.h(0x42b5) // cmp r5, r6
+        if length is .Some(n) { a.h(0x2d00 | n) }
+        else { a.h(0x42b5) } // cmp r5, r6
         a.h(0xd300) // blo past udf
         a.h(0xde00)
     }
@@ -108,8 +112,7 @@ pub fn thumb_place(mut a: ThumbAsm, m: BirModule, mut memo: AbiMemo, f: BirFunct
             .UnionField => ()
             .Deref { elem_ty, .. } => if !view_is_pair(m, elem_ty) { a.mem(true, 4, 4, 0, 4) }
             .Index { index, elem_ty, bounds } => {
-                thumb_sequence(mut a, m, ty)?
-                thumb_index(mut a, fr.regs[index.to_u64()], !(bounds is .Proved))
+                thumb_checked_index(mut a, m, fr, ty, index, !(bounds is .Proved))?
                 let stride = thumb_layout(m, mut memo, elem_ty)?.size.to_u32()
                 thumb_scale(mut a, stride)
             }
@@ -204,8 +207,7 @@ pub fn thumb_memory(mut a: ThumbAsm, m: BirModule, mut memo: AbiMemo, f: BirFunc
         }
         .CheckBounds { place, index } => {
             let ty = thumb_place(mut a, m, mut memo, f, fr, place)?
-            thumb_sequence(mut a, m, ty)?
-            thumb_index(mut a, fr.regs[index.to_u64()], true)
+            thumb_checked_index(mut a, m, fr, ty, index, true)?
         }
         .SliceLen { dst, place } => {
             let ty = thumb_place(mut a, m, mut memo, f, fr, place)?
@@ -272,4 +274,15 @@ pub fn thumb_memory(mut a: ThumbAsm, m: BirModule, mut memo: AbiMemo, f: BirFunc
         _ => return false
     }
     true
+}
+
+/// A short array length fits CMP directly. Leave r6 free for live values
+/// across the check. Views and slices still require sequence resolution.
+priv fn thumb_checked_index(mut a: ThumbAsm, m: BirModule, fr: ThumbFrame, ty: u32, index: u32, check: bool) fails { BodyGap } {
+    if m.types[ty.to_u64()] is .Array { len, .. } && len < 256 {
+        thumb_index(mut a, fr, index, check, .Some(len))
+    } else {
+        thumb_sequence(mut a, m, ty)?
+        thumb_index(mut a, fr, index, check, .None)
+    }
 }

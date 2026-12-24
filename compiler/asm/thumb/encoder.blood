@@ -68,7 +68,7 @@ pub fn ThumbAsm.imm(mut a: ThumbAsm, rd: u32, bits: u32) {
         a.wide(0xf04f | ((v >> 1) & 0x400), ((v & 0x700) << 4) | (rd << 8) | (v & 255), e)
         return
     }
-    if bits > 65535 { e.kind = .Other }
+    if bits > 65535 { e.kind = .Half }
     thumb_half(mut a, 0xF240, rd, bits & 65535, e)
     if bits > 65535 {
         e.reads = e.writes
@@ -278,7 +278,7 @@ priv fn thumb_marker(mut a: ThumbAsm, kind: ThumbEffectKind) {
 /// Treat ITE and the two complementary assignments as one definition.
 /// Neither predicate can escape the sequence and r0 always holds a byte.
 priv fn thumb_truth(mut a: ThumbAsm, cond: u32) {
-    thumb_note(mut a, 6, 0, ThumbEffect { writes: 1, width: 1 })
+    thumb_note(mut a, 6, 0, ThumbEffect { kind: .Flags, writes: 1, width: 1 })
     a.raw_half(0xbf00 | (cond << 4) | (if (cond & 1) == 0 { 12 } else { 4 }))
     a.raw_half(0x2001)
     a.raw_half(0x2000)

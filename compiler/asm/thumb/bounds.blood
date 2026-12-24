@@ -1,0 +1,26 @@
+namespace compiler
+
+/// A zero extension from one word makes the high-word index check
+/// redundant. BIR registers can have several definitions at a join.
+priv fn thumb_narrow_indices(m: BirModule, f: BirFunction) -> Vec<bool> {
+    let defs = Vec.filled(f.reg_types.len(), 0u8)
+    let narrow = Vec.filled(f.reg_types.len(), false)
+    for block in f.blocks {
+        for inst in block.insts {
+            let (first, second) = op_defs(inst.op)
+            if first is .Some(r) { native_bump_sat(mut defs, r) }
+            if second is .Some(r) { native_bump_sat(mut defs, r) }
+            if inst.ownership is .Some { continue }
+            if inst.op is .Cast { dst, src_ty, dst_ty, kind: .IntExtendUnsigned, .. } {
+                if m.types[src_ty.to_u64()] is .Scalar { scalar: .U8 | .U16 | .U32 }
+                    && m.types[dst_ty.to_u64()] is .Scalar { scalar: .U64 } {
+                    narrow[dst.to_u64()] = true
+                }
+            }
+        }
+    }
+    for i in 0..defs.len() {
+        if defs[i] != 1 { narrow[i] = false }
+    }
+    narrow
+}

@@ -1,0 +1,40 @@
+namespace compiler
+
+priv fn thumb_return_plan(move insts: Vec<BirInst>, move term: BirTerminator) -> Vec<Option<u32>> fails { BodyGap, NativeGap } {
+    let m = xt_base()
+    let _ = xt_record(mut m, [1, 1, 1], .Default)
+    let callee = xt_fn(1, .None, [], 3, [], [3], [xt_res([], 0)])
+    m.functions.push(BirFunctionEntry { def: 1, function: callee })
+    let f = xt_fn(0, .None, [], 3, [xt_slot(0, "out", 3, .Local)], [3, 3, 3], [xt_block(0, move insts, move term)])
+    let memo = abi_memo_at(m, .B32)
+    let lives = spill_lives(m, mut memo, f, .None)?
+    let aliases = thumb_results(m, mut memo, f, mut lives)?
+    if aliases[0] is .Some { assert lives[3].first == lives[0].first }
+    aliases
+}
+
+test "Thumb forwards a sole aggregate result into a fresh whole local" {
+    let call = xt_inst(.Call { dst: 0, callee: 1, args: [] })
+    let plan = thumb_return_plan([call, xt_store(0, 0), xt_load(1, 0)], .Return { value: 1, origin: .None })?
+    assert plan[0] == .Some(0)
+}
+
+test "Thumb keeps independent result homes for prior access, repeated use and loops" {
+    let call = xt_inst(.Call { dst: 0, callee: 1, args: [] })
+    let prior = thumb_return_plan([xt_load(2, 0), call.clone(), xt_store(0, 0)], .Return { value: 2, origin: .None })?
+    let again = thumb_return_plan([call.clone(), xt_store(0, 0)], .Return { value: 0, origin: .None })?
+    let cycle = thumb_return_plan([call, xt_store(0, 0)], .Jump { target: 0 })?
+    assert prior[0] is .None && again[0] is .None && cycle[0] is .None
+}
+
+test "Thumb fresh result proof follows out-of-order predecessors and rejects re-entry" {
+    let f = xt_fn(0, .None, [], 1, [xt_slot(0, "out", 1, .Local)], [1], [
+        xt_block(0, [], .Jump { target: 2 }),
+        xt_block(1, [], .Return { value: 0, origin: .None }),
+        xt_block(2, [], .Jump { target: 1 })
+    ])
+    assert thumb_fresh(f, [[], [2], [0]], 1, 0)
+    assert !thumb_fresh(f, [[], [2], [0, 1]], 1, 0)
+    f.blocks[2].insts.push(xt_load(0, 0))
+    assert !thumb_fresh(f, [[], [2], [0]], 1, 0)
+}

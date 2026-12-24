@@ -1,5 +1,5 @@
 /// Build the final save mask and compact the frame after register allocation.
-/// Work in eight-byte units so the alignment of every live subobject survives.
+/// Pack private words around escaped ranges, preserving their original alignment.
 /// Escaped ranges are pinned in full, including padding and interior bytes.
 namespace compiler
 
@@ -12,32 +12,43 @@ priv struct ThumbLayout {
 
 priv fn thumb_compact(ops: Vec<ThumbEffect>, fr: ThumbFrame, pinned: Vec<bool>) -> ThumbLayout {
     let layout = ThumbLayout {}
-    let used = Vec.filled((fr.size / 8).to_u64(), false)
-    for i in 0..pinned.len() {
-        if pinned[i] { used[i / 2] = true }
-    }
+    let used = Vec.filled(pinned.len(), false)
     for e in ops {
         if e.size == 0 { continue }
         layout.saved |= e.writes & 0xf0
         if e.kind is .Call { layout.saved |= 0x100 }
         if e.rn == 13 && e.off < fr.size && e.kind is .Load | .Store | .Address {
-            used[(e.off / 8).to_u64()] = true
+            used[(e.off / 4).to_u64()] = true
         }
     }
-    for keep in used {
-        layout.offsets.push(layout.locals)
-        if keep { layout.locals += 8 }
+    layout.offsets = Vec.filled(pinned.len(), 0u32)
+    // Keep pinned pairs in order. Unescaped halves become available
+    // for other private words, even across different BIR stack colors.
+    let holes: Vec<u32> = []
+    for pair in 0..(pinned.len() / 2) {
+        let lo = pair * 2
+        if !pinned[lo] && !pinned[lo + 1] { continue }
+        for w in lo..(lo + 2) {
+            if pinned[w] { layout.offsets[w] = layout.locals }
+            else { holes.push(layout.locals) }
+            layout.locals += 4
+        }
+    }
+    let hole = 0u64
+    for w in 0..used.len() {
+        if pinned[w] || !used[w] { continue }
+        if hole < holes.len() { layout.offsets[w] = holes[hole]; hole += 1 }
+        else { layout.offsets[w] = layout.locals; layout.locals += 4 }
     }
     if layout.saved != 0 {
-        // A saved link register lets POP return directly. If the save count
-        // is odd, use a spare callee-saved register instead of two SP adds.
         layout.saved |= 0x100
-        if layout.saved.popcount() % 2 != 0 {
+        if (layout.locals + layout.saved.popcount() * 4) % 8 != 0 {
             let spare = 0xf0 & ~layout.saved
             if spare != 0 { layout.saved |= 1u32 << spare.trailing_zeros() }
             else { layout.locals += 4 }
         }
     }
+    if layout.saved == 0 { layout.locals = (layout.locals + 7) & ~7u32 }
     layout.incoming = layout.locals + layout.saved.popcount() * 4
     layout
 }
@@ -46,5 +57,5 @@ priv fn thumb_offset(layout: ThumbLayout, fr: ThumbFrame, e: ThumbEffect) -> u32
     if e.rn != 13 { return e.off }
     if e.off >= fr.size + 24 { return layout.incoming + (e.off - fr.size - 24) }
     if e.off >= fr.size { return e.off }
-    layout.offsets[(e.off / 8).to_u64()] + e.off % 8
+    layout.offsets[(e.off / 4).to_u64()] + e.off % 4
 }

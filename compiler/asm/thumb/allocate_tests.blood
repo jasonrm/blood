@@ -59,7 +59,7 @@ test "Thumb frame compaction retains incoming arguments and alignment" {
         assert layout.incoming % 8 == 0
         assert layout.incoming == layout.locals + layout.saved.popcount() * 4
         assert layout.saved & (mask << 4) == mask << 4
-        assert thumb_offset(layout, fr, ops[2]) == 4
+        assert thumb_offset(layout, fr, ops[2]) == 0
         assert thumb_offset(layout, fr, ThumbEffect { rn: 13, off: 92 }) == layout.incoming + 4
     }
 }
@@ -147,7 +147,7 @@ test "Thumb promotes narrow homes only when every store covers the load" {
             let a = ThumbAsm {}
             a.mem(false, 0, 13, 0, store)
             a.mem(true, 1, 13, 0, load)
-            thumb_promote(mut a.effects, [false])
+            thumb_promote(mut a.effects, [false], Vec.filled(a.code.len() / 2, 0u64), [], 0)
             if load > store {
                 assert a.effects[0].kind is .Store && a.effects[1].kind is .Load
             } else {
@@ -169,7 +169,10 @@ test "Thumb CMP consumes aliases directly and kills earlier MOVS flags" {
         let heads = Vec.filled(a.code.len() / 2, 0u64)
         thumb_dead_regs(mut a.effects, heads, [], 0)
         assert a.effects[0].size == 0
-        assert a.effects[2].size == 2
+        if src == 2 {
+            assert a.effects[1].rt == 0 && a.effects[1].off == 30 && a.effects[1].size == 2
+            assert a.effects[2].size == 0
+        } else { assert a.effects[2].size == 2 }
         assert a.effects[3].rn == 0
         let b = ThumbAsm {}
         b.mov(1, src)
@@ -179,4 +182,79 @@ test "Thumb CMP consumes aliases directly and kills earlier MOVS flags" {
         thumb_trim(mut b, ThumbFrame {})
         thumb_expect(b, [(0x4280 | src << 3).to_u16(), 0x2101, 0x4770])
     }
+}
+
+test "Thumb reuses low registers between disjoint homes and excludes loop clobbers" {
+    let a = ThumbAsm {}
+    for i in 0u32..70u32 {
+        a.imm(2, i)
+        a.mem(false, 0, 13, i * 4, 4)
+        a.mem(true, 1, 13, i * 4, 4)
+    }
+    thumb_promote(mut a.effects, Vec.filled(70, false), Vec.filled(a.code.len() / 2, 0u64), [], 0)
+    for i in 0..70 {
+        assert a.effects[i * 3 + 1].rt == 2 && a.effects[i * 3 + 2].rn == 2
+    }
+    let b = ThumbAsm {}
+    b.mem(false, 0, 13, 0, 4)
+    b.mem(false, 1, 13, 4, 4)
+    let top = b.label()
+    b.bind(top)
+    b.mem(true, 0, 13, 0, 4)
+    b.mem(true, 1, 13, 4, 4)
+    b.call("clobber")
+    b.branch(1, top)
+    let heads = Vec.filled(b.code.len() / 2, 1u64)
+    heads[2] = 0
+    thumb_promote(mut b.effects, [false, false], heads, [4], 1)
+    assert b.effects[0].rt >= 4 && b.effects[1].rt >= 4
+    assert b.effects[0].rt != b.effects[1].rt
+    assert b.effects[2].rn == b.effects[0].rt && b.effects[3].rn == b.effects[1].rt
+}
+
+test "Thumb ALU copy folding keeps immediate bits and independent operand fields" {
+    for op in [0x0000u32, 0x0800u32, 0x1000u32, 0x1800u32, 0x1a00u32, 0x1c00u32, 0x1e00u32] {
+        for r in 1u32..8u32 {
+            for field in 0u32..8u32 {
+                let a = ThumbAsm {}
+                a.mov(0, r)
+                a.h(op | (field << 6))
+                a.mov(3, 0)
+                let heads = Vec.filled(3, 0u64)
+                thumb_coalesce(mut a.effects, heads, 0, 2, 0)
+                thumb_coalesce(mut a.effects, heads, 0, 1, 0)
+                let second = if field == 0 && op >= 0x1800 && op < 0x1c00 { r } else { field }
+                assert a.effects[0].size == 0 && a.effects[2].size == 0
+                assert a.effects[1].off == (op | (second << 6) | (r << 3) | 3)
+                assert a.effects[1].reads == thumb_narrow_effect(a.effects[1].off).reads
+                assert a.effects[1].writes == 8
+            }
+        }
+    }
+}
+
+test "Thumb compacts private words into holes without splitting escaped objects" {
+    let fr = ThumbFrame { size: 32 }
+    let ops: Vec<ThumbEffect> = [
+        ThumbEffect { kind: .Store, rn: 13, off: 0, width: 4 },
+        ThumbEffect { kind: .Load, rn: 13, off: 29, width: 1 }
+    ]
+    let layout = thumb_compact(ops, fr, [false, false, false, true, true, false, false, false])
+    assert layout.locals == 16
+    assert layout.offsets[3] == 4 && layout.offsets[4] == 8
+    assert thumb_offset(layout, fr, ops[0]) == 0
+    assert thumb_offset(layout, fr, ops[1]) == 13
+}
+
+test "Thumb unused immediate halves die while MOVS feeding a guard survives" {
+    let a = ThumbAsm {}
+    a.imm(0, 0x40023830)
+    a.imm(0, 0x40023830)
+    a.imm(7, 1)
+    thumb_require(mut a, 1)
+    thumb_marker(mut a, .Leave)
+    thumb_dead_regs(mut a.effects, Vec.filled(a.code.len() / 2, 0u64), [], 0)
+    assert a.effects[0].size == 0 && a.effects[1].size == 0
+    assert a.effects[2].size == 4 && a.effects[3].size == 4
+    assert a.effects[4].size == 2
 }

@@ -1,0 +1,95 @@
+namespace compiler
+
+/// Track fixed operands and stack homes on the same CFG. A fixed definition
+/// interferes with live homes, and a home definition with every live value.
+/// Edges are recorded at the defining end and queried in both directions.
+priv fn thumb_assign(ops: Vec<ThumbEffect>, pinned: Vec<bool>, heads: Vec<u64>, targets: Vec<u64>, count: u64, weight: Vec<u64>) -> Vec<u32> {
+    let n = weight.len()
+    let chunks = (n + 63) / 64
+    let edges = Vec.filled(n * chunks, 0u64)
+    let forbidden = Vec.filled(n, 0u32)
+    let incoming = Vec.filled(count * chunks, 0u64)
+    let fixed = Vec.filled(count, 0u32)
+    let done = false
+    loop {
+        let live = Vec.filled(chunks, 0u64)
+        let regs = 0u32
+        let changed = false
+        let i = ops.len()
+        while i > 0 {
+            i -= 1
+            let e = ops[i]
+            if e.kind is .Branch {
+                let dest = heads[targets[e.off.to_u64()] / 2]
+                regs = if e.rt == 14 { fixed[dest] } else { regs | fixed[dest] }
+                for j in 0..chunks {
+                    let bits = incoming[dest * chunks + j]
+                    live[j] = if e.rt == 14 { bits } else { live[j] | bits }
+                }
+            } else if e.size != 0 {
+                if e.kind is .Leave {
+                    regs = 0
+                    for j in 0..chunks { live[j] = 0 }
+                }
+                let writes = if e.kind is .Opaque { 65535u32 } else { e.writes }
+                if done && writes != 0 {
+                    for j in 0..chunks {
+                        let bits = live[j]
+                        while bits != 0 {
+                            forbidden[j * 64 + bits.trailing_zeros()] |= writes
+                            bits &= bits - 1
+                        }
+                    }
+                }
+                if thumb_private(e, pinned) {
+                    let w = (e.off / 4).to_u64()
+                    let bit = 1u64 << (w % 64)
+                    if weight[w] != 0 {
+                        if e.kind is .Load { live[w / 64] |= bit }
+                        else {
+                            live[w / 64] &= ~bit
+                            if done {
+                                forbidden[w] |= regs
+                                for j in 0..chunks { edges[w * chunks + j] |= live[j] }
+                            }
+                        }
+                    }
+                }
+                regs = if e.kind is .Opaque { 65535 } else { (regs & ~writes) | e.reads }
+            }
+            let head = heads[e.at / 2]
+            if head < count && !done {
+                if fixed[head] != regs { fixed[head] = regs; changed = true }
+                for j in 0..chunks {
+                    let k = head * chunks + j
+                    if incoming[k] != live[j] { incoming[k] = live[j]; changed = true }
+                }
+            }
+        }
+        if done { break }
+        done = !changed
+    }
+    let assigned = Vec.filled(n, 16u32)
+    let scores = weight.clone()
+    loop {
+        let best = 0u64
+        let score = 0u64
+        for i in 0..n {
+            if scores[i] > score { best = i; score = scores[i] }
+        }
+        if score == 0 { break }
+        scores[best] = 0
+        let available = 255u32 & ~forbidden[best]
+        if available == 0 { continue }
+        let preferred = available & 12
+        if preferred == 0 { preferred = available }
+        assigned[best] = preferred.trailing_zeros()
+        for i in 0..n {
+            if (edges[i * chunks + best / 64] & (1u64 << (best % 64))) != 0
+                || (edges[best * chunks + i / 64] & (1u64 << (i % 64))) != 0 {
+                forbidden[i] |= 1u32 << assigned[best]
+            }
+        }
+    }
+    assigned
+}

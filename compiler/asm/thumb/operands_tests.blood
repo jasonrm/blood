@@ -1,0 +1,20 @@
+namespace compiler
+
+test "Thumb logic folds copies into flag-setting register forms until clobbered" {
+    for (op, wide) in [(0u32, 0xea13u16), (1u32, 0xea93u16), (12u32, 0xea53u16), (14u32, 0xea33u16)] {
+        let a = ThumbAsm {}
+        a.mov(0, 3)
+        a.mov(1, 2)
+        a.h(0x4008 | (op << 6))
+        a.imm(1, 0)
+        thumb_marker(mut a, .Leave)
+        thumb_trim(mut a, ThumbFrame {})
+        thumb_expect(a, [wide, 2, 0x2100, 0x4770])
+        let b = ThumbAsm {}
+        b.mov(0, 3)
+        b.imm(3, 7)
+        b.h(0x4008 | (op << 6))
+        thumb_forward(mut b.effects, [], [false, false, false])
+        assert b.effects[2].rn == 0 && b.effects[2].off == 1
+    }
+}
