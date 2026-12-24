@@ -1,0 +1,803 @@
+/// One forward rewriting pass over SSA: copy and constant propagation, algebra,
+/// interval-driven strength reduction and dominator-scoped value numbering.
+namespace compiler
+
+pub struct ThumbFold {
+    priv f: ThumbIr
+    priv g: ThumbGraph
+    priv w: ThumbFacts
+    /// Replacement of each register, itself when unchanged.
+    priv alias: Vec<u32>
+    priv table: Map<ThumbInst, Vec<u32>> = Map.new()
+    priv uses: Vec<u32>
+    priv out: Vec<ThumbInst> = []
+    priv at: u32 = 0
+    priv changed: bool = false
+}
+
+/// `op2` is the shifted second operand.
+priv fn thumb_eval(op: ThumbOp, x: u32, y: u32, i: ThumbInst) -> Option<u32> {
+    match op {
+        .Copy => .Some(x)
+        .Add => .Some(x.wrapping_add(y))
+        .Sub => .Some(x.wrapping_sub(y))
+        .Rsb => .Some(y.wrapping_sub(x))
+        .Mul => .Some(x.wrapping_mul(y))
+        .And => .Some(x & y)
+        .Bic => .Some(x & ~y)
+        .Or => .Some(x | y)
+        .Xor => .Some(x ^ y)
+        .Shl => { let n = y & 255; .Some(if n < 32 { x << n } else { 0 }) }
+        .Lsr => { let n = y & 255; .Some(if n < 32 { x >> n } else { 0 }) }
+        .Asr => { let n = std.num.min(y & 255, 31u32).to_i32(); .Some((x.to_i32() >> n).to_u32()) }
+        .UDiv => if y == 0 { .None } else { .Some(x / y) }
+        .URem => if y == 0 { .None } else { .Some(x % y) }
+        .Clz => .Some(x.leading_zeros())
+        .Rbit => .Some(x.reverse_bits())
+        .Rev => .Some(x.swap_bytes())
+        .Rev16 => .Some(((x & 0x00ff00ff) << 8) | ((x >> 8) & 0x00ff00ff))
+        .Sext => { let s = 32 - 8 * i.width; .Some(((x << s).to_i32() >> s.to_i32()).to_u32()) }
+        .Ubfx => .Some((x >> i.shift) & ((1u32 << i.imm) - 1))
+        .SetCc => .Some(if i.mask { if ((x & y) == 0) == (i.cc == 0) { 1 } else { 0 } } else if thumb_holds(i.cc, x, y) { 1 } else { 0 })
+        _ => .None
+    }
+}
+
+priv fn thumb_commutes(op: ThumbOp) -> bool { op is .Add | .Mul | .And | .Or | .Xor }
+
+/// Ops whose second operand may be `imm`.
+priv fn thumb_takes_imm(op: ThumbOp) -> bool {
+    op is .Add | .Sub | .Rsb | .Mul | .And | .Bic | .Or | .Xor | .Shl | .Lsr | .Asr | .UDiv | .SDiv | .URem | .SRem | .SetCc | .Select | .Guard | .AddCheck | .SubCheck
+}
+
+pub fn ThumbFold.def(s: ThumbFold, r: u32) -> ThumbInst { if r == THUMB_NONE { THUMB_PHI } else { s.w.defs[r.to_u64()] } }
+
+pub fn ThumbFold.known(s: ThumbFold, r: u32) -> Option<u32> { s.f.constant_of(r) }
+
+pub fn ThumbFold.konst(mut s: ThumbFold, v: u32) -> u32 {
+    let r = s.f.constant(v)
+    s.grow()
+    s.w.ranges[r.to_u64()] = thumb_point(v)
+    r
+}
+
+pub fn ThumbFold.grow(mut s: ThumbFold) {
+    while s.alias.len() < s.f.regs.to_u64() {
+        s.alias.push(s.alias.len().to_u32())
+        s.w.ranges.push(ThumbRange {})
+        s.w.defs.push(THUMB_PHI)
+        s.w.home.push(s.at)
+        s.uses.push(2)
+    }
+}
+
+/// Append `i` as is, naming its result if it has none yet.
+pub fn ThumbFold.append(mut s: ThumbFold, i: ThumbInst) -> u32 {
+    let r = i.dst
+    if r == THUMB_NONE { r = s.f.reg(); s.grow() }
+    let n = ThumbInst { dst: r, ..i }
+    s.w.ranges[r.to_u64()] = s.w.transfer(n, s.at)
+    s.w.defs[r.to_u64()] = n
+    s.w.home[r.to_u64()] = s.at
+    s.out.push(n)
+    r
+}
+
+pub fn ThumbFold.op2(mut s: ThumbFold, op: ThumbOp, a: u32, b: u32) -> u32 { s.value(ThumbInst { op, a, b }) }
+pub fn ThumbFold.op1(mut s: ThumbFold, op: ThumbOp, a: u32, imm: u32) -> u32 { s.value(ThumbInst { op, a, imm }) }
+
+/// Rewrite a test to its cheapest equal form, or decide it.
+pub fn ThumbFold.normal(mut s: ThumbFold, first: ThumbTest) -> (ThumbTest, Option<bool>) {
+    let t = first
+    for _ in 0..16 {
+        if s.known(t.b) is .Some(v) { t.imm = v << t.shift; t.b = THUMB_NONE; t.shift = 0 }
+        if s.known(t.a) is .Some(v) {
+            if t.b == THUMB_NONE {
+                let yes = if t.mask { ((v & t.imm) == 0) == (t.cc == 0) } else { thumb_holds(t.cc, v, t.imm) }
+                return (t, .Some(yes))
+            }
+            if t.shift == 0 {
+                t.a = t.b
+                t.b = THUMB_NONE
+                t.imm = v
+                if !t.mask { t.cc = thumb_swapped(t.cc) }
+            }
+        }
+        if s.w.decide(t, s.at) is .Some(yes) { return (t, .Some(yes)) }
+        if t.b != THUMB_NONE || t.mask { break }
+        if t.imm == 0 && t.cc == 8 { t.cc = 1 }
+        if t.imm == 0 && t.cc == 9 { t.cc = 0 }
+        if t.imm == 1 && (t.cc == 2 || t.cc == 3) { t.cc = if t.cc == 2 { 1 } else { 0 }; t.imm = 0 }
+        if t.cc > 1 { break }
+        let d = s.def(t.a)
+        if d.op is .SetCc && t.imm < 2 {
+            let cc = if (t.cc == 1) == (t.imm == 0) { d.cc } else { thumb_inverse(d.cc) }
+            t = ThumbTest { cc, ..thumb_test(d) }
+            continue
+        }
+        if d.op is .Select && s.known(d.c) is .Some(p) && s.known(d.d) is .Some(q) && (p == t.imm) != (q == t.imm) {
+            let cc = if (p == t.imm) == (t.cc == 0) { d.cc } else { thumb_inverse(d.cc) }
+            t = ThumbTest { cc, ..thumb_test(d) }
+            continue
+        }
+        // A result that lives on is as good to compare as its operand.
+        if d.b == THUMB_NONE && d.op is .Add && s.uses[t.a.to_u64()] == 1 { t.a = d.a; t.imm = t.imm.wrapping_sub(d.imm); continue }
+        if d.b == THUMB_NONE && d.op is .Xor && s.uses[t.a.to_u64()] == 1 { t.a = d.a; t.imm ^= d.imm; continue }
+        if t.imm == 0 && d.op is .Sub | .Xor && d.b != THUMB_NONE && s.uses[t.a.to_u64()] == 1 { t.a = d.a; t.b = d.b; t.shift = d.shift; continue }
+        if t.imm != 0 && d.op is .And && d.b == THUMB_NONE && d.imm == t.imm && d.imm.popcount() == 1 { t.cc = thumb_inverse(t.cc); t.imm = 0; continue }
+        break
+    }
+    (t, .None)
+}
+
+priv fn thumb_low_mask(bits: u32) -> u32 { if bits >= 32 { 0xffffffff } else { (1u32 << bits) - 1 } }
+
+/// The register holding the value of a pure single-result `i`. The result may
+/// be older than `i`. Rewrites strictly shrink, so recursion ends.
+pub fn ThumbFold.value(mut s: ThumbFold, given: ThumbInst) -> u32 {
+    let i = given
+    // Constants go second.
+    if thumb_takes_imm(i.op) && s.known(i.b) is .Some(v) && !(i.op is .Ubfx) { i.imm = v << i.shift; i.b = THUMB_NONE; i.shift = 0 }
+    if s.known(i.a) is .Some(v) && i.b != THUMB_NONE && i.shift == 0 {
+        if thumb_commutes(i.op) { i.a = i.b; i.b = THUMB_NONE; i.imm = v }
+        else if i.op is .Sub | .Rsb { i.op = if i.op is .Sub { .Rsb } else { .Add }; let k = if given.op is .Sub { v } else { 0u32.wrapping_sub(v) }; i.a = i.b; i.b = THUMB_NONE; i.imm = k }
+    }
+    if i.op is .SetCc | .Select {
+        let (t, sure) = s.normal(thumb_test(i))
+        if sure is .Some(yes) {
+            if i.op is .Select { return if yes { i.c } else { i.d } }
+            return s.konst(if yes { 1 } else { 0 })
+        }
+        i.cc = t.cc
+        i.a = t.a
+        i.b = t.b
+        i.imm = t.imm
+        i.shift = t.shift
+        i.mask = t.mask
+        if i.op is .Select {
+            if i.c == i.d { return i.c }
+            if s.known(i.c) == .Some(1) && s.known(i.d) == .Some(0) { return s.value(ThumbInst { op: .SetCc, c: THUMB_NONE, d: THUMB_NONE, ..i }) }
+            if s.known(i.c) == .Some(0) && s.known(i.d) == .Some(1) { return s.value(ThumbInst { op: .SetCc, cc: thumb_inverse(i.cc), c: THUMB_NONE, d: THUMB_NONE, ..i }) }
+            // `x == k ? k : x` is x.
+            if !t.mask && t.b == THUMB_NONE && t.cc < 2 {
+                let (same, other) = if t.cc == 0 { (i.c, i.d) } else { (i.d, i.c) }
+                if other == t.a && s.known(same) == .Some(t.imm) { return t.a }
+            }
+        } else if t.cc < 2 && !t.mask && t.b == THUMB_NONE && t.imm == 0 && s.w.range(t.a, s.at).hi < 2 {
+            return if t.cc == 1 { t.a } else { s.op1(.Xor, t.a, 1) }
+        }
+        return s.lookup(i)
+    }
+    let x = i.a
+    if i.b == THUMB_NONE && s.known(x) is .Some(v) {
+        if thumb_eval(i.op, v, i.imm, i) is .Some(r) { return s.konst(r) }
+    }
+    if s.known(x) is .Some(v) && s.known(i.b) is .Some(u) {
+        if thumb_eval(i.op, v, u << i.shift, i) is .Some(r) { return s.konst(r) }
+    }
+    if i.op is .Copy { return x }
+    if i.op is .Object {
+        let d = s.def(x)
+        if d.op is .Object { return s.value(ThumbInst { a: d.a, obj: d.obj, imm: d.imm.wrapping_add(i.imm), dst: THUMB_NONE, ..i }) }
+        return s.lookup(i)
+    }
+    if x == THUMB_NONE { return s.lookup(i) }
+    if i.b != THUMB_NONE {
+        if i.shift == 0 { return s.pair(i) }
+        return s.lookup(i)
+    }
+    let d = s.def(x)
+    let inner = d.b == THUMB_NONE && d.a != THUMB_NONE
+    let k = i.imm
+    let r = s.w.range(x, s.at)
+    match i.op {
+        .Add => {
+            if k == 0 { return x }
+            if d.op is .Add && inner { return s.op1(.Add, d.a, d.imm.wrapping_add(k)) }
+            if d.op is .Rsb && inner { return s.op1(.Rsb, d.a, d.imm.wrapping_add(k)) }
+        }
+        .Sub => return s.op1(.Add, x, 0u32.wrapping_sub(k))
+        .Rsb => {
+            if d.op is .Rsb && inner { return s.op1(.Add, d.a, k.wrapping_sub(d.imm)) }
+            if d.op is .Add && inner { return s.op1(.Rsb, d.a, k.wrapping_sub(d.imm)) }
+            // `k - x` clears bits when x lies within the ones of k.
+            if k == thumb_below(k) && (r.may & ~k) == 0 { return s.op1(.Xor, x, k) }
+        }
+        .And => {
+            if (r.may & k) == 0 { return s.konst(0) }
+            if (r.may & ~k) == 0 { return x }
+            if d.op is .And && inner { return s.op1(.And, d.a, d.imm & k) }
+            if d.op is .Sext && (k & ~thumb_low_mask(8 * d.width)) == 0 { return s.op1(.And, d.a, k) }
+            if d.op is .Or | .Xor && inner && (d.imm & k) == 0 { return s.op1(.And, d.a, k) }
+            // Low bits of a sum need only the low bits of its terms.
+            if k == thumb_below(k) && d.op is .Add | .Sub | .Mul | .Or | .Xor | .And && !inner {
+                let p = s.low(d.a, k)
+                let q = s.low(d.b, k)
+                if (p != d.a || q != d.b) && d.shift == 0 { let z = s.op2(d.op, p, q); return s.op1(.And, z, k) }
+            }
+            if k == thumb_below(k) && inner && d.op is .Add | .Mul | .Rsb {
+                let p = s.low(d.a, k)
+                let m = d.imm & k
+                if p != d.a || (m != d.imm && m.leading_zeros() > (~d.imm).leading_zeros() && s.uses[x.to_u64()] == 1) { let z = s.op1(d.op, p, m); return s.op1(.And, z, k) }
+            }
+        }
+        .Bic => return s.op1(.And, x, ~k)
+        .Or => {
+            if k == 0 { return x }
+            if k == 0xffffffff { return s.konst(k) }
+            if d.op is .Or && inner { return s.op1(.Or, d.a, d.imm | k) }
+        }
+        .Xor => {
+            if k == 0 { return x }
+            if d.op is .Xor && inner { return s.op1(.Xor, d.a, d.imm ^ k) }
+            if k == 1 && d.op is .SetCc | .SetCcPair | .FCmp { return s.value(ThumbInst { cc: thumb_inverse(d.cc), dst: THUMB_NONE, ..d }) }
+        }
+        .Shl => {
+            if k == 0 { return x }
+            if k > 31 { return s.konst(0) }
+            if d.op is .Shl && inner { return if d.imm + k > 31 { s.konst(0) } else { s.op1(.Shl, d.a, d.imm + k) } }
+            if d.op is .Lsr && inner && d.imm == k { return s.op1(.And, d.a, 0xffffffffu32 << k) }
+        }
+        .Lsr => {
+            if k == 0 { return x }
+            if k > 31 || r.hi >> k == 0 { return s.konst(0) }
+            if d.op is .Lsr && inner { return if d.imm + k > 31 { s.konst(0) } else { s.op1(.Lsr, d.a, d.imm + k) } }
+            if d.op is .Shl && inner && d.imm == k { return s.op1(.And, d.a, 0xffffffffu32 >> k) }
+        }
+        .Asr => {
+            if k == 0 { return x }
+            if r.hi < 0x80000000 { return s.op1(.Lsr, x, std.num.min(k, 31u32)) }
+            if k > 31 { return s.op1(.Asr, x, 31) }
+        }
+        .Mul => {
+            if k == 0 { return s.konst(0) }
+            if k == 1 { return x }
+            if k.popcount() == 1 { return s.op1(.Shl, x, k.trailing_zeros()) }
+            if (k - 1).popcount() == 1 { return s.value(ThumbInst { op: .Add, a: x, b: x, shift: (k - 1).trailing_zeros() }) }
+            if k != 0xffffffff && (k + 1).popcount() == 1 { return s.value(ThumbInst { op: .Rsb, a: x, b: x, shift: (k + 1).trailing_zeros() }) }
+        }
+        .UDiv if k != 0 => {
+            if k.popcount() == 1 { return s.op1(.Lsr, x, k.trailing_zeros()) }
+            if r.hi < k { return s.konst(0) }
+            if r.hi / 2 < k { return s.value(ThumbInst { op: .SetCc, cc: 2, a: x, imm: k }) }
+        }
+        .URem if k != 0 => {
+            if k.popcount() == 1 { return s.op1(.And, x, k - 1) }
+            if r.hi < k { return x }
+            if r.hi == k { let zero = s.konst(0); return s.value(ThumbInst { op: .Select, cc: 1, a: x, imm: k, c: x, d: zero }) }
+            if r.hi / 2 < k {
+                let less = s.op1(.Add, x, 0u32.wrapping_sub(k))
+                return s.value(ThumbInst { op: .Select, cc: 3, a: x, imm: k, c: x, d: less })
+            }
+        }
+        .SDiv | .SRem if k != 0 && k < 0x80000000 && r.hi < 0x80000000 => return s.op1(if i.op is .SDiv { .UDiv } else { .URem }, x, k)
+        .Sext => {
+            if r.bits <= 8 * i.width { return x }
+            if d.op is .Sext { return s.value(ThumbInst { a: d.a, width: std.num.min(d.width, i.width), dst: THUMB_NONE, ..i }) }
+            if d.op is .And && inner && (~d.imm & thumb_low_mask(8 * i.width)) == 0 { return s.value(ThumbInst { a: d.a, dst: THUMB_NONE, ..i }) }
+        }
+        .Rbit | .Rev => if d.op == i.op { return d.a }
+        _ => ()
+    }
+    s.lookup(i)
+}
+
+/// `r` or an older value equal to it in the bits of `mask`.
+pub fn ThumbFold.low(s: ThumbFold, r: u32, mask: u32) -> u32 {
+    let d = s.def(r)
+    if d.op is .And && d.b == THUMB_NONE && (mask & ~d.imm) == 0 { return d.a }
+    if d.op is .Sext && (mask & ~thumb_low_mask(8 * d.width)) == 0 { return d.a }
+    r
+}
+
+/// Rules for two register operands.
+pub fn ThumbFold.pair(mut s: ThumbFold, i: ThumbInst) -> u32 {
+    let x = i.a
+    let y = i.b
+    let p = s.def(x)
+    let q = s.def(y)
+    let xr = s.w.range(x, s.at)
+    let yr = s.w.range(y, s.at)
+    if thumb_commutes(i.op) && x > y { return s.pair(ThumbInst { a: y, b: x, ..i }) }
+    match i.op {
+        .Add => {
+            if x == y { return s.op1(.Shl, x, 1) }
+            if p.op is .Sub && p.shift == 0 && p.b == y { return p.a }
+            if q.op is .Sub && q.shift == 0 && q.b == x { return q.a }
+            if (xr.may & yr.may) == 0 && (p.op is .Shl || q.op is .Shl) { return s.op2(.Or, x, y) }
+        }
+        .Sub => {
+            if x == y { return s.konst(0) }
+            if p.op is .Add && p.shift == 0 && p.b == y { return p.a }
+            if p.op is .Add && p.shift == 0 && p.a == y { return if p.b == THUMB_NONE { s.konst(p.imm) } else { p.b } }
+            if q.op is .Add && q.shift == 0 && q.b == THUMB_NONE { let z = s.op2(.Sub, x, q.a); return s.op1(.Add, z, 0u32.wrapping_sub(q.imm)) }
+        }
+        .And => {
+            if x == y { return x }
+            if (xr.may & yr.may) == 0 { return s.konst(0) }
+            let u = s.low(x, yr.may)
+            if u != x { return s.op2(.And, u, y) }
+            let v = s.low(y, xr.may)
+            if v != y { return s.op2(.And, x, v) }
+            if s.lowest(x, y) is .Some(r) { return r }
+            if s.lowest(y, x) is .Some(r) { return r }
+            // `x & (0 - x)` isolates the lowest set bit.
+            if q.op is .Xor && q.b == THUMB_NONE && q.imm == 0xffffffff { return s.op2(.Bic, x, q.a) }
+            if p.op is .Xor && p.b == THUMB_NONE && p.imm == 0xffffffff { return s.op2(.Bic, y, p.a) }
+        }
+        .Bic => {
+            if x == y || (xr.may & ~yr.may) == 0 && xr.lo == xr.hi && yr.lo == yr.hi { return s.konst(0) }
+            // Clearing the bit just found by counting trailing zeros.
+            if s.found_bit(x, y) { return s.op2(.Xor, x, y) }
+        }
+        .Or => {
+            if x == y { return x }
+        }
+        .Xor => if x == y { return s.konst(0) }
+        .Lsr | .Asr | .Shl => if (yr.lo & 255) == yr.lo && yr.hi == yr.lo { return s.op1(i.op, x, yr.lo) }
+        .URem if yr.lo > 0 => if xr.hi < yr.lo { return x }
+        .UDiv if yr.lo > 0 => if xr.hi < yr.lo { return s.konst(0) }
+        .SDiv | .SRem if xr.hi < 0x80000000 && yr.hi < 0x80000000 => return s.op2(if i.op is .SDiv { .UDiv } else { .URem }, x, y)
+        _ => ()
+    }
+    s.lookup(i)
+}
+
+/// `bit` is `1 << ctz(x)` and x is not zero.
+pub fn ThumbFold.found_bit(s: ThumbFold, x: u32, bit: u32) -> bool {
+    let d = s.def(bit)
+    if !(d.op is .Shl) || d.shift != 0 || s.known(d.a) != .Some(1) || d.b == THUMB_NONE { return false }
+    let c = s.def(d.b)
+    let r = s.def(c.a)
+    c.op is .Clz && r.op is .Rbit && r.a == x && s.w.range(x, s.at).lo > 0
+}
+
+/// `x & (x - 1)` clears the lowest set bit. Reuse that bit if a dominating
+/// block already isolated it.
+pub fn ThumbFold.lowest(mut s: ThumbFold, x: u32, less: u32) -> Option<u32> {
+    let d = s.def(less)
+    if !(d.op is .Add) || d.a != x || d.b != THUMB_NONE || d.imm != 0xffffffff || s.w.range(x, s.at).lo == 0 { return .None }
+    let flip = s.find(ThumbInst { op: .Rbit, a: x }) ?? return .None
+    let n = s.find(ThumbInst { op: .Clz, a: flip }) ?? return .None
+    let one = s.konst(1)
+    let bit = s.find(ThumbInst { op: .Shl, a: one, b: n }) ?? return .None
+    .Some(s.op2(.Xor, x, bit))
+}
+
+priv fn thumb_key(i: ThumbInst) -> ThumbInst { ThumbInst { dst: THUMB_NONE, ..i } }
+
+/// An equal value whose definition dominates this point.
+pub fn ThumbFold.find(s: ThumbFold, i: ThumbInst) -> Option<u32> {
+    let rows = s.table.lookup(thumb_key(i)) ?? return .None
+    for r in rows { if s.g.dominates(s.w.home[r.to_u64()], s.at) { return .Some(r) } }
+    .None
+}
+
+pub fn ThumbFold.lookup(mut s: ThumbFold, i: ThumbInst) -> u32 {
+    if s.find(i) is .Some(r) { return r }
+    let r = s.append(i)
+    let key = thumb_key(i)
+    let rows = s.table.lookup(key) ?? Vec.new<u32>()
+    rows.push(r)
+    s.table.insert(key, rows)
+    r
+}
+
+priv fn thumb_use_counts(f: ThumbIr) -> Vec<u32> {
+    let uses = Vec.filled(f.regs.to_u64(), 0u32)
+    let reads: Vec<u32> = []
+    for b in f.blocks {
+        reads.clear()
+        for phi in b.phis { for e in phi.args { reads.push(e.value) } }
+        for i in b.insts { thumb_push_reads(f, i, mut reads) }
+        thumb_push_exit_reads(b.exit, mut reads)
+        for r in reads { uses[r.to_u64()] += 1 }
+    }
+    uses
+}
+
+/// `x + y` cannot leave 32 bits.
+priv fn thumb_adds(x: ThumbRange, y: ThumbRange, signed: bool) -> bool {
+    if signed { x.bits < 32 && y.bits < 32 } else { x.hi <= 0xffffffff - y.hi }
+}
+
+/// Rewrite one instruction with effects or several results. True: the block
+/// ends here in a trap.
+pub fn ThumbFold.effect(mut s: ThumbFold, given: ThumbInst) -> bool {
+    let i = given
+    match i.op {
+        .Guard => {
+            let (t, sure) = s.normal(thumb_test(i))
+            if sure is .Some(yes) { return yes }
+            s.out.push(ThumbInst { op: .Guard, cc: t.cc, a: t.a, b: t.b, imm: t.imm, shift: t.shift, mask: t.mask })
+            s.w.tests[s.at.to_u64()].push(ThumbTest { cc: thumb_inverse(t.cc), ..t })
+            return false
+        }
+        .Rmw | .CmpXchg if i.width == 4 => {
+            let n = s.based(i)
+            if n.imm < 1021 && n.imm % 4 == 0 && (n.a != THUMB_NONE || n.obj != THUMB_NONE) { i = n }
+        }
+        .Load | .Store => {
+            i = s.indexed(s.based(i))
+            if i.obj != THUMB_NONE && i.b != THUMB_NONE {
+                let hi = s.w.range(i.b, s.at).hi
+                if hi < 0x10000 { i.span = std.num.min(i.span, (hi << i.shift) + i.width) }
+            }
+            if i.op is .Store {
+                let mask = thumb_low_mask(8 * i.width)
+                if mask != 0xffffffff {
+                    let c = s.low(i.c, mask)
+                    let d = s.def(c)
+                    if d.op is .And && d.b == THUMB_NONE && (mask & ~d.imm) == 0 { c = d.a }
+                    i.c = c
+                }
+                s.out.push(i)
+                return false
+            }
+        }
+        .AddCheck | .SubCheck => {
+            let x = s.w.range(i.a, s.at)
+            let y = if i.b == THUMB_NONE { thumb_point(i.imm) } else { s.w.range(i.b, s.at) }
+            if s.known(i.b) is .Some(v) { i.b = THUMB_NONE; i.imm = v; y = thumb_point(v) }
+            let safe = if i.op is .AddCheck { thumb_adds(x, y, i.signed) }
+                else if i.signed { x.bits < 32 && y.bits < 32 }
+                else { x.lo >= y.hi || s.w.decide(ThumbTest { cc: 2, a: i.a, b: i.b, imm: i.imm }, s.at) is .Some(true) }
+            if safe {
+                let r = s.value(ThumbInst { op: if i.op is .AddCheck { .Add } else { .Sub }, a: i.a, b: i.b, imm: i.imm })
+                s.alias[given.dst.to_u64()] = r
+                return false
+            }
+            if i.op is .AddCheck && !i.signed && i.b != THUMB_NONE && s.known(i.a) is .Some(v) { i.a = i.b; i.b = THUMB_NONE; i.imm = v }
+        }
+        .AddPairCheck | .SubPairCheck if !i.signed => {
+            let xh = s.w.range(i.c, s.at)
+            let yh = s.w.range(i.d, s.at)
+            if i.op is .AddPairCheck && xh.hi < 0x7fffffff && yh.hi < 0x7fffffff { i.op = .AddPair; return s.effect(i) }
+        }
+        .AddPair | .SubPair => {
+            if s.uses[i.dst2.to_u64()] == 0 {
+                let r = s.op2(if i.op is .AddPair { .Add } else { .Sub }, i.a, i.b)
+                s.alias[i.dst.to_u64()] = r
+                return false
+            }
+            if i.op is .AddPair && s.known(i.c) == .Some(0) && s.known(i.d) == .Some(0) && thumb_adds(s.w.range(i.a, s.at), s.w.range(i.b, s.at), false) {
+                let r = s.op2(.Add, i.a, i.b)
+                s.alias[i.dst.to_u64()] = r
+                s.alias[i.dst2.to_u64()] = s.konst(0)
+                return false
+            }
+        }
+        .MulWide => {
+            let x = s.w.range(i.a, s.at)
+            let y = s.w.range(i.b, s.at)
+            let small = x.hi.to_u64() * y.hi.to_u64() <= (if i.signed { 0x7fffffffu64 } else { 0xffffffffu64 })
+            if s.uses[i.dst2.to_u64()] == 0 || small {
+                let r = s.op2(.Mul, i.a, i.b)
+                s.alias[i.dst.to_u64()] = r
+                if small { s.alias[i.dst2.to_u64()] = s.konst(0) }
+                return false
+            }
+        }
+        _ => ()
+    }
+    if i.dst != THUMB_NONE && !(i.op is .Call) { let _ = s.append(i) } else { s.out.push(i) }
+    false
+}
+
+/// Truth of a value used along the edge `p -> b`, when a comparison made it.
+pub fn ThumbFold.settled(mut s: ThumbFold, value: u32, p: u32, b: u32) -> u32 {
+    let d = s.def(value)
+    let t = if d.op is .SetCc { thumb_test(d) } else { return value }
+    if s.decided(t, p, b) is .Some(yes) { s.konst(if yes { 1 } else { 0 }) } else { value }
+}
+
+/// A phi of zeros and ones that repeats the outcome of the dominating branch is
+/// its condition.
+pub fn ThumbFold.boolean(mut s: ThumbFold, phi: ThumbPhi, b: u32) -> Option<ThumbInst> {
+    let e = s.f.blocks[s.g.idom[b.to_u64()].to_u64()].exit
+    if !(e.kind is .Branch) || e.yes == e.no || b == 0 { return .None }
+    let t = thumb_exit_test(e)
+    let flip = Option<bool>.None
+    for a in phi.args {
+        let v = s.known(a.value) ?? return .None
+        let sure = s.decided(t, a.from_bb, b) ?? return .None
+        if v > 1 || (flip is .Some(old) && old != (sure != (v == 1))) { return .None }
+        flip = .Some(sure != (v == 1))
+    }
+    if flip == .Some(true) { t.cc = thumb_inverse(t.cc) }
+    .Some(ThumbInst { op: .SetCc, dst: phi.dst, cc: t.cc, a: t.a, b: t.b, imm: t.imm, shift: t.shift, mask: t.mask })
+}
+
+/// Decide `t` along the edge `p -> b`.
+pub fn ThumbFold.decided(mut s: ThumbFold, t: ThumbTest, p: u32, b: u32) -> Option<bool> {
+    let n = s.w.tests[p.to_u64()].len()
+    if thumb_edge_test(s.f, p, b) is .Some(e) { s.w.tests[p.to_u64()].push(e) }
+    let sure = s.w.decide(t, p)
+    s.w.tests[p.to_u64()].truncate(n)
+    sure
+}
+
+/// Run one pass. True if anything changed.
+priv fn thumb_simplify(mut f: ThumbIr) -> bool {
+    let g = thumb_graph(f)
+    let w = thumb_facts(f, g)
+    let uses = thumb_use_counts(f)
+    let n = f.regs
+    let s = ThumbFold { f: std.mem.replace(mut f, ThumbIr {}), g, w, alias: [r for r in 0u32..n], uses }
+    for k in 0..s.g.order.len() {
+        let b = s.g.order[k]
+        s.at = b
+        let block = std.mem.replace(mut s.f.blocks[b.to_u64()], ThumbBlock {})
+        s.f.blocks[b.to_u64()].exit = block.exit
+        s.w.tests[b.to_u64()].clear()
+        let phis: Vec<ThumbPhi> = []
+        let late: Vec<ThumbInst> = []
+        for phi in move block.phis {
+            let same = THUMB_NONE
+            let mixed = false
+            let seen: Vec<ThumbEdge> = []
+            for e in phi.args {
+                if !s.g.reachable(e.from_bb) { continue }
+                let v = s.settled(thumb_mapped(s.alias, e.value), e.from_bb, b)
+                if v != e.value { s.changed = true }
+                seen.push(ThumbEdge { from_bb: e.from_bb, value: v })
+                if v == phi.dst { continue }
+                if same == THUMB_NONE { same = v } else if same != v { mixed = true }
+            }
+            phi.args = move seen
+            if !mixed && same != THUMB_NONE { s.alias[phi.dst.to_u64()] = same; s.changed = true; continue }
+            if s.boolean(phi, b) is .Some(i) { late.push(i); s.changed = true; continue }
+            phis.push(move phi)
+        }
+        // Two phis with equal arguments are one value.
+        let kept: Vec<ThumbPhi> = []
+        for phi in move phis {
+            let twin = THUMB_NONE
+            for other in kept {
+                let equal = other.args.len() == phi.args.len()
+                for j in 0..phi.args.len() { if equal && (other.args[j].from_bb != phi.args[j].from_bb || other.args[j].value != phi.args[j].value) { equal = false } }
+                if equal { twin = other.dst }
+            }
+            if twin != THUMB_NONE { s.alias[phi.dst.to_u64()] = twin; s.changed = true } else { kept.push(move phi) }
+        }
+        if s.g.preds[b.to_u64()].len() == 1 && b != 0 {
+            if thumb_edge_test(s.f, s.g.preds[b.to_u64()][0], b) is .Some(t) { s.w.tests[b.to_u64()].push(t) }
+        }
+        s.out = []
+        let dead = false
+        let insts: Vec<ThumbInst> = move late
+        for i in block.insts { insts.push(i) }
+        for old in insts {
+            let i = old
+            thumb_map_reads(mut s.f, mut i, s.alias)
+            if thumb_pure(i.op) && i.dst2 == THUMB_NONE {
+                let r = s.value(i)
+                if r != i.dst { s.alias[i.dst.to_u64()] = r; s.changed = true }
+                else if s.w.defs[r.to_u64()] != old { s.changed = true }
+                continue
+            }
+            let at = s.out.len()
+            if s.effect(i) { dead = true; break }
+            if s.out.len() != at + 1 || s.out[at] != old { s.changed = true }
+        }
+        let e = s.f.blocks[b.to_u64()].exit
+        thumb_map_exit(mut e, s.alias)
+        if dead { e = ThumbExit { kind: .Trap }; s.changed = true }
+        if e.kind is .Branch {
+            let (t, sure) = s.normal(thumb_exit_test(e))
+            if sure is .Some(yes) { e = thumb_jump(if yes { e.yes } else { e.no }); s.changed = true }
+            else {
+                if t != thumb_exit_test(e) { s.changed = true }
+                e = ThumbExit { cc: t.cc, a: t.a, b: t.b, imm: t.imm, shift: t.shift, mask: t.mask, ..e }
+            }
+        }
+        s.f.blocks[b.to_u64()].exit = e
+        s.f.blocks[b.to_u64()].phis = move kept
+        s.f.blocks[b.to_u64()].insts = std.mem.take(mut s.out)
+    }
+    // Back edges read names replaced after their phi was visited.
+    for b in 0..s.f.blocks.len() {
+        for j in 0..s.f.blocks[b].phis.len() {
+            for a in 0..s.f.blocks[b].phis[j].args.len() {
+                s.f.blocks[b].phis[j].args[a].value = thumb_mapped(s.alias, s.f.blocks[b].phis[j].args[a].value)
+            }
+        }
+    }
+    let changed = s.changed
+    f = std.mem.replace(mut s.f, ThumbIr {})
+    changed
+}
+
+/// Delete everything no effect, exit or live phi needs.
+priv fn thumb_sweep(mut f: ThumbIr) {
+    let live = Vec.filled(f.regs.to_u64(), false)
+    let work: Vec<u32> = []
+    let maker: Vec<(u32, u32)> = Vec.filled(f.regs.to_u64(), (THUMB_NONE, 0u32))
+    let writes: Vec<u32> = []
+    for b in 0..f.blocks.len() {
+        for j in 0..f.blocks[b].phis.len() { maker[f.blocks[b].phis[j].dst.to_u64()] = (b.to_u32(), j.to_u32() | 0x80000000) }
+        for j in 0..f.blocks[b].insts.len() {
+            let i = f.blocks[b].insts[j]
+            writes.clear()
+            thumb_push_writes(f, i, mut writes)
+            for r in writes { maker[r.to_u64()] = (b.to_u32(), j.to_u32()) }
+            if !thumb_droppable(i) { thumb_push_reads(f, i, mut work) }
+        }
+        thumb_push_exit_reads(f.blocks[b].exit, mut work)
+    }
+    loop {
+        let r = work.pop() ?? break
+        if live[r.to_u64()] { continue }
+        live[r.to_u64()] = true
+        let (b, j) = maker[r.to_u64()]
+        if b == THUMB_NONE { continue }
+        if j >= 0x80000000 { for e in f.blocks[b.to_u64()].phis[(j & 0x7fffffff).to_u64()].args { work.push(e.value) } }
+        else {
+            let i = f.blocks[b.to_u64()].insts[j.to_u64()]
+            if thumb_droppable(i) { thumb_push_reads(f, i, mut work) }
+        }
+    }
+    for b in 0..f.blocks.len() {
+        let block = std.mem.replace(mut f.blocks[b], ThumbBlock {})
+        let phis: Vec<ThumbPhi> = []
+        for phi in move block.phis { if live[phi.dst.to_u64()] { phis.push(move phi) } }
+        let insts: Vec<ThumbInst> = []
+        for i in block.insts {
+            let keep = !thumb_droppable(i)
+            if !keep {
+                writes.clear()
+                thumb_push_writes(f, i, mut writes)
+                for r in writes { if live[r.to_u64()] { keep = true } }
+            }
+            if keep { insts.push(i) }
+        }
+        f.blocks[b] = ThumbBlock { phis, insts, exit: block.exit }
+    }
+}
+
+/// Merge straight lines, skip empty blocks and drop unreachable ones.
+priv fn thumb_tidy(mut f: ThumbIr) {
+    thumb_prune(mut f)
+    loop {
+        let changed = false
+        let preds: Vec<Vec<u32>> = [[] for _ in f.blocks]
+        let next: Vec<u32> = []
+        for b in 0..f.blocks.len() {
+            next.clear()
+            thumb_push_targets(f.blocks[b].exit, mut next)
+            for t in next { preds[t.to_u64()].push(b.to_u32()) }
+        }
+        for b in 0..f.blocks.len() {
+            let e = f.blocks[b].exit
+            if !(e.kind is .Jump) || e.yes.to_u64() == b { continue }
+            let t = e.yes.to_u64()
+            if preds[t].len() == 1 && t != 0 && f.blocks[t].phis.len() == 0 {
+                let tail = std.mem.replace(mut f.blocks[t], ThumbBlock {})
+                for i in tail.insts { f.blocks[b].insts.push(i) }
+                f.blocks[b].exit = tail.exit
+                thumb_rename_edge(mut f, tail.exit, t.to_u32(), b.to_u32())
+                changed = true
+                break
+            }
+            if f.blocks[b].insts.len() != 0 || f.blocks[b].phis.len() != 0 || b == 0 || preds[b].len() == 0 { continue }
+            // A phi in the target must not need two values for one edge.
+            let clash = false
+            for p in preds[b] { if preds[t].contains(p) && f.blocks[t].phis.len() != 0 { clash = true } }
+            if clash { continue }
+            for p in preds[b] {
+                if f.blocks[p.to_u64()].exit.yes.to_u64() == b { f.blocks[p.to_u64()].exit.yes = t.to_u32() }
+                if f.blocks[p.to_u64()].exit.no.to_u64() == b && f.blocks[p.to_u64()].exit.kind is .Branch { f.blocks[p.to_u64()].exit.no = t.to_u32() }
+                if f.blocks[p.to_u64()].exit.kind is .Branch && f.blocks[p.to_u64()].exit.yes == f.blocks[p.to_u64()].exit.no { f.blocks[p.to_u64()].exit = thumb_jump(t.to_u32()) }
+            }
+            for phi in mut f.blocks[t].phis {
+                let args: Vec<ThumbEdge> = []
+                for a in phi.args {
+                    if a.from_bb.to_u64() != b { args.push(a); continue }
+                    for p in preds[b] { args.push(ThumbEdge { from_bb: p, value: a.value }) }
+                }
+                phi.args = move args
+            }
+            changed = true
+            break
+        }
+        if !changed { return }
+        thumb_prune(mut f)
+    }
+}
+
+/// Phis after `e` name `to` instead of `old` as their predecessor.
+priv fn thumb_rename_edge(mut f: ThumbIr, e: ThumbExit, old: u32, to: u32) {
+    let next: Vec<u32> = []
+    thumb_push_targets(e, mut next)
+    for t in next {
+        for phi in mut f.blocks[t.to_u64()].phis {
+            for a in mut phi.args { if a.from_bb == old { a.from_bb = to } }
+        }
+    }
+}
+
+/// Simplify to a fixed point. The bound only guards against oscillation.
+priv fn thumb_settle(mut f: ThumbIr) {
+    for _ in 0..24 {
+        let changed = thumb_simplify(mut f)
+        thumb_sweep(mut f)
+        thumb_tidy(mut f)
+        if !changed { return }
+    }
+}
+
+/// Fold constant address arithmetic into the offset.
+pub fn ThumbFold.based(s: ThumbFold, given: ThumbInst) -> ThumbInst {
+    let i = given
+    for _ in 0..8 {
+        if i.a == THUMB_NONE || (i.op is .Load | .Store && i.b != THUMB_NONE) { break }
+        if s.known(i.a) is .Some(v) { i.imm = i.imm.wrapping_add(v); i.a = THUMB_NONE; break }
+        let d = s.def(i.a)
+        if !(d.op is .Object || (d.op is .Add && d.b == THUMB_NONE)) { break }
+        i.obj = d.obj
+        i.a = d.a
+        i.imm = i.imm.wrapping_add(d.imm)
+    }
+    i
+}
+
+/// Name the object an index stays inside, with the bytes it can touch. The
+/// address then no longer escapes.
+pub fn ThumbFold.indexed(s: ThumbFold, i: ThumbInst) -> ThumbInst {
+    if i.a == THUMB_NONE || i.b != THUMB_NONE { return i }
+    let d = s.def(i.a)
+    if !(d.op is .Add) || d.b == THUMB_NONE || d.shift != 0 { return i }
+    for (p, q) in [(d.a, d.b), (d.b, d.a)] {
+        let o = s.def(p)
+        if !(o.op is .Object) || o.obj == THUMB_NONE { continue }
+        let hi = s.w.range(q, s.at).hi
+        let span = hi.to_u64() + i.imm.to_u64() + i.width.to_u64()
+        if span > o.width.to_u64() { continue }
+        let n = s.def(q)
+        let by = if n.op is .Shl && n.b == THUMB_NONE && n.imm < 4 { (n.a, n.imm) } else { (q, 0u32) }
+        return ThumbInst { a: THUMB_NONE, obj: o.obj, imm: o.imm + i.imm, b: by.0, shift: by.1, span: hi + i.width, ..i }
+    }
+    i
+}
+
+/// Stores that end every predecessor and differ only in value become one store
+/// after the join. Each path still performs it exactly once and in order.
+priv fn thumb_sink(mut f: ThumbIr) -> bool {
+    let g = thumb_graph(f)
+    for b in g.order {
+        let preds = g.preds[b.to_u64()].clone()
+        if preds.len() < 2 { continue }
+        let first = Option<ThumbInst>.None
+        let same = for p in preds {
+            let block = f.blocks[p.to_u64()]
+            if !(block.exit.kind is .Jump) || block.insts.len() == 0 || p == b { break false }
+            let i = block.insts[block.insts.len() - 1]
+            if !(i.op is .Store) { break false }
+            let key = ThumbInst { c: THUMB_NONE, ..i }
+            if first is .Some(k) && k != key { break false }
+            first = .Some(key)
+        } else { true }
+        let .Some(store) = first else { continue }
+        if !same { continue }
+        // Address operands must be available after the join.
+        let phi = ThumbPhi { dst: f.reg() }
+        let shared = true
+        for p in preds {
+            let block = f.blocks[p.to_u64()]
+            for r in [store.a, store.b] {
+                if r == THUMB_NONE || f.constant_of(r) is .Some { continue }
+                for i in block.insts { if i.dst == r || i.dst2 == r || i.dst3 == r { shared = false } }
+                for q in block.phis { if q.dst == r { shared = false } }
+            }
+            phi.args.push(ThumbEdge { from_bb: p, value: block.insts[block.insts.len() - 1].c })
+        }
+        if !shared { continue }
+        for p in preds { let _ = f.blocks[p.to_u64()].insts.pop() ?? store }
+        let rest = std.mem.take(mut f.blocks[b.to_u64()].insts)
+        f.blocks[b.to_u64()].insts = [ThumbInst { c: phi.dst, ..store }]
+        for i in rest { f.blocks[b.to_u64()].insts.push(i) }
+        f.blocks[b.to_u64()].phis.push(move phi)
+        return true
+    }
+    false
+}

@@ -1,0 +1,151 @@
+/// Optimize the closed program bottom-up, so callers see finished callees.
+namespace compiler
+
+pub struct ThumbProgram {
+    priv ir: Map<u32, ThumbIr> = Map.new()
+    /// Direct call sites of each function before inlining.
+    priv sites: Map<u32, u32> = Map.new()
+    /// Functions something besides a direct call reaches.
+    priv held: Set<u32> = Set.new()
+    priv busy: Set<u32> = Set.new()
+}
+
+priv fn thumb_optimize(mut f: ThumbIr) {
+    thumb_settle(mut f)
+    // Promotion exposes pointers that lived in cells, and those free more cells.
+    for _ in 0..3 {
+        thumb_promote(mut f)
+        thumb_settle(mut f)
+    }
+    thumb_thread(mut f)
+    thumb_rotate(mut f)
+    while thumb_sink(mut f) { thumb_settle(mut f) }
+    // Indexes proven smaller by now free more of each object.
+    thumb_promote(mut f)
+    thumb_settle(mut f)
+}
+
+/// Cost of `src` once the known arguments of this site fold into it.
+priv fn thumb_trial(src: ThumbIr, known: Vec<Option<u32>>) -> u64 {
+    let full = thumb_cost(src)
+    let any = false
+    for k in known { if k is .Some { any = true } }
+    if full > 80 || !any { return full }
+    let f = src.clone()
+    for j in 0..f.blocks[0].insts.len() {
+        let i = f.blocks[0].insts[j]
+        if i.op is .Param && known[i.imm.to_u64()] is .Some(v) {
+            let k = f.constant(v)
+            f.blocks[0].insts[j] = ThumbInst { op: .Copy, dst: i.dst, a: k }
+        }
+    }
+    thumb_settle(mut f)
+    thumb_cost(f)
+}
+
+/// Stack bytes left in memory after promotion.
+priv fn thumb_room(f: ThumbIr) -> u32 {
+    let n = 0u32
+    for o in f.objects { n += o.size }
+    n
+}
+
+priv fn thumb_inlinable(p: ThumbProgram, f: BirFunction, src: ThumbIr, known: Vec<Option<u32>>, taken: u32) -> bool {
+    if f.inline_never || f.link_section is .Some { return false }
+    if f.always_inline { return true }
+    // A call returns its frame. Inlined, that memory lasts as long as the caller.
+    let room = thumb_room(src)
+    if room > 64 || (room > 0 && taken + room > 256) { return false }
+    let cost = thumb_trial(src, known)
+    if (p.sites.lookup(f.def) ?? 0) == 1 && !p.held.contains(f.def) { return !f.cold || cost < 8 }
+    !f.cold && cost <= 10 + 2 * src.lanes.len()
+}
+
+priv fn thumb_visit(mut p: ThumbProgram, m: BirModule, mut memo: AbiMemo, def: u32) fails { BodyGap } {
+    if p.ir.contains(def) || !p.busy.insert(def) { return }
+    let row = fn_row(memo.functions, def) ?? fail BodyGap { reason: "missing function $def" }
+    let f = m.functions[row].function
+    for b in f.blocks { for i in b.insts { if i.op is .Call { callee, .. } { thumb_visit(mut p, m, mut memo, callee)? } } }
+    let ir = try { thumb_build(m, mut memo, f)? } catch {
+        BodyGap { reason } => { let name = name_of(m, def) ?? thumb_name(m, def); fail BodyGap { reason: "$name: $reason" } }
+    }
+    // Know the constant arguments before judging call sites.
+    thumb_settle(mut ir)
+    thumb_promote(mut ir)
+    thumb_settle(mut ir)
+    let taken = 0u32
+    let work: Vec<u32> = [b for b in 0u32..ir.blocks.len().to_u32()]
+    loop {
+        let b = work.pop() ?? break
+        for j in 0..ir.blocks[b.to_u64()].insts.len() {
+            let i = ir.blocks[b.to_u64()].insts[j]
+            if !(i.op is .Call) { continue }
+            let callee = ir.calls[i.imm.to_u64()].def
+            if callee == THUMB_NONE || callee == def { continue }
+            let .Some(src) = p.ir.get_view(callee) else { continue }
+            let at = fn_row(memo.functions, callee) ?? continue
+            let known: Vec<Option<u32>> = [ir.constant_of(a) for a in ir.calls[i.imm.to_u64()].args]
+            if !thumb_inlinable(p, m.functions[at].function, src, known, taken) {
+                if thumb_returns(src) { continue }
+                // Nothing runs after a call that never returns.
+                ir.blocks[b.to_u64()].insts.truncate(j + 1)
+                ir.blocks[b.to_u64()].exit = ThumbExit { kind: .Trap, mask: true }
+                break
+            }
+            taken += thumb_room(src)
+            work.push(thumb_splice(mut ir, b, j, src))
+            break
+        }
+    }
+    thumb_prune(mut ir)
+    thumb_optimize(mut ir)
+    p.ir.insert(def, move ir)
+}
+
+priv fn thumb_program(m: BirModule, mut memo: AbiMemo, roots: Vec<u32>) -> ThumbProgram fails { BodyGap } {
+    let p = ThumbProgram {}
+    let live = thumb_live(m, memo.functions, roots)?
+    let _ = p.held.insert(m.entry)
+    for r in roots { let _ = p.held.insert(r) }
+    for row in m.functions {
+        if !live.contains(row.def) { continue }
+        for b in row.function.blocks {
+            for i in b.insts {
+                match i.op {
+                    .Call { callee, .. } => p.sites.insert(callee, (p.sites.lookup(callee) ?? 0) + 1)
+                    .MakeFn { code, .. } => { let _ = p.held.insert(code) }
+                    .MakeStackFn { code, .. } => { let _ = p.held.insert(code) }
+                    _ => ()
+                }
+            }
+        }
+    }
+    for row in m.functions { if live.contains(row.def) { thumb_visit(mut p, m, mut memo, row.def)? } }
+    p
+}
+
+/// Functions still referenced once inlining has consumed most calls.
+priv fn thumb_kept(p: ThumbProgram, m: BirModule, roots: Vec<u32>) -> Set<u32> {
+    let names = Map.new<str, u32>()
+    for row in m.functions { names.insert(thumb_name(m, row.def), row.def) }
+    let kept = Set.new<u32>()
+    let work = roots.clone()
+    work.push(m.entry)
+    loop {
+        let def = work.pop() ?? break
+        if !kept.insert(def) { continue }
+        let .Some(f) = p.ir.get_view(def) else { continue }
+        for b in f.blocks {
+            for i in b.insts {
+                if i.op is .Call { let c = f.calls[i.imm.to_u64()].def; if c != THUMB_NONE { work.push(c) } }
+                if i.op is .Symbol && names.lookup(f.symbols[i.imm.to_u64()]) is .Some(d) { work.push(d) }
+            }
+        }
+    }
+    kept
+}
+
+priv fn thumb_returns(f: ThumbIr) -> bool {
+    for b in f.blocks { if b.exit.kind is .Return { return true } }
+    false
+}

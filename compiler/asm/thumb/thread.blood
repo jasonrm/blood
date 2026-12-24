@@ -1,0 +1,265 @@
+/// Duplicate small blocks into predecessors that already know their outcome.
+namespace compiler
+
+/// Keep `r` in a fresh object outside its defining block. Promotion rebuilds
+/// SSA afterwards with phis at the new joins.
+priv fn thumb_demote(mut f: ThumbIr, home: u32, r: u32) {
+    let used = false
+    let reads: Vec<u32> = []
+    let obj = f.object(4, 4)
+    for b in 0..f.blocks.len() {
+        let old = std.mem.replace(mut f.blocks[b], ThumbBlock {})
+        if b != home.to_u64() {
+            let out: Vec<ThumbInst> = []
+            for i in old.insts {
+                reads.clear()
+                thumb_push_reads(f, i, mut reads)
+                if reads.contains(r) {
+                    let n = f.reg()
+                    used = true
+                    out.push(ThumbInst { op: .Load, dst: n, obj })
+                    let j = i
+                    thumb_swap_reads(mut f, mut j, r, n)
+                    out.push(j)
+                } else { out.push(i) }
+            }
+            reads.clear()
+            thumb_push_exit_reads(old.exit, mut reads)
+            if reads.contains(r) {
+                let n = f.reg()
+                used = true
+                out.push(ThumbInst { op: .Load, dst: n, obj })
+                if old.exit.a == r { old.exit.a = n }
+                if old.exit.b == r { old.exit.b = n }
+                if old.exit.c == r { old.exit.c = n }
+                if old.exit.d == r { old.exit.d = n }
+            }
+            old.insts = move out
+        }
+        f.blocks[b] = move old
+    }
+    // A phi reads its argument at the end of the predecessor.
+    for b in 0..f.blocks.len() {
+        for j in 0..f.blocks[b].phis.len() {
+            for k in 0..f.blocks[b].phis[j].args.len() {
+                let a = f.blocks[b].phis[j].args[k]
+                if a.value != r || a.from_bb == home { continue }
+                let n = f.reg()
+                used = true
+                f.blocks[a.from_bb.to_u64()].insts.push(ThumbInst { op: .Load, dst: n, obj })
+                f.blocks[b].phis[j].args[k].value = n
+            }
+        }
+    }
+    if !used { return }
+    let save = ThumbInst { op: .Store, obj, c: r }
+    let old = std.mem.take(mut f.blocks[home.to_u64()].insts)
+    let out: Vec<ThumbInst> = []
+    let writes: Vec<u32> = []
+    let done = false
+    for i in old {
+        writes.clear()
+        thumb_push_writes(f, i, mut writes)
+        if writes.contains(r) { out.push(i); out.push(save); done = true } else { out.push(i) }
+    }
+    if !done {
+        let rest = move out
+        out = [save]
+        for i in rest { out.push(i) }
+    }
+    f.blocks[home.to_u64()].insts = move out
+}
+
+priv fn thumb_swap_reads(mut f: ThumbIr, mut i: ThumbInst, r: u32, n: u32) {
+    if i.a == r { i.a = n }
+    if i.b == r { i.b = n }
+    if i.c == r { i.c = n }
+    if i.d == r { i.d = n }
+    if i.op is .Call {
+        let k = i.imm.to_u64()
+        for j in 0..f.calls[k].args.len() { if f.calls[k].args[j] == r { f.calls[k].args[j] = n } }
+        if f.calls[k].target == r { f.calls[k].target = n }
+        if f.calls[k].env == r { f.calls[k].env = n }
+    }
+}
+
+/// Give predecessor `p` its own copy of block `x`.
+priv fn thumb_clone(mut f: ThumbIr, x: u32, p: u32) {
+    let xi = x.to_u64()
+    let defs: Vec<u32> = [phi.dst for phi in f.blocks[xi].phis]
+    for i in f.blocks[xi].insts { thumb_push_writes(f, i, mut defs) }
+    for r in defs { thumb_demote(mut f, x, r) }
+    let map: Vec<u32> = [r for r in 0u32..f.regs]
+    let copy = ThumbBlock {}
+    for phi in f.blocks[xi].phis {
+        for a in phi.args { if a.from_bb == p { map[phi.dst.to_u64()] = a.value } }
+    }
+    let insts = f.blocks[xi].insts.clone()
+    for old in insts {
+        let i = old
+        thumb_map_reads_once(mut i, map)
+        if i.dst != THUMB_NONE { let n = f.reg(); map.push(n); map[i.dst.to_u64()] = n; i.dst = n }
+        if i.dst2 != THUMB_NONE { let n = f.reg(); map.push(n); map[i.dst2.to_u64()] = n; i.dst2 = n }
+        if i.dst3 != THUMB_NONE { let n = f.reg(); map.push(n); map[i.dst3.to_u64()] = n; i.dst3 = n }
+        copy.insts.push(i)
+    }
+    let e = f.blocks[xi].exit
+    copy.exit = ThumbExit { a: thumb_renamed(map, e.a), b: thumb_renamed(map, e.b), c: thumb_renamed(map, e.c), d: thumb_renamed(map, e.d), ..e }
+    let id = f.blocks.len().to_u32()
+    let next: Vec<u32> = []
+    thumb_push_targets(e, mut next)
+    f.blocks.push(move copy)
+    for t in next {
+        for phi in mut f.blocks[t.to_u64()].phis {
+            let extra = THUMB_NONE
+            for a in phi.args { if a.from_bb == x { extra = map[a.value.to_u64()] } }
+            if extra != THUMB_NONE { phi.args.push(ThumbEdge { from_bb: id, value: extra }) }
+        }
+    }
+    for phi in mut f.blocks[xi].phis { phi.args = [a for a in phi.args if a.from_bb != p] }
+    if f.blocks[p.to_u64()].exit.yes == x { f.blocks[p.to_u64()].exit.yes = id }
+    if f.blocks[p.to_u64()].exit.no == x { f.blocks[p.to_u64()].exit.no = id }
+}
+
+priv fn thumb_map_reads_once(mut i: ThumbInst, map: Vec<u32>) {
+    i.a = thumb_renamed(map, i.a)
+    i.b = thumb_renamed(map, i.b)
+    i.c = thumb_renamed(map, i.c)
+    i.d = thumb_renamed(map, i.d)
+}
+
+/// Constant value of `r` when block `x` runs right after `p`.
+priv fn thumb_through(f: ThumbIr, w: ThumbFacts, r: u32, x: u32, p: u32, fuel: u32) -> Option<u32> {
+    if f.constant_of(r) is .Some(v) { return .Some(v) }
+    if r == THUMB_NONE || fuel == 0 || w.home[r.to_u64()] != x { return .None }
+    for phi in f.blocks[x.to_u64()].phis {
+        if phi.dst != r { continue }
+        for a in phi.args { if a.from_bb == p { return f.constant_of(a.value) } }
+        return .None
+    }
+    let d = w.defs[r.to_u64()]
+    if d.dst != r || !thumb_pure(d.op) || d.a == THUMB_NONE { return .None }
+    let u = thumb_through(f, w, d.a, x, p, fuel - 1) ?? return .None
+    let v = if d.b == THUMB_NONE { d.imm } else { (thumb_through(f, w, d.b, x, p, fuel - 1) ?? return .None) << d.shift }
+    thumb_eval(d.op, u, v, d)
+}
+
+/// The branch out of `x`, when entered from `p`, has only one outcome.
+priv fn thumb_foreseen(f: ThumbIr, w: ThumbFacts, x: u32, p: u32) -> bool {
+    let t = thumb_exit_test(f.blocks[x.to_u64()].exit)
+    let a = thumb_through(f, w, t.a, x, p, 4)
+    let b = if t.b == THUMB_NONE { Option.Some(t.imm) } else if thumb_through(f, w, t.b, x, p, 4) is .Some(v) { Option.Some(v << t.shift) } else { Option<u32>.None }
+    if a is .Some && b is .Some { return true }
+    let q = t
+    for phi in f.blocks[x.to_u64()].phis {
+        for e in phi.args {
+            if e.from_bb != p { continue }
+            if phi.dst == t.a { q.a = e.value }
+            if phi.dst == t.b { q.b = e.value }
+        }
+    }
+    if q.a == t.a && w.home[t.a.to_u64()] == x && f.constant_of(t.a) is .None { return false }
+    if t.b != THUMB_NONE && q.b == t.b && w.home[t.b.to_u64()] == x && f.constant_of(t.b) is .None { return false }
+    let known = w.decide(q, p)
+    if known is .Some { return true }
+    let .Some(edge) = thumb_edge_test(f, p, x) else { return false }
+    let v = ThumbFacts { ranges: w.ranges.clone(), defs: [], home: [], tests: w.tests.clone(), idom: w.idom.clone() }
+    v.tests[p.to_u64()].push(edge)
+    v.decide(q, p) is .Some
+}
+
+/// Straight work small enough to copy, without calls or exclusive loops.
+priv fn thumb_small(b: ThumbBlock, most: u64) -> bool {
+    if b.insts.len() > most { return false }
+    for i in b.insts { if i.op is .Call | .Rmw | .CmpXchg | .Param { return false } }
+    true
+}
+
+/// Thread one jump if possible.
+priv fn thumb_thread_once(mut f: ThumbIr) -> bool {
+    let g = thumb_graph(f)
+    let w = thumb_facts(f, g)
+    for x in g.order {
+        let e = f.blocks[x.to_u64()].exit
+        if x == 0 || !(e.kind is .Branch) || g.preds[x.to_u64()].len() < 2 || !thumb_small(f.blocks[x.to_u64()], 6) { continue }
+        for p in g.preds[x.to_u64()] {
+            if p == x || !thumb_foreseen(f, w, x, p) { continue }
+            thumb_clone(mut f, x, p)
+            thumb_prune(mut f)
+            thumb_promote(mut f)
+            return true
+        }
+    }
+    false
+}
+
+priv fn thumb_thread(mut f: ThumbIr) {
+    for _ in 0..32 {
+        if !thumb_thread_once(mut f) { return }
+        thumb_settle(mut f)
+    }
+}
+
+/// A loop that only tests for zero on top tests at the bottom instead. The way
+/// in gets its own test, which replaces the jump to the header.
+priv fn thumb_rotate(mut f: ThumbIr) {
+    for _ in 0..32 {
+        let g = thumb_graph(f)
+        let pick = (THUMB_NONE, THUMB_NONE)
+        for x in g.order {
+            let block = f.blocks[x.to_u64()]
+            let e = block.exit
+            if x == 0 || g.header[x.to_u64()] != x || block.insts.len() != 0 || !(e.kind is .Branch) || e.b != THUMB_NONE || e.imm != 0 || e.mask || e.cc > 1 { continue }
+            if thumb_within(g, e.yes, x) == thumb_within(g, e.no, x) { continue }
+            let ways = [p for p in g.preds[x.to_u64()] if !thumb_within(g, p, x)]
+            if ways.len() == 1 && f.blocks[ways[0].to_u64()].exit.kind is .Jump { pick = (x, ways[0]); break }
+        }
+        let (x, p) = pick
+        if x == THUMB_NONE { return }
+        thumb_clone(mut f, x, p)
+        thumb_prune(mut f)
+        thumb_promote(mut f)
+        thumb_settle(mut f)
+    }
+}
+
+/// `t` belongs to the loop headed by `h`.
+priv fn thumb_within(g: ThumbGraph, t: u32, h: u32) -> bool { g.dominates(h, t) && g.depth[t.to_u64()] >= g.depth[h.to_u64()] }
+
+/// Move a pure result needed by only one other block down to its first use
+/// there. No path runs more work, and a final flag test may then reuse it.
+priv fn thumb_lower_pure(mut f: ThumbIr) {
+    let g = thumb_graph(f)
+    let reads: Vec<u32> = []
+    let note = Vec.filled(f.regs.to_u64(), THUMB_NONE)
+    let many = Vec.filled(f.regs.to_u64(), false)
+    for b in g.order {
+        reads.clear()
+        for i in f.blocks[b.to_u64()].insts { thumb_push_reads(f, i, mut reads) }
+        thumb_push_exit_reads(f.blocks[b.to_u64()].exit, mut reads)
+        for r in reads { if note[r.to_u64()] == THUMB_NONE || note[r.to_u64()] == b { note[r.to_u64()] = b } else { many[r.to_u64()] = true } }
+        for phi in f.blocks[b.to_u64()].phis { for a in phi.args { many[a.value.to_u64()] = true } }
+    }
+    for k in 0..g.order.len() {
+        // Later blocks first, so chains of operands follow each other down.
+        let b = g.order[g.order.len() - 1 - k]
+        let old = std.mem.take(mut f.blocks[b.to_u64()].insts)
+        let stay: Vec<ThumbInst> = []
+        for j in 0..old.len() {
+            let i = old[old.len() - 1 - j]
+            let to = if i.dst == THUMB_NONE || !thumb_pure(i.op) || thumb_leaf(i) || i.dst2 != THUMB_NONE || many[i.dst.to_u64()] { THUMB_NONE } else { note[i.dst.to_u64()] }
+            if to == THUMB_NONE || to == b || g.depth[to.to_u64()] > g.depth[b.to_u64()] { stay.push(i); continue }
+            let rest = std.mem.take(mut f.blocks[to.to_u64()].insts)
+            let done = false
+            for n in rest {
+                reads.clear()
+                thumb_push_reads(f, n, mut reads)
+                if !done && reads.contains(i.dst) { f.blocks[to.to_u64()].insts.push(i); done = true }
+                f.blocks[to.to_u64()].insts.push(n)
+            }
+            if !done { f.blocks[to.to_u64()].insts.push(i) }
+            for r in [i.a, i.b, i.c, i.d] { if r != THUMB_NONE && note[r.to_u64()] != to { many[r.to_u64()] = true } }
+        }
+        for j in 0..stay.len() { f.blocks[b.to_u64()].insts.push(stay[stay.len() - 1 - j]) }
+    }
+}

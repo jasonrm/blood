@@ -1,0 +1,73 @@
+/// Static execution estimates and the block order they imply.
+namespace compiler
+
+priv const THUMB_ONCE: u64 = 0x100000
+
+/// Share of `b`'s executions that leave through each side of its branch, in
+/// sixteenths. Loops stay, traps never run, everything else is even.
+priv fn thumb_odds(f: ThumbIr, g: ThumbGraph, b: u32) -> (u64, u64) {
+    let e = f.blocks[b.to_u64()].exit
+    if !(e.kind is .Branch) { return (16, 0) }
+    if f.blocks[e.yes.to_u64()].exit.kind is .Trap { return (0, 16) }
+    if f.blocks[e.no.to_u64()].exit.kind is .Trap { return (16, 0) }
+    let yes = g.depth[e.yes.to_u64()]
+    let no = g.depth[e.no.to_u64()]
+    if yes > no { (14, 2) } else if yes < no { (2, 14) } else { (8, 8) }
+}
+
+/// Estimated executions of each block, [[compiler.THUMB_ONCE]] per call.
+priv fn thumb_frequency(f: ThumbIr, g: ThumbGraph) -> Vec<u64> {
+    let out = Vec.filled(f.blocks.len(), 0u64)
+    let seen = Vec.filled(f.blocks.len(), false)
+    for b in g.order {
+        let sum = if b == 0 { THUMB_ONCE } else { 0u64 }
+        for p in g.preds[b.to_u64()] {
+            if !seen[p.to_u64()] { continue }
+            let (yes, no) = thumb_odds(f, g, p)
+            sum += out[p.to_u64()] * (if f.blocks[p.to_u64()].exit.yes == b { yes } else { no }) / 16
+        }
+        if g.header[b.to_u64()] == b { sum *= 8 }
+        out[b.to_u64()] = std.num.clamp(sum, 1u64, 1u64 << 40)
+        seen[b.to_u64()] = true
+    }
+    out
+}
+
+/// Grow chains along the hottest edges, so most jumps fall through. A branch
+/// needs just one side to follow it, so plain jumps go first. `hidden` blocks
+/// are emitted elsewhere. `joins` names where a predicated branch continues.
+priv fn thumb_order(f: ThumbIr, g: ThumbGraph, joins: Vec<u32>, hidden: Vec<bool>) -> Vec<u32> {
+    let heat = thumb_frequency(f, g)
+    let edges: Vec<(u64, u32, u32)> = []
+    for b in g.order {
+        if hidden[b.to_u64()] { continue }
+        let e = f.blocks[b.to_u64()].exit
+        let w = heat[b.to_u64()]
+        if joins[b.to_u64()] != THUMB_NONE { edges.push((w * 32, b, joins[b.to_u64()])); continue }
+        if e.kind is .Jump { edges.push((w * 32, b, e.yes)) }
+        if e.kind is .Branch {
+            let (yes, no) = thumb_odds(f, g, b)
+            // An arm nothing else enters beats the point where paths meet.
+            edges.push((w * yes + (if g.preds[e.yes.to_u64()].len() == 1 { 1 } else { 0 }), b, e.yes))
+            edges.push((w * no + (if g.preds[e.no.to_u64()].len() == 1 { 1 } else { 0 }), b, e.no))
+        }
+    }
+    edges.sort_by { x, y => y.0.cmp(x.0) }
+    let after = Vec.filled(f.blocks.len(), THUMB_NONE)
+    let before = Vec.filled(f.blocks.len(), THUMB_NONE)
+    for (_, u, v) in edges {
+        if v == 0 || hidden[v.to_u64()] || after[u.to_u64()] != THUMB_NONE || before[v.to_u64()] != THUMB_NONE { continue }
+        let tail = v
+        while after[tail.to_u64()] != THUMB_NONE { tail = after[tail.to_u64()] }
+        if tail == u { continue }
+        after[u.to_u64()] = v
+        before[v.to_u64()] = u
+    }
+    let out: Vec<u32> = []
+    for b in g.order {
+        if hidden[b.to_u64()] || before[b.to_u64()] != THUMB_NONE { continue }
+        let at = b
+        while at != THUMB_NONE { out.push(at); at = after[at.to_u64()] }
+    }
+    out
+}

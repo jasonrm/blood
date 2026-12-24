@@ -12,5 +12,6 @@ For people working on Blood itself. To learn or use the language, start with [`b
 | [`features/ownership-spec.md`](features/ownership-spec.md) | The sixteen ownership rules, with programs the checker accepts and refuses |
 | [`releasing.md`](releasing.md) | Releasing the compiler and the command-line tools |
 | [`targets.md`](targets.md) | Supported `--target` values, outputs and status |
+| [`thumb-native.md`](thumb-native.md) | Build and trace STM32F405 firmware with the direct Thumb backend |
 | [`windows-bootstrap.md`](windows-bootstrap.md) | Building Blood on Windows |
 | [TLS audit onboarding](../pkg/tls/tls-audit-onboarding.md) | Reviewing `pkg/tls` and `std.crypto` |

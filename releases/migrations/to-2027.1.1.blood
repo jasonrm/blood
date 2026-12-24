@@ -4,6 +4,12 @@
 // `.Note` entries because fields are not top-level items.
 //
 // Other wire/behavioral changes without a single-symbol rewrite (for UPGRADE.md):
+// - The direct Thumb backend now optimizes word-level SSA inside
+//   `compiler.thumb_object`. Pass the linked module and roots directly to it.
+//   This removes `blood.emit.thumb_optimize`, `blood.eval.scalar_fold_cast`
+//   and the old frame helpers in `compiler` (`thumb_call`, `thumb_copy`,
+//   `thumb_indirect`, `thumb_memory`, `thumb_outgoing`, `thumb_params`,
+//   `thumb_place` and `thumb_result`).
 // - `f(cb) ?? d` and `try f(cb)` now catch failures raised by a direct closure
 //   argument when `f` is `@inline`, matching non-`@inline` calls (eager
 //   arguments and receivers still propagate outward; bare `f(cb)` and `f(cb)?`

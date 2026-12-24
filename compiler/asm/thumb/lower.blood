@@ -1,0 +1,62 @@
+/// Direct Thumb-2 lowering from linked, verified BIR. No IR or assembler text
+/// crosses this boundary. The only unresolved addresses are ELF relocations.
+namespace compiler
+
+pub fn thumb_name(m: BirModule, def: u32) -> str {
+    for row in m.functions {
+        if row.def == def && row.function.export_name is .Some(name) { return name.clone() }
+    }
+    "__blood_fn_$def"
+}
+
+/// Machine code for one optimized function.
+priv fn thumb_assemble(move f: ThumbIr) -> ThumbAsm fails { BodyGap } {
+    let returns = thumb_returns(f)
+    let low = thumb_select(mut f)
+    let calls = false
+    for b in f.blocks { for i in b.insts { if i.op is .Call { calls = true } } }
+    // LR holds the return address until a call makes the prologue save it.
+    let all: u32 = if calls || !returns { 0x5fff } else { 0x1fff }
+    let homes = thumb_allocate(mut f, all, returns)?
+    thumb_encode(move f, move homes, low, returns)?
+}
+
+pub fn thumb_object(m: BirModule, roots: Vec<u32>) -> Vec<u8> fails { BodyGap } {
+    let memo = abi_memo_at(m, .B32)
+    let p = thumb_program(m, mut memo, roots)?
+    let kept = thumb_kept(p, m, roots)
+    let sections: Vec<ThumbSection> = []
+    for row in m.functions {
+        if !kept.contains(row.def) { continue }
+        let f = (p.ir.get_view(row.def) ?? fail BodyGap { reason: "missing function ${row.def}" }).to_owned()
+        let name = thumb_name(m, row.def)
+        let a = try { thumb_assemble(move f)? } catch {
+            BodyGap { reason } => fail BodyGap { reason: "${name_of(m, row.def) ?? name}: $reason" }
+        }
+        let sym = ThumbSymbol { name: name.clone(), at: 0, size: a.code.len().to_u32() }
+        sections.push(ThumbSection { name: row.function.link_section.clone() ?? ".text.$name", exec: true, align: 2, bytes: std.mem.take(mut a.code), relocs: std.mem.take(mut a.relocs), symbols: [sym] })
+    }
+    thumb_elf(sections)?
+}
+
+/// The closed bundle includes the hosted runtime catalog. Only lower bodies
+/// reachable from the program or C roots, including address-taken functions.
+pub fn thumb_live(m: BirModule, index: FnIndex, roots: Vec<u32>) -> Set<u32> fails { BodyGap } {
+    let live = Set.new<u32>()
+    let work = roots.clone()
+    work.push(m.entry)
+    while work.len() > 0 {
+        let def = work.pop() ?? break
+        if !live.insert(def) { continue }
+        let row = fn_row(index, def) ?? fail BodyGap { reason: "missing function $def" }
+        for b in m.functions[row].function.blocks {
+            for inst in b.insts {
+                match inst.op {
+                    .Call { callee, .. } | .MakeFn { code: callee, .. } | .MakeStackFn { code: callee, .. } => work.push(callee)
+                    _ => ()
+                }
+            }
+        }
+    }
+    live
+}

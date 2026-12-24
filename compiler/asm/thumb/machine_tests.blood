@@ -1,0 +1,409 @@
+/// Random word-IR programs run before optimization, after it, after selection
+/// and on allocated registers. Every stage must return or trap alike.
+namespace compiler
+
+/// Reference semantics of the word IR, written apart from the optimizer.
+priv struct Machine {
+    regs: Vec<u32>
+    memory: Vec<u8>
+    /// Physical register of each virtual one. Empty before allocation.
+    color: Vec<u32> = []
+}
+
+priv const MACHINE_STRIDE: u32 = 256
+
+priv fn Machine.get(s: Machine, f: ThumbIr, r: u32) -> u32 {
+    if f.known[r.to_u64()] is .Some(v) { return v }
+    s.regs[(if s.color.len() == 0 { r } else { s.color[r.to_u64()] }).to_u64()]
+}
+
+priv fn Machine.set(mut s: Machine, r: u32, v: u32) {
+    let at = if s.color.len() == 0 { r } else { s.color[r.to_u64()] }
+    if at != THUMB_NONE { s.regs[at.to_u64()] = v }
+}
+
+@overflow(wrap)
+priv fn machine_shift(op: ThumbOp, x: u32, by: u32) -> u32 {
+    let n = by & 255
+    match op {
+        .Shl => if n > 31 { 0 } else { x << n }
+        .Lsr => if n > 31 { 0 } else { x >> n }
+        _ => { let k: u32 = if n > 31 { 31 } else { n }; if x >> 31 == 0 { x >> k } else { ~(~x >> k) } }
+    }
+}
+
+@overflow(wrap)
+priv fn Machine.second(s: Machine, f: ThumbIr, b: u32, shift: u32, imm: u32) -> u32 {
+    if b == THUMB_NONE { return imm }
+    machine_shift(if shift >= THUMB_ASR { .Asr } else if shift >= THUMB_LSR { .Lsr } else { .Shl }, s.get(f, b), shift & 31)
+}
+
+@overflow(wrap)
+priv fn machine_holds(cc: u32, mask: bool, x: u32, y: u32) -> bool {
+    let u = if mask { x & y } else { x }
+    let v = if mask { 0 } else { y }
+    let below = (u ^ 0x80000000) < (v ^ 0x80000000)
+    match cc {
+        0 => u == v
+        1 => u != v
+        2 => u >= v
+        3 => u < v
+        8 => u > v
+        9 => u <= v
+        10 => !below
+        11 => below
+        12 => !below && u != v
+        13 => below || u == v
+        _ => true
+    }
+}
+
+@overflow(wrap)
+priv fn Machine.address(s: Machine, f: ThumbIr, i: ThumbInst) -> u64 {
+    let at = i.imm + (if i.obj == THUMB_NONE { 0 } else { i.obj * MACHINE_STRIDE }) + (if i.a == THUMB_NONE { 0 } else { s.get(f, i.a) })
+    if i.b != THUMB_NONE { at += s.get(f, i.b) << i.shift }
+    at.to_u64()
+}
+
+@overflow(wrap)
+priv fn machine_signed(x: u32) -> i64 { if x >> 31 == 0 { x.to_i64() } else { x.to_i64() - 0x1_0000_0000 } }
+
+/// Run one instruction. False means it trapped.
+@overflow(wrap)
+priv fn Machine.step(mut s: Machine, f: ThumbIr, i: ThumbInst) -> bool {
+    if i.op is .Param { return true }
+    if i.op is .Load {
+        let at = s.address(f, i)
+        let v: u32 = 0
+        for k in 0..i.width { v |= s.memory[at + k.to_u64()].to_u32() << (8 * k) }
+        if i.signed && i.width < 4 { let up = 32 - 8 * i.width; v = machine_shift(.Asr, v << up, up) }
+        s.set(i.dst, v)
+        return true
+    }
+    if i.op is .Store {
+        let at = s.address(f, i)
+        for k in 0..i.width { s.memory[at + k.to_u64()] = ((s.get(f, i.c) >> (8 * k)) & 255).to_u8() }
+        return true
+    }
+    if i.op is .Object { s.set(i.dst, s.address(f, i).to_u32()); return true }
+    if i.op is .Const { s.set(i.dst, i.imm); return true }
+    let x = s.get(f, i.a)
+    let y = s.second(f, i.b, i.shift, i.imm)
+    match i.op {
+        .Guard => return !machine_holds(i.cc, i.mask, x, y)
+        .AddPair | .SubPair | .AddPairCheck | .SubPairCheck => {
+            let add = i.op is .AddPair | .AddPairCheck
+            let sum = if add { x.to_u64() + y.to_u64() } else { x.to_u64() - y.to_u64() }
+            // The hardware writes the low word before it reads the high ones.
+            s.set(i.dst, (sum & 0xffffffff).to_u32())
+            let carry = ((sum >> 32) & 1).to_u32()
+            let u = s.get(f, i.c)
+            let v = s.get(f, i.d)
+            let wide = if add { u.to_u64() + v.to_u64() + carry.to_u64() } else { u.to_u64() - v.to_u64() - carry.to_u64() }
+            let r = (wide & 0xffffffff).to_u32()
+            s.set(i.dst2, r)
+            if i.op is .AddPair | .SubPair { return true }
+            return if i.signed { ((u ^ r) & (if add { v ^ r } else { u ^ v })) >> 31 == 0 } else { (wide >> 32) & 1 == 0 }
+        }
+        .AddCheck | .SubCheck => {
+            let r = if i.op is .AddCheck { x + y } else { x - y }
+            s.set(i.dst, r)
+            let exact = if i.op is .AddCheck { machine_signed(x) + machine_signed(y) } else { machine_signed(x) - machine_signed(y) }
+            return if i.signed { exact == machine_signed(r) } else if i.op is .AddCheck { r >= x } else { x >= y }
+        }
+        .MulWide => {
+            let p = if i.signed { (machine_signed(x) * machine_signed(y)).to_u64() } else { x.to_u64() * y.to_u64() }
+            s.set(i.dst, (p & 0xffffffff).to_u32())
+            s.set(i.dst2, (p >> 32).to_u32())
+            return true
+        }
+        _ => ()
+    }
+    let v: u32 = match i.op {
+        .Copy => x
+        .Add => x + y
+        .Sub => x - y
+        .Rsb => y - x
+        .Mul => x * y
+        .And => x & y
+        .Bic => x & ~y
+        .Or => x | y
+        .Xor => x ^ y
+        .Shl | .Lsr | .Asr => machine_shift(i.op, x, y)
+        .UDiv => if y == 0 { 0 } else { x / y }
+        .URem => if y == 0 { x } else { x % y }
+        .SDiv => if y == 0 { 0 } else { (machine_signed(x) / machine_signed(y)).to_u32() }
+        .SRem => if y == 0 { x } else { (machine_signed(x) % machine_signed(y)).to_u32() }
+        .Mla => s.get(f, i.c) + x * y
+        .Mls => s.get(f, i.c) - x * y
+        .Clz => { let n: u32 = 0; while n < 32 && (x >> (31 - n)) & 1 == 0 { n += 1 }; n }
+        .Rbit => { let r: u32 = 0; for k in 0..32u32 { r |= ((x >> k) & 1) << (31 - k) }; r }
+        .Rev => (x << 24) | ((x & 0xff00) << 8) | ((x >> 8) & 0xff00) | (x >> 24)
+        .Rev16 => ((x & 0xff00ff) << 8) | ((x >> 8) & 0xff00ff)
+        .Sext => { let up = 32 - 8 * i.width; machine_shift(.Asr, x << up, up) }
+        .Ubfx => (x >> i.shift) & ((1u32 << i.imm) - 1)
+        .SetCc => if machine_holds(i.cc, i.mask, x, y) { 1 } else { 0 }
+        .SetCcPair => {
+            let p = (s.get(f, i.c).to_u64() << 32) | x.to_u64()
+            let q = (s.get(f, i.d).to_u64() << 32) | y.to_u64()
+            let flip: u64 = if i.cc > 9 { 1u64 << 63 } else { 0 }
+            if ((p ^ flip) < (q ^ flip)) == (i.cc is 3 | 11) { 1 } else { 0 }
+        }
+        .Select => s.get(f, if machine_holds(i.cc, i.mask, x, y) { i.c } else { i.d })
+        _ => {
+            assert false
+            0
+        }
+    }
+    s.set(i.dst, v)
+    true
+}
+
+/// Returned words, or None after a trap.
+priv fn machine_run(f: ThumbIr, color: Vec<u32>, args: [u32; 3]) -> Option<(u32, u32)> {
+    let s = Machine { regs: Vec.filled(if color.len() == 0 { f.regs.to_u64() } else { 16 }, 0xdeadbeef), memory: Vec.filled((f.objects.len() + 1) * MACHINE_STRIDE.to_u64(), 0xa5u8), color: color.clone() }
+    for i in f.blocks[0].insts { if i.op is .Param { s.set(i.dst, args[i.imm]) } }
+    let b: u32 = 0
+    for _ in 0..4000 {
+        let block = f.blocks[b.to_u64()]
+        for i in block.insts { if !s.step(f, i) { return .None } }
+        let e = block.exit
+        if e.kind is .Trap { return .None }
+        if e.kind is .Return { return .Some((s.get(f, e.a), s.get(f, e.b))) }
+        let to = if e.kind is .Jump || machine_holds(e.cc, e.mask, s.get(f, e.a), s.second(f, e.b, e.shift, e.imm)) { e.yes } else { e.no }
+        let moved: Vec<(u32, u32)> = []
+        for phi in f.blocks[to.to_u64()].phis { for a in phi.args { if a.from_bb == b { moved.push((phi.dst, s.get(f, a.value))) } } }
+        for (r, v) in moved { s.set(r, v) }
+        b = to
+    }
+    assert false
+    .None
+}
+
+/// Builds structured programs whose variables all start out in memory.
+priv struct Weaver {
+    f: ThumbIr
+    seed: u64
+    at: u32 = 0
+    loops: u32 = 0
+}
+
+priv const WEAVER_CELLS: u32 = 5
+/// Object after the cells: eight words, indexed by masked values.
+priv const WEAVER_ARRAY: u32 = 5
+
+@overflow(wrap)
+priv fn Weaver.below(mut w: Weaver, n: u32) -> u32 {
+    w.seed ^= w.seed << 13
+    w.seed ^= w.seed >> 7
+    w.seed ^= w.seed << 17
+    ((w.seed >> 20) % n.to_u64()).to_u32()
+}
+
+priv fn Weaver.emit(mut w: Weaver, i: ThumbInst) -> u32 {
+    let dst = w.f.reg()
+    w.f.blocks[w.at.to_u64()].insts.push(ThumbInst { dst, ..i })
+    dst
+}
+
+priv fn Weaver.keep(mut w: Weaver, v: u32) {
+    let k = w.below(12)
+    let i = ThumbInst { op: .Store, obj: w.below(WEAVER_CELLS), c: v }
+    if k == 0 { i.width = 1; i.imm = w.below(4) }
+    if k == 1 { i.width = 2; i.imm = 2 * w.below(2) }
+    if k == 2 { i.obj = WEAVER_ARRAY; i.imm = 4 * w.below(8) }
+    if k == 3 {
+        let any = w.value()
+        i = ThumbInst { obj: WEAVER_ARRAY, b: w.emit(ThumbInst { op: .And, a: any, imm: 7 }), shift: 2, span: 32, ..i }
+    }
+    w.f.blocks[w.at.to_u64()].insts.push(i)
+}
+
+priv fn Weaver.literal(mut w: Weaver) -> u32 {
+    match w.below(8) {
+        0 => 0
+        1 => 1
+        2 => 0xffffffff
+        3 => 0x80000000
+        4 => 1u32 << w.below(32)
+        5 => w.below(256) << w.below(24)
+        6 => w.below(40)
+        _ => w.below(0xffffffff)
+    }
+}
+
+priv fn Weaver.value(mut w: Weaver) -> u32 {
+    match w.below(8) {
+        0 | 1 => { let v = w.literal(); w.f.constant(v) }
+        2 => { let imm = w.below(4); let signed = w.below(2) == 0; let obj = w.below(WEAVER_CELLS); w.emit(ThumbInst { op: .Load, obj, imm, width: 1, signed }) }
+        3 => { let any = w.emit(ThumbInst { op: .Load, obj: w.below(WEAVER_CELLS) }); let b = w.emit(ThumbInst { op: .And, a: any, imm: 7 }); w.emit(ThumbInst { op: .Load, obj: WEAVER_ARRAY, b, shift: 2, span: 32 }) }
+        _ => { let obj = w.below(WEAVER_CELLS); w.emit(ThumbInst { op: .Load, obj }) }
+    }
+}
+
+priv fn Weaver.compute(mut w: Weaver) -> u32 {
+    let a = w.value()
+    let b = if w.below(3) == 0 { THUMB_NONE } else { w.value() }
+    let imm = if b == THUMB_NONE { w.literal() } else { 0 }
+    let plain: [ThumbOp; 11] = [.Add, .Sub, .Rsb, .And, .Bic, .Or, .Xor, .Shl, .Lsr, .Asr, .Add]
+    let codes: [u32; 10] = [0, 1, 2, 3, 8, 9, 10, 11, 12, 13]
+    let cc = codes[w.below(10)]
+    let k = w.below(28)
+    if k < 13 {
+        let op = plain[w.below(11)]
+        if !(op is .Shl | .Lsr | .Asr) { return w.emit(ThumbInst { op, a, b, imm }) }
+        if b == THUMB_NONE { return w.emit(ThumbInst { op, a, imm: imm & 31 }) }
+        let by = w.emit(ThumbInst { op: .And, a: b, imm: 63 })
+        if w.below(2) == 0 { by = w.emit(ThumbInst { op: .Sub, a: by, imm: 32 }) }
+        return w.emit(ThumbInst { op, a, b: by })
+    }
+    if k == 13 { return w.emit(ThumbInst { op: .SetCc, cc, a, b, imm }) }
+    if k == 14 { return w.emit(ThumbInst { op: .SetCc, cc: w.below(2), a, b, imm, mask: true }) }
+    if k == 15 { let c = w.value(); let d = w.value(); return w.emit(ThumbInst { op: .Select, cc, a, b, imm, c, d }) }
+    let single: [ThumbOp; 5] = [.Clz, .Rbit, .Rev, .Rev16, .Copy]
+    if k == 16 { return w.emit(ThumbInst { op: single[w.below(5)], a }) }
+    if k == 17 { return w.emit(ThumbInst { op: .Sext, a, width: 1 + w.below(2) }) }
+    if k == 18 { let shift = w.below(31); let bits = 1 + w.below(31 - shift); return w.emit(ThumbInst { op: .Ubfx, a, shift, imm: bits }) }
+    let y = if b == THUMB_NONE { w.f.constant(imm) } else { b }
+    if k == 19 || k == 20 {
+        let some = w.emit(ThumbInst { op: .Or, a: y, imm: 1 })
+        let kinds: [ThumbOp; 4] = [.UDiv, .URem, .SDiv, .SRem]
+        return w.emit(ThumbInst { op: kinds[w.below(4)], a, b: some })
+    }
+    if k == 21 { return w.emit(ThumbInst { op: .Mul, a, b: y }) }
+    let signed = w.below(2) == 0
+    if k == 22 { return w.emit(ThumbInst { op: if w.below(2) == 0 { .AddCheck } else { .SubCheck }, a, b, imm, signed }) }
+    let c = w.value()
+    let d = w.value()
+    if k == 23 { let pair: [u32; 4] = [2, 3, 10, 11]; return w.emit(ThumbInst { op: .SetCcPair, cc: pair[w.below(4)], a, b: y, c, d }) }
+    let dst2 = w.f.reg()
+    let wide: [ThumbOp; 5] = [.MulWide, .AddPair, .SubPair, .AddPairCheck, .SubPairCheck]
+    let op = wide[w.below(5)]
+    let r = w.emit(if op is .MulWide { ThumbInst { op, dst2, a, b: y, signed } } else { ThumbInst { op, dst2, a, b: y, c, d, signed } })
+    w.keep(dst2)
+    r
+}
+
+priv fn Weaver.branch(mut w: Weaver, yes: u32, no: u32) {
+    let codes: [u32; 10] = [0, 1, 2, 3, 8, 9, 10, 11, 12, 13]
+    let a = w.value()
+    let mask = w.below(4) == 0
+    let cc = if mask { w.below(2) } else { codes[w.below(10)] }
+    let b = if w.below(2) == 0 { w.value() } else { THUMB_NONE }
+    let imm = if b == THUMB_NONE { w.literal() } else { 0 }
+    w.f.blocks[w.at.to_u64()].exit = ThumbExit { kind: .Branch, cc, a, b, imm, mask, yes, no }
+}
+
+priv fn Weaver.body(mut w: Weaver, depth: u32) {
+    for _ in 0..1 + w.below(5) {
+        let k = w.below(10)
+        if k < 6 || depth == 0 { let v = w.compute(); w.keep(v) }
+        else if k == 6 {
+            let a = w.value()
+            // Rare enough that most programs return.
+            w.f.blocks[w.at.to_u64()].insts.push(ThumbInst { op: .Guard, cc: 0, a, imm: w.below(9) })
+        } else if k < 9 || w.loops > 1 {
+            let yes = w.f.block()
+            let no = w.f.block()
+            let join = w.f.block()
+            w.branch(yes, if w.below(2) == 0 { join } else { no })
+            for side in [yes, no] {
+                w.at = side
+                w.body(depth - 1)
+                w.f.blocks[w.at.to_u64()].exit = thumb_jump(join)
+            }
+            w.at = join
+        } else {
+            let count = w.f.object(4, 4)
+            let head = w.f.block()
+            let inner = w.f.block()
+            let done = w.f.block()
+            let zero = w.f.constant(0)
+            w.f.blocks[w.at.to_u64()].insts.push(ThumbInst { op: .Store, obj: count, c: zero })
+            w.f.blocks[w.at.to_u64()].exit = thumb_jump(head)
+            w.at = head
+            let n = w.emit(ThumbInst { op: .Load, obj: count })
+            w.f.blocks[head.to_u64()].exit = ThumbExit { kind: .Branch, cc: 3, a: n, imm: w.below(6), yes: inner, no: done }
+            w.at = inner
+            w.loops += 1
+            w.body(depth - 1)
+            w.loops -= 1
+            let m = w.emit(ThumbInst { op: .Load, obj: count })
+            let next = w.emit(ThumbInst { op: .Add, a: m, imm: 1 })
+            w.f.blocks[w.at.to_u64()].insts.push(ThumbInst { op: .Store, obj: count, c: next })
+            w.f.blocks[w.at.to_u64()].exit = thumb_jump(head)
+            w.at = done
+        }
+    }
+}
+
+priv fn weave(seed: u64) -> ThumbIr {
+    let w = Weaver { f: ThumbIr { lanes: [.Core(0), .Core(1), .Core(2)] }, seed: seed.wrapping_mul(0x9E3779B97F4A7C15) | 1 }
+    for _ in 0..4 { let _ = w.below(2) }
+    let _ = w.f.block()
+    for _ in 0..WEAVER_CELLS { let _ = w.f.object(4, 4) }
+    let _ = w.f.object(32, 4)
+    let words: Vec<u32> = []
+    for k in 0u32..3 { words.push(w.emit(ThumbInst { op: .Param, imm: k })) }
+    for k in 3u32..WEAVER_CELLS { words.push(w.f.constant(k * 1000)) }
+    for k in 0u32..WEAVER_CELLS { w.f.blocks[0].insts.push(ThumbInst { op: .Store, obj: k, c: words[k.to_u64()] }) }
+    for k in 0u32..8 { w.f.blocks[0].insts.push(ThumbInst { op: .Store, obj: WEAVER_ARRAY, imm: 4 * k, c: words[(k % 5).to_u64()] }) }
+    w.body(3)
+    let total = w.emit(ThumbInst { op: .Load, obj: 0 })
+    for k in 1u32..WEAVER_CELLS { let v = w.emit(ThumbInst { op: .Load, obj: k }); let m = w.emit(ThumbInst { op: .Xor, a: total, b: v }); total = w.emit(ThumbInst { op: .Add, a: m, imm: k }) }
+    let sum = w.emit(ThumbInst { op: .Load, obj: WEAVER_ARRAY })
+    for k in 1u32..8 { let v = w.emit(ThumbInst { op: .Load, obj: WEAVER_ARRAY, imm: 4 * k }); sum = w.emit(ThumbInst { op: .Add, a: sum, b: v }) }
+    w.f.blocks[w.at.to_u64()].exit = ThumbExit { kind: .Return, a: total, b: sum }
+    thumb_prune(mut w.f)
+    w.f
+}
+
+priv const WEAVER_INPUTS: [[u32; 3]; 5] = [[0, 0, 0], [1, 2, 3], [0xffffffff, 0x80000000, 7], [0x7fffffff, 31, 32], [0x12345678, 0x9abcdef0, 0xff]]
+
+/// Compare every stage of one program. `pool` limits the allocator.
+priv fn machine_agrees(seed: u64, pool: u32) -> bool fails { BodyGap } {
+    let raw = weave(seed)
+    let tuned = raw.clone()
+    thumb_optimize(mut tuned)
+    let picked = tuned.clone()
+    let _ = thumb_select(mut picked)
+    let placed = picked.clone()
+    let homes = thumb_allocate(mut placed, pool, true)?
+    for args in WEAVER_INPUTS {
+        let want = machine_run(raw, [], args)
+        if machine_run(tuned, [], args) != want { fail BodyGap { reason: "seed $seed: optimizer" } }
+        if machine_run(picked, [], args) != want { fail BodyGap { reason: "seed $seed: selection" } }
+        if machine_run(placed, homes.color, args) != want { fail BodyGap { reason: "seed $seed: allocation" } }
+    }
+    true
+}
+
+priv fn machine_sweep(from_seed: u64, count: u64, pool: u32) -> str {
+    let bad = ""
+    for seed in from_seed..from_seed + count {
+        let _ = try { machine_agrees(seed, pool)? } catch { BodyGap { reason } => { bad.push("$reason; "); false } }
+    }
+    bad
+}
+
+test "Thumb optimizer, selector and allocator preserve random programs" {
+    assert machine_sweep(0, 150, 0x5fff) == ""
+}
+
+test "Thumb allocator preserves random programs with only eight registers" {
+    assert machine_sweep(1000, 80, 0xff) == ""
+}
+
+test "Thumb machine distinguishes programs that differ" {
+    // Guards the property itself: most programs must return, and inputs must matter.
+    let returned = 0u32
+    let varied = 0u32
+    for seed in 0u64..60 {
+        let f = weave(seed)
+        let first = machine_run(f, [], [0, 0, 0])
+        let second = machine_run(f, [], [0x12345678, 0x9abcdef0, 0xff])
+        if first is .Some && second is .Some { returned += 1 }
+        if first != second { varied += 1 }
+    }
+    assert returned > 25 && varied > 30
+}

@@ -1,0 +1,411 @@
+/// Word-level IR for the direct Thumb backend. Every virtual register holds 32
+/// bits. Lowering keeps BIR registers and slots as byte-addressed objects, and
+/// [[compiler.thumb_promote]] turns each unescaped cell into SSA values.
+namespace compiler
+
+/// No virtual register, object or block.
+priv const THUMB_NONE: u32 = 0xffffffff
+
+@derive(Copy, Eq, Hash)
+pub enum ThumbOp {
+    /// `dst` receives incoming ABI word `imm`.
+    Param,
+    /// Materialize `imm`. SSA passes keep constants out of blocks.
+    Const,
+    /// Address of `symbols[imm]`.
+    Symbol,
+    /// Address of `obj + imm`, or `a + imm`. The pointer reaches `width` bytes.
+    Object,
+    Copy,
+    Add, Sub, Rsb, Mul, And, Bic, Or, Xor,
+    /// The amount is the low byte. From 32 up, nothing but the sign remains.
+    /// An amount over 255 must have a low byte of at least 32.
+    Shl, Lsr, Asr,
+    /// Meaningless for a zero divisor, which lowering guards against first.
+    UDiv, SDiv, URem, SRem,
+    /// `c + a * b` and `c - a * b`.
+    Mla, Mls,
+    Clz, Rbit, Rev, Rev16,
+    /// Sign-extend the low `width` bytes.
+    Sext,
+    /// `imm` bits of `a` starting at bit `shift`.
+    Ubfx,
+    /// `dst2:dst = a * b`.
+    MulWide,
+    /// `dst2:dst = c:a` plus or minus `d:b`.
+    AddPair, SubPair,
+    /// Same as above. Trap when the 32-bit or 64-bit result does not fit.
+    AddCheck, SubCheck, AddPairCheck, SubPairCheck,
+    /// `dst = cc(a, b)` as 0 or 1.
+    SetCc,
+    /// `dst = cc(c:a, d:b)`. Only LT, GE, LO and HS survive a subtraction.
+    SetCcPair,
+    /// `dst = cc(a, b) ? c : d`.
+    Select,
+    /// Trap when `cc(a, b)` holds.
+    Guard,
+    Load, Store,
+    FAdd, FSub, FMul, FDiv, FCmp, FSqrt, FAbs, FromInt, ToInt,
+    /// `dst` = old value in memory, operand `b`. `shift` selects the operation.
+    Rmw,
+    /// `dst` = old value, `dst2` = success, in memory, expected `b`, desired `c`.
+    CmpXchg,
+    /// One fixed instruction, `imm`, with its second halfword above the first.
+    System,
+    ReadMask, WriteMask,
+    /// Site `imm` of `calls`.
+    Call,
+}
+
+/// `b` is the second operand unless absent, when `imm` replaces it. `shift`
+/// scales or shifts `b`. Memory adds `obj` or `a`, `imm` and shifted `b`.
+@derive(Copy, Eq, Hash)
+pub struct ThumbInst {
+    priv op: ThumbOp
+    priv dst: u32 = 0xffffffff
+    priv dst2: u32 = 0xffffffff
+    priv dst3: u32 = 0xffffffff
+    priv a: u32 = 0xffffffff
+    priv b: u32 = 0xffffffff
+    priv c: u32 = 0xffffffff
+    priv d: u32 = 0xffffffff
+    priv obj: u32 = 0xffffffff
+    priv imm: u32 = 0
+    priv shift: u32 = 0
+    priv width: u32 = 4
+    priv cc: u32 = 14
+    priv signed: bool = false
+    priv volatile: bool = false
+    /// Compare `a & b` with zero instead of subtracting.
+    priv mask: bool = false
+    /// Bytes an indexed access to `obj` can touch, counted from `imm`.
+    priv span: u32 = 0
+}
+
+@derive(Copy, Eq)
+pub enum ThumbExitKind { Jump, Branch, Return, Trap }
+
+/// `yes` is also the only successor of a jump. Return reads `a` through `d`.
+@derive(Copy)
+pub struct ThumbExit {
+    priv kind: ThumbExitKind = .Trap
+    priv a: u32 = 0xffffffff
+    priv b: u32 = 0xffffffff
+    priv c: u32 = 0xffffffff
+    priv d: u32 = 0xffffffff
+    priv imm: u32 = 0
+    priv shift: u32 = 0
+    priv cc: u32 = 14
+    priv mask: bool = false
+    priv yes: u32 = 0xffffffff
+    priv no: u32 = 0xffffffff
+}
+
+@derive(Copy)
+pub struct ThumbEdge {
+    priv from_bb: u32
+    priv value: u32
+}
+
+pub struct ThumbPhi {
+    priv dst: u32
+    priv args: Vec<ThumbEdge> = []
+}
+
+pub struct ThumbBlock {
+    priv phis: Vec<ThumbPhi> = []
+    priv insts: Vec<ThumbInst> = []
+    priv exit: ThumbExit = ThumbExit {}
+}
+
+@derive(Copy)
+pub struct ThumbObject {
+    priv size: u32
+    priv align: u32 = 4
+}
+
+/// A direct call names `symbol`. An indirect one passes `target` and `env`.
+pub struct ThumbCall {
+    priv def: u32 = 0xffffffff
+    priv symbol: str = ""
+    priv target: u32 = 0xffffffff
+    priv env: u32 = 0xffffffff
+    priv args: Vec<u32> = []
+    priv lanes: Vec<ThumbLane> = []
+    priv rets: Vec<u32> = []
+    priv fp: bool = false
+    priv stack: u32 = 0
+}
+
+pub struct ThumbIr {
+    priv def: u32 = 0
+    priv blocks: Vec<ThumbBlock> = []
+    priv regs: u32 = 0
+    /// Value of each register known to be a constant.
+    priv known: Vec<Option<u32>> = []
+    priv consts: Map<u32, u32> = Map.new()
+    priv objects: Vec<ThumbObject> = []
+    priv calls: Vec<ThumbCall> = []
+    priv symbols: Vec<str> = []
+    priv lanes: Vec<ThumbLane> = []
+    priv ret_fp: bool = false
+    /// An unsupported operation found where failure cannot propagate.
+    priv error: str = ""
+}
+
+pub fn ThumbIr.reg(mut f: ThumbIr) -> u32 {
+    let r = f.regs
+    f.regs += 1
+    f.known.push(.None)
+    r
+}
+
+/// The one register that stands for `value` in this function.
+pub fn ThumbIr.constant(mut f: ThumbIr, value: u32) -> u32 {
+    if f.consts.lookup(value) is .Some(r) { return r }
+    let r = f.reg()
+    f.known[r.to_u64()] = .Some(value)
+    f.consts.insert(value, r)
+    r
+}
+
+pub fn ThumbIr.constant_of(f: ThumbIr, r: u32) -> Option<u32> {
+    if r == THUMB_NONE { .None } else { f.known[r.to_u64()] }
+}
+
+pub fn ThumbIr.object(mut f: ThumbIr, size: u32, align: u32) -> u32 {
+    let id = f.objects.len().to_u32()
+    f.objects.push(ThumbObject { size, align })
+    id
+}
+
+pub fn ThumbIr.block(mut f: ThumbIr) -> u32 {
+    let id = f.blocks.len().to_u32()
+    f.blocks.push(ThumbBlock {})
+    id
+}
+
+priv fn thumb_jump(to: u32) -> ThumbExit { ThumbExit { kind: .Jump, yes: to } }
+
+priv fn thumb_push_reads(f: ThumbIr, i: ThumbInst, mut out: Vec<u32>) {
+    if i.a != THUMB_NONE { out.push(i.a) }
+    if i.b != THUMB_NONE { out.push(i.b) }
+    if i.c != THUMB_NONE { out.push(i.c) }
+    if i.d != THUMB_NONE { out.push(i.d) }
+    if i.op is .Call {
+        let k = i.imm.to_u64()
+        for r in f.calls[k].args { out.push(r) }
+        if f.calls[k].target != THUMB_NONE { out.push(f.calls[k].target); out.push(f.calls[k].env) }
+    }
+}
+
+priv fn thumb_push_writes(f: ThumbIr, i: ThumbInst, mut out: Vec<u32>) {
+    if i.dst != THUMB_NONE { out.push(i.dst) }
+    if i.dst2 != THUMB_NONE { out.push(i.dst2) }
+    if i.dst3 != THUMB_NONE { out.push(i.dst3) }
+    if i.op is .Call { for r in f.calls[i.imm.to_u64()].rets { if r != THUMB_NONE { out.push(r) } } }
+}
+
+priv fn thumb_push_exit_reads(e: ThumbExit, mut out: Vec<u32>) {
+    if e.a != THUMB_NONE { out.push(e.a) }
+    if e.b != THUMB_NONE { out.push(e.b) }
+    if e.c != THUMB_NONE { out.push(e.c) }
+    if e.d != THUMB_NONE { out.push(e.d) }
+}
+
+priv fn thumb_mapped(map: Vec<u32>, r: u32) -> u32 {
+    if r == THUMB_NONE || r.to_u64() >= map.len() { return r }
+    let cur = r
+    while map[cur.to_u64()] != cur { cur = map[cur.to_u64()] }
+    cur
+}
+
+/// Rename every operand. Definitions keep their names.
+priv fn thumb_map_reads(mut f: ThumbIr, mut i: ThumbInst, map: Vec<u32>) {
+    i.a = thumb_mapped(map, i.a)
+    i.b = thumb_mapped(map, i.b)
+    i.c = thumb_mapped(map, i.c)
+    i.d = thumb_mapped(map, i.d)
+    if i.op is .Call {
+        let k = i.imm.to_u64()
+        for j in 0..f.calls[k].args.len() { f.calls[k].args[j] = thumb_mapped(map, f.calls[k].args[j]) }
+        f.calls[k].target = thumb_mapped(map, f.calls[k].target)
+        f.calls[k].env = thumb_mapped(map, f.calls[k].env)
+    }
+}
+
+priv fn thumb_map_writes(mut f: ThumbIr, mut i: ThumbInst, map: Vec<u32>) {
+    i.dst = thumb_mapped(map, i.dst)
+    i.dst2 = thumb_mapped(map, i.dst2)
+    i.dst3 = thumb_mapped(map, i.dst3)
+    if i.op is .Call {
+        let k = i.imm.to_u64()
+        for j in 0..f.calls[k].rets.len() { f.calls[k].rets[j] = thumb_mapped(map, f.calls[k].rets[j]) }
+    }
+}
+
+priv fn thumb_map_exit(mut e: ThumbExit, map: Vec<u32>) {
+    e.a = thumb_mapped(map, e.a)
+    e.b = thumb_mapped(map, e.b)
+    e.c = thumb_mapped(map, e.c)
+    e.d = thumb_mapped(map, e.d)
+}
+
+/// No memory, flags, traps or system state: safe to drop, merge or move.
+priv fn thumb_pure(op: ThumbOp) -> bool {
+    !(op is .Param | .AddCheck | .SubCheck | .AddPairCheck | .SubPairCheck | .Guard | .Load | .Store | .Rmw
+        | .CmpXchg | .System | .ReadMask | .WriteMask | .Call)
+}
+
+/// Removable when no result is read. A volatile load is an effect by itself.
+priv fn thumb_droppable(i: ThumbInst) -> bool {
+    thumb_pure(i.op) || i.op is .Param | .ReadMask || (i.op is .Load && !i.volatile)
+}
+
+priv fn thumb_push_targets(e: ThumbExit, mut out: Vec<u32>) {
+    if e.kind is .Jump | .Branch { out.push(e.yes) }
+    if e.kind is .Branch && e.no != e.yes { out.push(e.no) }
+}
+
+/// Block graph facts. A dominator of [[THUMB_NONE]] marks an unreachable block.
+pub struct ThumbGraph {
+    priv order: Vec<u32> = []
+    priv preds: Vec<Vec<u32>> = []
+    priv idom: Vec<u32> = []
+    /// Preorder and postorder dominator tree clocks answer dominance directly.
+    priv enter: Vec<u32> = []
+    priv leave: Vec<u32> = []
+    priv depth: Vec<u32> = []
+    /// Innermost loop header, or [[THUMB_NONE]].
+    priv header: Vec<u32> = []
+}
+
+pub fn ThumbGraph.reachable(g: ThumbGraph, b: u32) -> bool { g.idom[b.to_u64()] != THUMB_NONE }
+
+pub fn ThumbGraph.dominates(g: ThumbGraph, a: u32, b: u32) -> bool {
+    g.enter[a.to_u64()] <= g.enter[b.to_u64()] && g.leave[b.to_u64()] <= g.leave[a.to_u64()]
+}
+
+priv fn thumb_postorder(f: ThumbIr) -> Vec<u32> {
+    let n = f.blocks.len()
+    let seen = Vec.filled(n, false)
+    let out: Vec<u32> = []
+    let stack: Vec<(u32, bool)> = [(0, false)]
+    let next: Vec<u32> = []
+    loop {
+        let (b, done) = stack.pop() ?? break
+        if done { out.push(b); continue }
+        if seen[b.to_u64()] { continue }
+        seen[b.to_u64()] = true
+        stack.push((b, true))
+        next.clear()
+        thumb_push_targets(f.blocks[b.to_u64()].exit, mut next)
+        for t in next { if !seen[t.to_u64()] { stack.push((t, false)) } }
+    }
+    out
+}
+
+/// Cooper, Harvey and Kennedy dominators, then natural loops per header.
+priv fn thumb_graph(f: ThumbIr) -> ThumbGraph {
+    let n = f.blocks.len()
+    let post = thumb_postorder(f)
+    let rank = Vec.filled(n, 0u32)
+    for i in 0..post.len() { rank[post[i].to_u64()] = i.to_u32() }
+    let g = ThumbGraph {
+        preds: [[] for _ in 0..n], idom: Vec.filled(n, THUMB_NONE),
+        enter: Vec.filled(n, 0u32), leave: Vec.filled(n, 0u32), depth: Vec.filled(n, 0u32), header: Vec.filled(n, THUMB_NONE),
+    }
+    let next: Vec<u32> = []
+    for i in 0..post.len() {
+        let b = post[post.len() - 1 - i]
+        g.order.push(b)
+        next.clear()
+        thumb_push_targets(f.blocks[b.to_u64()].exit, mut next)
+        for t in next { g.preds[t.to_u64()].push(b) }
+    }
+    g.idom[0] = 0
+    loop {
+        let changed = false
+        for i in 1..g.order.len() {
+            let b = g.order[i].to_u64()
+            let best = THUMB_NONE
+            for j in 0..g.preds[b].len() {
+                let p = g.preds[b][j]
+                if g.idom[p.to_u64()] == THUMB_NONE { continue }
+                if best == THUMB_NONE { best = p; continue }
+                while best != p {
+                    while rank[best.to_u64()] < rank[p.to_u64()] { best = g.idom[best.to_u64()] }
+                    while rank[p.to_u64()] < rank[best.to_u64()] { p = g.idom[p.to_u64()] }
+                }
+            }
+            if g.idom[b] != best { g.idom[b] = best; changed = true }
+        }
+        if !changed { break }
+    }
+    let kids: Vec<Vec<u32>> = [[] for _ in 0..n]
+    for i in 1..g.order.len() { kids[g.idom[g.order[i].to_u64()].to_u64()].push(g.order[i]) }
+    let clock = 0u32
+    let stack: Vec<(u32, bool)> = [(0, false)]
+    loop {
+        let (b, done) = stack.pop() ?? break
+        clock += 1
+        if done { g.leave[b.to_u64()] = clock; continue }
+        g.enter[b.to_u64()] = clock
+        stack.push((b, true))
+        for k in kids[b.to_u64()] { stack.push((k, false)) }
+    }
+    // Outer headers come first in reverse postorder, so inner ones overwrite.
+    for h in g.order {
+        let body = Vec.filled(n, false)
+        let work: Vec<u32> = []
+        for p in g.preds[h.to_u64()] { if g.dominates(h, p) { work.push(p) } }
+        if work.len() == 0 { continue }
+        body[h.to_u64()] = true
+        loop {
+            let b = work.pop() ?? break
+            if body[b.to_u64()] { continue }
+            body[b.to_u64()] = true
+            for p in g.preds[b.to_u64()] { work.push(p) }
+        }
+        for b in 0..n { if body[b] { g.depth[b] += 1; g.header[b] = h } }
+    }
+    g
+}
+
+/// Drop blocks no path reaches, renumber the rest in reverse postorder and
+/// remove phi arguments for vanished edges.
+priv fn thumb_prune(mut f: ThumbIr) {
+    let post = thumb_postorder(f)
+    let map = Vec.filled(f.blocks.len(), THUMB_NONE)
+    for i in 0..post.len() { map[post[post.len() - 1 - i].to_u64()] = i.to_u32() }
+    let preds: Vec<Vec<u32>> = [[] for _ in f.blocks]
+    let next: Vec<u32> = []
+    for b in post {
+        next.clear()
+        thumb_push_targets(f.blocks[b.to_u64()].exit, mut next)
+        for t in next { preds[t.to_u64()].push(b) }
+    }
+    let old = std.mem.take(mut f.blocks)
+    for i in 0..post.len() {
+        let b = post[post.len() - 1 - i].to_u64()
+        let block = std.mem.replace(mut old[b], ThumbBlock {})
+        if block.exit.yes != THUMB_NONE { block.exit.yes = map[block.exit.yes.to_u64()] }
+        if block.exit.no != THUMB_NONE { block.exit.no = map[block.exit.no.to_u64()] }
+        for phi in mut block.phis {
+            let args: Vec<ThumbEdge> = []
+            for e in phi.args {
+                if preds[b].contains(e.from_bb) { args.push(ThumbEdge { from_bb: map[e.from_bb.to_u64()], value: e.value }) }
+            }
+            phi.args = move args
+        }
+        f.blocks.push(move block)
+    }
+}
+
+/// The opposite ARM condition.
+priv fn thumb_inverse(cc: u32) -> u32 { cc ^ 1 }
+
+/// The condition after exchanging the operands of a comparison.
+priv fn thumb_swapped(cc: u32) -> u32 {
+    match cc { 2 => 9, 3 => 8, 8 => 3, 9 => 2, 10 => 13, 11 => 12, 12 => 11, 13 => 10, _ => cc }
+}

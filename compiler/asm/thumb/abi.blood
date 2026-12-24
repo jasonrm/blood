@@ -1,0 +1,300 @@
+/// AAPCS32-VFP lane placement shared by both sides of a call. Blood references
+/// cross as one address. Blood values and plain C records cross by value.
+namespace compiler
+
+@derive(Copy)
+pub enum ThumbLane { Core(u32), Single(u32), Stack(u32) }
+
+@derive(Copy)
+pub struct ThumbShape {
+    priv size: u32
+    priv pair: bool = false
+    priv fp: bool = false
+    priv signed: bool = false
+    priv address: bool = false
+    priv depth: u64 = 0
+    priv sret: bool = false
+}
+
+pub struct ThumbArgument {
+    priv shape: ThumbShape
+    priv lanes: Vec<ThumbLane> = []
+}
+
+pub struct ThumbSignature {
+    priv result: ThumbShape
+    priv args: Vec<ThumbArgument> = []
+    priv gp: u32 = 0
+    priv stack: u32 = 0
+    priv used: u32 = 0
+}
+
+priv fn thumb_value(m: BirModule, mut memo: AbiMemo, ty: u32) -> ThumbShape fails { BodyGap } {
+    let l = thumb_layout(m, mut memo, ty)?
+    if l.size > 4096 { fail BodyGap { reason: "Thumb ABI value exceeds 4096 bytes" } }
+    let v = ThumbShape { size: l.size.to_u32(), pair: l.align >= 8, depth: thin_depth(m, ty), sret: l.size > 4 }
+    match m.types[ty.to_u64()] {
+        .Scalar { scalar } => {
+            if scalar is .F16 { fail BodyGap { reason: "Thumb half float ABI" } }
+            v.signed = is_signed_int(scalar)
+            v.fp = scalar is .F32 | .F64
+            v.sret = false
+        }
+        .Struct { def } => {
+            v.pair = v.pair && aapcs_unadjusted_align(m, mut memo, def) >= 8
+            if l.size >= 4 && l.size <= 32 {
+                let s = leaves_of(m, mut memo, def)
+                v.fp = s.hfa && s.width == 0 && (s.lane is .F32 | .F64) && s.count <= 4 && s.count * s.size == l.size
+                if v.fp { v.pair = s.lane is .F64; v.sret = false }
+            }
+        }
+        .Simd => fail BodyGap { reason: "Thumb SIMD ABI" }
+        _ => ()
+    }
+    v
+}
+
+priv fn thumb_reference(m: BirModule, mut memo: AbiMemo, ty: u32, conv: ParamConvention) -> bool {
+    let pa = param_abi(m, mut memo, ty, conv)
+    pa is .RefPtr && !(pa is .RefPtr { via: .ThinView, .. })
+}
+
+priv fn thumb_add_argument(mut s: ThumbSignature, v: ThumbShape) {
+    let arg = ThumbArgument { shape: v }
+    let n = (v.size + 3) / 4
+    if v.fp {
+        let mask = (1u32 << n) - 1
+        let first = 0u32
+        while first + n <= 16 {
+            if (s.used & (mask << first)) == 0 {
+                s.used |= mask << first
+                for k in 0..n { arg.lanes.push(.Single(first + k)) }
+                s.args.push(arg)
+                return
+            }
+            first += if v.pair { 2u32 } else { 1u32 }
+        }
+        s.used = 65535
+    } else if v.pair && n > 0 {
+        s.gp = (s.gp + 1) & ~1u32
+    }
+    if !v.fp && s.stack > 0 && s.gp + n > 4 { s.gp = 4 }
+    if n > 0 && v.pair && (v.fp || s.gp >= 4) { s.stack = (s.stack + 7) & ~7u32 }
+    for k in 0..n {
+        if !v.fp && s.gp < 4 {
+            arg.lanes.push(.Core(s.gp))
+            s.gp += 1
+        } else {
+            arg.lanes.push(.Stack(s.stack))
+            s.stack += 4
+        }
+    }
+    s.args.push(arg)
+}
+
+priv fn thumb_signature(m: BirModule, mut memo: AbiMemo, ret: u32, params: Vec<BirFnParam>, foreign: bool) -> ThumbSignature fails { BodyGap } {
+    let result = thumb_value(m, mut memo, ret)?
+    let s = ThumbSignature { result }
+    if result.sret { s.gp = 1 }
+    for p in params {
+        if !foreign && thumb_reference(m, mut memo, p.ty, p.convention) {
+            thumb_add_argument(mut s, ThumbShape { size: 4, address: true, depth: thin_depth(m, p.ty) })
+        } else {
+            thumb_add_argument(mut s, thumb_value(m, mut memo, p.ty)?)
+        }
+    }
+    s
+}
+
+priv fn thumb_function_sig(m: BirModule, mut memo: AbiMemo, f: BirFunction) -> ThumbSignature fails { BodyGap } {
+    thumb_signature(m, mut memo, f.return_type, [BirFnParam { ty: p.ty, convention: p.convention } for p in f.params], false)?
+}
+
+priv fn thumb_site(m: BirModule, mut memo: AbiMemo, f: BirFunction, op: BirOp) -> ThumbSignature fails { BodyGap } {
+    match op {
+        .Call { callee, .. } => {
+            let i = fn_row(memo.functions, callee) ?? fail BodyGap { reason: "Thumb missing callee $callee" }
+            thumb_function_sig(m, mut memo, m.functions[i].function)?
+        }
+        .CallFn { callee, .. } => match m.types[f.reg_types[callee.to_u64()].to_u64()] {
+            .Fn { params, ret } | .Closure { params, ret, .. } => thumb_signature(m, mut memo, ret, params, false)?
+            _ => fail BodyGap { reason: "Thumb invalid indirect callee" }
+        }
+        .CCall { dst, args, sig, errno } => {
+            if !(sig.kind is .Plain) || errno is .Some || sig.errno || sig.variadic_from is .Some || sig.params.len() != args.len() ||
+                !(sig.ret is .Void | .Int | .Float | .StructVal) {
+                fail BodyGap { reason: "Thumb unsupported C signature for ${sig.symbol}" }
+            }
+            let params: Vec<BirFnParam> = []
+            for i in 0..args.len() {
+                if !(sig.params[i] is .Int | .Float | .StructVal) { fail BodyGap { reason: "Thumb unsupported C argument for ${sig.symbol}" } }
+                let ty = match args[i] {
+                    .ByValue { reg, .. } => f.reg_types[reg.to_u64()]
+                    .ByPlace { place, .. } => place_ty(f, place)
+                }
+                params.push(BirFnParam { ty, convention: .Move })
+            }
+            thumb_signature(m, mut memo, f.reg_types[dst.to_u64()], params, true)?
+        }
+        _ => fail BodyGap { reason: "Thumb expected call site" }
+    }
+}
+
+/// VMOV transfers one 32-bit lane. Double arguments use two adjacent lanes.
+priv fn thumb_vmov(mut a: ThumbAsm, to_core: bool, r: u32, s: u32) {
+    let op = if to_core { 0xee10u32 } else { 0xee00u32 }
+    a.w(op | (s >> 1), (r << 12) | 0x0a10 | ((s & 1) << 7))
+}
+
+/// Never over-read the last partial word of a record.
+pub fn ThumbBuild.fetch(mut b: ThumbBuild, p: ThumbPlace, left: u32, signed: bool) -> u32 {
+    if left == 3 {
+        let low = b.load(p, 2, false)
+        let high = b.load(p.plus(2), 1, false)
+        return b.emit(ThumbInst { op: .Or, a: low, b: high, shift: 16 })
+    }
+    b.load(p, std.num.min(left, 4u32), signed && left < 4)
+}
+
+pub fn ThumbBuild.deposit(mut b: ThumbBuild, p: ThumbPlace, left: u32, value: u32) {
+    if left == 3 {
+        b.store(p, 2, value)
+        let high = b.imm(.Lsr, value, 16)
+        b.store(p.plus(2), 1, high)
+        return
+    }
+    b.store(p, std.num.min(left, 4u32), value)
+}
+
+/// Give every slot its storage and unpack the incoming words. A reference
+/// parameter names its referent, so its slot becomes that address.
+pub fn ThumbBuild.enter(mut b: ThumbBuild, m: BirModule, mut memo: AbiMemo, f: BirFunction) fails { BodyGap } {
+    let s = thumb_function_sig(m, mut memo, f)?
+    b.ir.ret_fp = s.result.fp
+    for i in 0..f.slots.len() {
+        if f.slots[i].id.to_u64() != i { fail BodyGap { reason: "noncanonical Thumb slot IDs" } }
+        let l = thumb_layout(m, mut memo, f.slots[i].ty)?
+        if l.size > 0x100000 { fail BodyGap { reason: "Thumb stack slot exceeds 1 MiB" } }
+        let obj = b.ir.object(l.size.to_u32(), std.num.max(4u32, l.align.to_u32()))
+        b.slots.push(ThumbPlace { obj })
+    }
+    let k = 0u32
+    if s.result.sret {
+        b.ir.lanes.push(.Core(0))
+        b.sret = b.emit(ThumbInst { op: .Param, imm: 0 })
+        k = 1
+    }
+    for i in 0..s.args.len() {
+        let slot = f.params[i].slot.to_u64()
+        let shape = s.args[i].shape
+        for j in 0..s.args[i].lanes.len() {
+            b.ir.lanes.push(s.args[i].lanes[j])
+            let left = shape.size - 4 * j.to_u32()
+            let word = b.emit(ThumbInst { op: .Param, imm: k, width: if shape.size < 3 { shape.size } else { 4 }, signed: shape.signed })
+            k += 1
+            if shape.address { b.slots[slot] = ThumbPlace { base: word } }
+            else { b.deposit(b.slots[slot].plus(4 * j.to_u32()), left, word) }
+        }
+    }
+}
+
+pub fn ThumbBuild.finish_return(mut b: ThumbBuild, m: BirModule, mut memo: AbiMemo, f: BirFunction, value: u32) -> ThumbExit fails { BodyGap } {
+    let v = thumb_value(m, mut memo, f.return_type)?
+    let src = b.regs[value.to_u64()]
+    let exit = ThumbExit { kind: .Return }
+    if v.sret {
+        b.transfer(m, mut memo, ThumbPlace { base: b.sret }, src, f.return_type)?
+        return exit
+    }
+    if v.size > 0 { exit.a = b.fetch(src, v.size, v.signed) }
+    if v.size > 4 { exit.b = b.fetch(src.plus(4), v.size - 4, false) }
+    if v.size > 8 { exit.c = b.fetch(src.plus(8), v.size - 8, false) }
+    if v.size > 12 { exit.d = b.fetch(src.plus(12), v.size - 12, false) }
+    if v.size > 16 { fail BodyGap { reason: "Thumb f64 aggregate result" } }
+    exit
+}
+
+pub fn ThumbBuild.invoke(mut b: ThumbBuild, m: BirModule, mut memo: AbiMemo, f: BirFunction, op: BirOp, args: Vec<BirCallArg>, dst: u32) fails { BodyGap } {
+    let s = thumb_site(m, mut memo, f, op)?
+    if s.args.len() != args.len() { fail BodyGap { reason: "Thumb call arity mismatch" } }
+    let to = b.regs[dst.to_u64()]
+    let site = ThumbCall { fp: s.result.fp, stack: s.stack }
+    if s.result.sret {
+        let out = b.address(to, s.result.size)
+        site.args.push(out)
+        site.lanes.push(.Core(0))
+    }
+    for i in 0..args.len() {
+        let shape = s.args[i].shape
+        if shape.size == 0 { continue }
+        let (p, ty) = match args[i] {
+            .ByValue { reg, .. } => (b.regs[reg.to_u64()], f.reg_types[reg.to_u64()])
+            .ByPlace { place, .. } => b.place(m, mut memo, f, place)?
+        }
+        while thin_depth(m, ty) > shape.depth {
+            let .View { elem } = m.types[ty.to_u64()] else { fail BodyGap { reason: "Thumb invalid view argument" } }
+            let base = b.load(p, 4, false)
+            p = ThumbPlace { base }
+            ty = elem
+        }
+        let size = thumb_layout(m, mut memo, ty)?.size
+        if !shape.address && size != shape.size.to_u64() { fail BodyGap { reason: "Thumb argument size mismatch at argument $i" } }
+        for j in 0..s.args[i].lanes.len() {
+            let off = 4 * j.to_u32()
+            let word = if shape.address { b.address(p, size.to_u32()) } else { b.fetch(p.plus(off), shape.size - off, shape.signed) }
+            site.args.push(word)
+            site.lanes.push(s.args[i].lanes[j])
+        }
+    }
+    match op {
+        .Call { callee, .. } => { site.def = callee; site.symbol = thumb_name(m, callee) }
+        .CallFn { callee, .. } => {
+            let at = b.regs[callee.to_u64()]
+            site.target = b.load(at, 4, false)
+            site.env = b.load(at.plus(4), 4, false)
+        }
+        .CCall { sig, .. } => site.symbol = sig.symbol.clone()
+        _ => fail BodyGap { reason: "Thumb expected call" }
+    }
+    if !s.result.sret { for _ in 0..((s.result.size + 3) / 4) { site.rets.push(b.ir.reg()) } }
+    let rets = site.rets.clone()
+    b.push(ThumbInst { op: .Call, imm: b.ir.calls.len().to_u32() })
+    b.ir.calls.push(move site)
+    for j in 0..rets.len() {
+        let off = 4 * j.to_u32()
+        b.deposit(to.plus(off), s.result.size - off, rets[j])
+    }
+}
+
+/// `{ address, null }`: a code pointer or symbol without an environment.
+pub fn ThumbBuild.symbol(mut b: ThumbBuild, dst: u32, name: str) {
+    let id = b.ir.symbols.len().to_u32()
+    b.ir.symbols.push(name.clone())
+    let r = b.emit(ThumbInst { op: .Symbol, imm: id })
+    let zero = b.ir.constant(0)
+    let to = b.regs[dst.to_u64()]
+    b.store(to, 4, r)
+    b.store(to.plus(4), 4, zero)
+}
+
+pub fn ThumbBuild.call(mut b: ThumbBuild, m: BirModule, mut memo: AbiMemo, f: BirFunction, op: BirOp) -> bool fails { BodyGap } {
+    match op {
+        .MakeFn { dst, code, captures } => {
+            if captures.len() > 0 { fail BodyGap { reason: "Thumb heap closure" } }
+            b.symbol(dst, thumb_name(m, code))
+        }
+        .MakeStackFn { dst, code, captures } => {
+            if captures.len() > 0 { fail BodyGap { reason: "Thumb closure environment" } }
+            b.symbol(dst, thumb_name(m, code))
+        }
+        .CCall { dst, sig, args, .. } => {
+            if sig.kind is .Address {
+                if thumb_layout(m, mut memo, f.reg_types[dst.to_u64()])?.size != 8 { fail BodyGap { reason: "Thumb symbol requires a transparent address" } }
+                b.symbol(dst, sig.symbol)
+            } else { b.invoke(m, mut memo, f, op, args, dst)? }
+        }
+        .Call { dst, args, .. } | .CallFn { dst, args, .. } => b.invoke(m, mut memo, f, op, args, dst)?
+        _ => return false
+    }
+    true
+}

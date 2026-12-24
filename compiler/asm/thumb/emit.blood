@@ -1,0 +1,708 @@
+/// Lay out blocks, predicate short arms and encode allocated instructions.
+namespace compiler
+
+pub struct ThumbEmit {
+    priv a: ThumbAsm = ThumbAsm {}
+    priv f: ThumbIr
+    priv homes: ThumbHomes
+    /// SP offset of each object.
+    priv at: Vec<u32> = []
+    priv saved: u32 = 0
+    priv frame: u32 = 0
+    priv trap: u32 = 0
+    priv trapped: bool = false
+    /// Register whose sign and zeroness the flags describe.
+    priv flags: Option<u32> = .None
+    /// The next instruction tests this result against zero.
+    priv want: bool = false
+    /// Inside an IT block 16-bit data processing leaves flags alone.
+    priv quiet: bool = false
+}
+
+pub fn ThumbEmit.r(e: ThumbEmit, v: u32) -> u32 { if v == THUMB_NONE { 15 } else { e.homes.color[v.to_u64()] } }
+
+/// Record what a flag-setting instruction leaves behind.
+pub fn ThumbEmit.sets(mut e: ThumbEmit, rd: u32) { e.flags = if e.quiet { .None } else { .Some(rd) } }
+
+/// Second operand of a 32-bit data processing instruction.
+pub fn ThumbEmit.dp(mut e: ThumbEmit, op: u32, rd: u32, rn: u32, rm: u32, shift: u32) {
+    e.a.dp_reg(op, e.want, rd, rn, rm, shift >> 5, shift & 31)
+    if e.want { e.sets(rd) }
+}
+
+pub fn ThumbEmit.dpi(mut e: ThumbEmit, op: u32, rd: u32, rn: u32, imm: u32) {
+    e.a.dp_imm(op, e.want, rd, rn, imm)
+    if e.want { e.sets(rd) }
+}
+
+/// Two-operand 16-bit form `rd = rd op rm`, when registers allow.
+pub fn ThumbEmit.two(mut e: ThumbEmit, bits: u32, rd: u32, rn: u32, rm: u32, commutes: bool) -> bool {
+    if rd > 7 || rn > 7 || rm > 7 { return false }
+    if rd == rn { e.a.h(bits | (rm << 3) | rd) }
+    else if commutes && rd == rm { e.a.h(bits | (rn << 3) | rd) }
+    else { return false }
+    e.sets(rd)
+    true
+}
+
+pub fn ThumbEmit.add(mut e: ThumbEmit, rd: u32, rn: u32, imm: u32) {
+    let down = 0u32.wrapping_sub(imm)
+    let small = rd < 8 && rn < 8 && imm != 0 && (imm < 8 || down < 8 || (rd == rn && (imm < 256 || down < 256)))
+    if e.want && !small && (thumb_expand(imm) is .Some || thumb_expand(down) is .Some) {
+        if thumb_expand(imm) is .Some { e.dpi(THUMB_ADD, rd, rn, imm) } else { e.dpi(THUMB_SUB, rd, rn, down) }
+        return
+    }
+    if !e.a.add_imm(rd, rn, imm) { e.a.error = "Thumb addend is not encodable" }
+    if small { e.sets(rd) }
+}
+
+pub fn ThumbEmit.shift(mut e: ThumbEmit, kind: u32, rd: u32, rm: u32, n: u32) {
+    let small = rd < 8 && rm < 8
+    if small || !e.want { e.a.shift_imm(kind, rd, rm, n) } else { e.a.dp_reg(THUMB_ORR, true, rd, 15, rm, kind, n) }
+    if small || e.want { e.sets(rd) }
+}
+
+pub fn ThumbEmit.alu(mut e: ThumbEmit, i: ThumbInst) {
+    let rd = e.r(i.dst)
+    let rn = e.r(i.a)
+    if i.b != THUMB_NONE {
+        let rm = e.r(i.b)
+        if i.shift == 0 {
+            let narrow = match i.op {
+                .Add => {
+                    if rd < 8 && rn < 8 && rm < 8 { e.a.h(0x1800 | (rm << 6) | (rn << 3) | rd); e.sets(rd); true }
+                    else if e.want || (rd != rn && rd != rm) { false }
+                    else { let o = if rd == rn { rm } else { rn }; e.a.h(0x4400 | ((rd & 8) << 4) | (o << 3) | (rd & 7)); true }
+                }
+                .Sub => if rd < 8 && rn < 8 && rm < 8 { e.a.h(0x1A00 | (rm << 6) | (rn << 3) | rd); e.sets(rd); true } else { false }
+                .And => e.two(0x4000, rd, rn, rm, true)
+                .Bic => e.two(0x4380, rd, rn, rm, false)
+                .Or => e.two(0x4300, rd, rn, rm, true)
+                .Xor => e.two(0x4040, rd, rn, rm, true)
+                .Shl => e.two(0x4080, rd, rn, rm, false)
+                .Lsr => e.two(0x40C0, rd, rn, rm, false)
+                .Asr => e.two(0x4100, rd, rn, rm, false)
+                _ => false
+            }
+            if narrow { return }
+        }
+        match i.op {
+            .Add => e.dp(THUMB_ADD, rd, rn, rm, i.shift)
+            .Sub => e.dp(THUMB_SUB, rd, rn, rm, i.shift)
+            .Rsb => e.dp(THUMB_RSB, rd, rn, rm, i.shift)
+            .And => e.dp(THUMB_AND, rd, rn, rm, i.shift)
+            .Bic => e.dp(THUMB_BIC, rd, rn, rm, i.shift)
+            .Or => e.dp(THUMB_ORR, rd, rn, rm, i.shift)
+            .Xor => e.dp(THUMB_EOR, rd, rn, rm, i.shift)
+            .Shl | .Lsr | .Asr => {
+                let kind: u32 = if i.op is .Shl { 0 } else if i.op is .Lsr { 1 } else { 2 }
+                e.a.w(0xFA00 | (kind << 5) | (if e.want { 16 } else { 0 }) | rn, 0xF000 | (rd << 8) | rm)
+                if e.want { e.sets(rd) }
+            }
+            _ => e.a.error = "invalid Thumb data processing"
+        }
+        return
+    }
+    let k = i.imm
+    match i.op {
+        .Add => e.add(rd, rn, k)
+        .Rsb => if k == 0 && rd < 8 && rn < 8 { e.a.h(0x4240 | (rn << 3) | rd); e.sets(rd) } else { e.dpi(THUMB_RSB, rd, rn, k) }
+        .And => {
+            if (k == 255 || k == 65535) && !e.want {
+                if rd < 8 && rn < 8 { e.a.h((if k == 255 { 0xB2C0u32 } else { 0xB280 }) | (rn << 3) | rd) }
+                else { e.a.w(if k == 255 { 0xFA5F } else { 0xFA1F }, 0xF080 | (rd << 8) | rn) }
+            } else if thumb_expand(k) is .Some { e.dpi(THUMB_AND, rd, rn, k) }
+            else if thumb_expand(~k) is .Some { e.dpi(THUMB_BIC, rd, rn, ~k) }
+            else { e.a.w(0xF3C0 | rn, (rd << 8) | 15) }
+        }
+        .Or => if thumb_expand(k) is .Some { e.dpi(THUMB_ORR, rd, rn, k) } else { e.dpi(THUMB_ORN, rd, rn, ~k) }
+        .Xor => {
+            if k != 0xffffffff { e.dpi(THUMB_EOR, rd, rn, k) }
+            else if rd < 8 && rn < 8 { e.a.h(0x43C0 | (rn << 3) | rd); e.sets(rd) }
+            else { e.dp(THUMB_ORN, rd, 15, rn, 0) }
+        }
+        .Shl => e.shift(0, rd, rn, k)
+        .Lsr => e.shift(1, rd, rn, k)
+        .Asr => e.shift(2, rd, rn, k)
+        _ => e.a.error = "invalid Thumb immediate operation"
+    }
+}
+
+/// `dies`: the first operand is dead after this test, so it may be shifted away.
+pub fn ThumbEmit.test(mut e: ThumbEmit, t: ThumbTest, dies: bool) -> u32 {
+    let rn = e.r(t.a)
+    let had = e.flags
+    e.flags = .None
+    if t.mask {
+        if t.b != THUMB_NONE {
+            let rm = e.r(t.b)
+            if t.shift == 0 && rn < 8 && rm < 8 { e.a.h(0x4200 | (rm << 3) | rn) } else { e.a.dp_reg(THUMB_AND, true, 15, rn, rm, t.shift >> 5, t.shift & 31) }
+            return t.cc
+        }
+        let one = t.imm.popcount() == 1
+        if dies && rn < 8 && (one || t.imm == thumb_low_mask(t.imm.popcount())) && t.imm != 0xffffffff {
+            let n = t.imm.leading_zeros()
+            if n == 0 { e.a.h(0x2800 | (rn << 8)) } else { e.a.shift_imm(0, rn, rn, n) }
+            return if one { if t.cc == 0 { 5 } else { 4 } } else { t.cc }
+        }
+        if thumb_expand(t.imm) is .Some { e.a.dp_imm(THUMB_AND, true, 15, rn, t.imm) } else { e.a.error = "Thumb test is not encodable" }
+        return t.cc
+    }
+    if t.b != THUMB_NONE {
+        if t.shift == 0 { e.a.cmp_reg(rn, e.r(t.b), 0) } else { e.a.dp_reg(THUMB_SUB, true, 15, rn, e.r(t.b), t.shift >> 5, t.shift & 31) }
+        return t.cc
+    }
+    if t.imm == 0 && had == .Some(rn) {
+        match t.cc { 0 | 1 | 4 | 5 => return t.cc, 10 => return 5, 11 => return 4, _ => () }
+    }
+    e.a.cmp_imm(rn, t.imm)
+    t.cc
+}
+
+/// `rd = cond ? 1 : 0` from flags.
+pub fn ThumbEmit.truth(mut e: ThumbEmit, cc: u32, rd: u32) {
+    e.a.h(0xBF00 | (cc << 4) | (if cc & 1 == 0 { 12 } else { 4 }))
+    e.a.imm(rd, 1)
+    e.a.imm(rd, 0)
+    e.flags = .None
+}
+
+pub fn ThumbEmit.setcc(mut e: ThumbEmit, i: ThumbInst) {
+    let rd = e.r(i.dst)
+    let rn = e.r(i.a)
+    let plain = i.b == THUMB_NONE && !i.mask && i.imm == 0
+    if plain && i.cc == 0 {
+        e.a.w(0xFAB0 | rn, 0xF080 | (rd << 8) | rn)
+        e.shift(1, rd, rd, 5)
+        return
+    }
+    if i.mask && i.b == THUMB_NONE && i.imm.popcount() == 1 && i.cc == 1 {
+        let n = i.imm.trailing_zeros()
+        if n == 31 { e.shift(1, rd, rn, 31) } else { e.a.w(0xF3C0 | rn, ((n >> 2) << 12) | (rd << 8) | ((n & 3) << 6)) }
+        return
+    }
+    let cc = e.test(thumb_test(i), false)
+    if plain && cc == 1 && rd == rn {
+        e.a.h(0xBF18)
+        e.a.imm(rd, 1)
+        return
+    }
+    e.truth(cc, rd)
+}
+
+pub fn ThumbEmit.fault(mut e: ThumbEmit, cc: u32) {
+    e.trapped = true
+    e.a.branch(cc, e.trap)
+}
+
+pub fn ThumbEmit.access(mut e: ThumbEmit, i: ThumbInst) {
+    let access: ThumbAccess = if i.op is .Store { .Store } else if i.signed { .LoadSigned } else { .Load }
+    let rt = e.r(if access is .Store { i.c } else { i.dst })
+    let (rn, off) = if i.obj != THUMB_NONE { (13u32, e.at[i.obj.to_u64()] + i.imm) } else { (e.r(i.a), i.imm) }
+    if i.b == THUMB_NONE { e.a.mem(access, rt, rn, off, i.width); return }
+    if off != 0 { e.a.error = "Thumb indexed access has an offset" }
+    e.a.mem_reg(access, rt, rn, e.r(i.b), i.shift, i.width)
+}
+
+/// Base register and byte offset of an exclusive access.
+pub fn ThumbEmit.exclusive(e: ThumbEmit, i: ThumbInst) -> (u32, u32) {
+    if i.obj != THUMB_NONE { (13, e.at[i.obj.to_u64()] + i.imm) } else { (e.r(i.a), i.imm) }
+}
+
+pub fn ThumbEmit.reserve(mut e: ThumbEmit, load: bool, rn: u32, off: u32, rt: u32, status: u32, width: u32) {
+    if width == 4 {
+        if off > 1020 || off % 4 != 0 { e.a.error = "Thumb exclusive offset" }
+        if load { e.a.w(0xE850 | rn, (rt << 12) | 0xF00 | (off >> 2)) } else { e.a.w(0xE840 | rn, (rt << 12) | (status << 8) | (off >> 2)) }
+        return
+    }
+    if off != 0 { e.a.error = "Thumb narrow exclusive offset" }
+    let half: u32 = if width == 2 { 16 } else { 0 }
+    if load { e.a.w(0xE8D0 | rn, (rt << 12) | 0xF4F | half) } else { e.a.w(0xE8C0 | rn, (rt << 12) | 0xF40 | half | status) }
+}
+
+pub fn ThumbEmit.rmw(mut e: ThumbEmit, i: ThumbInst) {
+    let (rn, off) = e.exclusive(i)
+    let old = e.r(i.dst)
+    let next = e.r(i.dst2)
+    let status = e.r(i.dst3)
+    let rm = e.r(i.b)
+    let again = e.a.label()
+    e.a.bind(again)
+    e.reserve(true, rn, off, old, 0, i.width)
+    let kind: Option<ThumbOp> = match i.shift { 1 => .Some(.Add), 2 => .Some(.Sub), 3 => .Some(.And), 4 => .Some(.Or), 5 => .Some(.Xor), _ => .None }
+    let value = rm
+    if kind is .Some(op) { e.alu(ThumbInst { op, dst: i.dst2, a: i.dst, b: i.b }); value = next }
+    e.reserve(false, rn, off, value, status, i.width)
+    e.a.cmp_imm(status, 0)
+    e.a.branch(1, again)
+    e.flags = .None
+}
+
+pub fn ThumbEmit.exchange(mut e: ThumbEmit, i: ThumbInst) {
+    let (rn, off) = e.exclusive(i)
+    let ok = e.r(i.dst2)
+    let status = e.r(i.dst3)
+    let again = e.a.label()
+    let miss = e.a.label()
+    let done = e.a.label()
+    e.a.bind(again)
+    e.reserve(true, rn, off, e.r(i.dst), 0, i.width)
+    e.a.cmp_reg(e.r(i.dst), e.r(i.b), 0)
+    e.a.branch(1, miss)
+    e.reserve(false, rn, off, e.r(i.c), status, i.width)
+    e.a.cmp_imm(status, 0)
+    e.a.branch(1, again)
+    e.a.imm(ok, 1)
+    e.a.branch(14, done)
+    e.a.bind(miss)
+    e.a.w(0xF3BF, 0x8F2F)
+    e.a.imm(ok, 0)
+    e.a.bind(done)
+    e.flags = .None
+}
+
+/// Single-precision values travel through s0 and s1.
+pub fn ThumbEmit.float(mut e: ThumbEmit, i: ThumbInst) {
+    thumb_vmov(mut e.a, false, e.r(i.a), 0)
+    if i.b != THUMB_NONE { thumb_vmov(mut e.a, false, e.r(i.b), 1) }
+    let (first, second): (u32, u32) = match i.op {
+        .FAdd => (0xEE30, 0x0A20)
+        .FSub => (0xEE30, 0x0A60)
+        .FMul => (0xEE20, 0x0A20)
+        .FDiv => (0xEE80, 0x0A20)
+        .FCmp => (0xEEB4, 0x0A60)
+        .FSqrt => (0xEEB1, 0x0AC0)
+        .FAbs => (0xEEB0, 0x0AC0)
+        .FromInt => (0xEEB8, if i.signed { 0x0AC0 } else { 0x0A40 })
+        _ => (if i.signed { 0xEEBD } else { 0xEEBC }, 0x0AC0)
+    }
+    e.a.w(first, second)
+    if i.op is .FCmp {
+        e.a.w(0xEEF1, 0xFA10)
+        e.truth(i.cc, e.r(i.dst))
+    } else { thumb_vmov(mut e.a, true, e.r(i.dst), 0) }
+}
+
+/// Move words to their ABI registers at once. Sources are registers or
+/// constants, which load after every register has left.
+pub fn ThumbEmit.shuffle(mut e: ThumbEmit, moves: Vec<(u32, u32)>, loads: Vec<(u32, u32)>) {
+    let left: Vec<(u32, u32)> = [(d, s) for (d, s) in moves if d != s]
+    while left.len() > 0 {
+        let ready = Option<u64>.None
+        for k in 0..left.len() {
+            let busy = false
+            for (_, s) in left { if s == left[k].0 { busy = true } }
+            if !busy { ready = .Some(k) }
+        }
+        if ready is .Some(k) {
+            e.a.mov(left[k].0, left[k].1)
+            left = [left[j] for j in 0..left.len() if j != k]
+            continue
+        }
+        // Every destination still feeds another move: exchange one pair.
+        let (d, s) = left[0]
+        e.a.dp_reg(THUMB_EOR, false, d, d, s, 0, 0)
+        e.a.dp_reg(THUMB_EOR, false, s, d, s, 0, 0)
+        e.a.dp_reg(THUMB_EOR, false, d, d, s, 0, 0)
+        left = [(x, if y == d { s } else if y == s { d } else { y }) for (x, y) in left]
+        left = [(x, y) for (x, y) in left if x != y]
+    }
+    for (d, v) in loads { e.a.imm(d, v) }
+    e.flags = .None
+}
+
+/// `last`: nothing runs after this call, so it may be a plain branch.
+pub fn ThumbEmit.call(mut e: ThumbEmit, i: ThumbInst, last: bool) {
+    let c = e.f.calls[i.imm.to_u64()].clone()
+    let moves: Vec<(u32, u32)> = []
+    let loads: Vec<(u32, u32)> = []
+    for k in 0..c.args.len() {
+        let v = e.f.constant_of(c.args[k])
+        match c.lanes[k] {
+            .Core(r) => if v is .Some(bits) { loads.push((r, bits)) } else { moves.push((r, e.r(c.args[k]))) }
+            .Single(s) => {
+                thumb_vmov(mut e.a, false, e.r(c.args[k]), s)
+            }
+            .Stack(off) => e.a.mem(.Store, e.r(c.args[k]), 13, off, 4)
+        }
+    }
+    if c.target != THUMB_NONE {
+        moves.push((14, e.r(c.target)))
+        if e.f.constant_of(c.env) is .Some(bits) { loads.push((12, bits)) } else { moves.push((12, e.r(c.env))) }
+    }
+    e.shuffle(moves, loads)
+    if c.target != THUMB_NONE { e.a.h(0x47F0) }
+    else if last && c.stack == 0 && e.frame == 0 { e.a.jump(c.symbol) }
+    else { e.a.call(c.symbol) }
+    let back: Vec<(u32, u32)> = []
+    for k in 0..c.rets.len() {
+        if c.rets[k] == THUMB_NONE || e.homes.color[c.rets[k].to_u64()] == THUMB_NONE { continue }
+        if c.fp { thumb_vmov(mut e.a, true, e.r(c.rets[k]), k.to_u32()) } else { back.push((e.r(c.rets[k]), k.to_u32())) }
+    }
+    e.shuffle(back, [])
+}
+
+/// Encode one instruction. `dies`: its first operand is not read again.
+pub fn ThumbEmit.inst(mut e: ThumbEmit, i: ThumbInst, dies: bool) {
+    let rd = e.r(i.dst)
+    let rn = e.r(i.a)
+    let keep = if e.flags == .Some(rd) { Option<u32>.None } else { e.flags }
+    e.flags = if thumb_calm(i) { keep } else { .None }
+    match i.op {
+        .Add | .Sub | .Rsb | .And | .Bic | .Or | .Xor | .Shl | .Lsr | .Asr => e.alu(i)
+        .Copy => e.a.mov(rd, rn)
+        .Const => e.a.imm(rd, i.imm)
+        .Symbol => e.a.symbol(rd, e.f.symbols[i.imm.to_u64()])
+        .Object => if !e.a.add_imm(rd, 13, e.at[i.obj.to_u64()] + i.imm) { e.a.error = "Thumb frame address" }
+        .Load | .Store => e.access(i)
+        .Mul => {
+            let rm = e.r(i.b)
+            if !e.two(0x4340, rd, rn, rm, true) { e.a.w(0xFB00 | rn, 0xF000 | (rd << 8) | rm) }
+        }
+        .Mla => e.a.w(0xFB00 | rn, (e.r(i.c) << 12) | (rd << 8) | e.r(i.b))
+        .Mls => e.a.w(0xFB00 | rn, (e.r(i.c) << 12) | (rd << 8) | 16 | e.r(i.b))
+        .UDiv => e.a.w(0xFBB0 | rn, 0xF0F0 | (rd << 8) | e.r(i.b))
+        .SDiv => e.a.w(0xFB90 | rn, 0xF0F0 | (rd << 8) | e.r(i.b))
+        .Clz => e.a.w(0xFAB0 | rn, 0xF080 | (rd << 8) | rn)
+        .Rbit => e.a.w(0xFA90 | rn, 0xF0A0 | (rd << 8) | rn)
+        .Rev | .Rev16 => {
+            let half: u32 = if i.op is .Rev16 { 1 } else { 0 }
+            if rd < 8 && rn < 8 { e.a.h(0xBA00 | (half << 6) | (rn << 3) | rd) } else { e.a.w(0xFA90 | rn, 0xF080 | (half << 4) | (rd << 8) | rn) }
+        }
+        .Sext => {
+            if rd < 8 && rn < 8 { e.a.h((if i.width == 1 { 0xB240u32 } else { 0xB200 }) | (rn << 3) | rd) }
+            else { e.a.w(if i.width == 1 { 0xFA4F } else { 0xFA0F }, 0xF080 | (rd << 8) | rn) }
+        }
+        .Ubfx => {
+            if i.shift + i.imm >= 32 { e.shift(1, rd, rn, i.shift) }
+            else { e.a.w(0xF3C0 | rn, ((i.shift >> 2) << 12) | (rd << 8) | ((i.shift & 3) << 6) | (i.imm - 1)) }
+        }
+        .MulWide => e.a.w((if i.signed { 0xFB80u32 } else { 0xFBA0 }) | rn, (rd << 12) | (e.r(i.dst2) << 8) | e.r(i.b))
+        .AddPair | .SubPair | .AddPairCheck | .SubPairCheck => {
+            let add = i.op is .AddPair | .AddPairCheck
+            let check = i.op is .AddPairCheck | .SubPairCheck
+            e.a.dp_reg(if add { THUMB_ADD } else { THUMB_SUB }, true, rd, rn, e.r(i.b), 0, 0)
+            e.a.dp_reg(if add { THUMB_ADC } else { THUMB_SBC }, check, e.r(i.dst2), e.r(i.c), e.r(i.d), 0, 0)
+            if check { e.fault(if i.signed { 6 } else if add { 2 } else { 3 }) }
+        }
+        .AddCheck | .SubCheck => {
+            let op = if i.op is .AddCheck { THUMB_ADD } else { THUMB_SUB }
+            if i.b != THUMB_NONE { e.a.dp_reg(op, true, rd, rn, e.r(i.b), 0, 0) } else { e.a.dp_imm(op, true, rd, rn, i.imm) }
+            e.fault(if i.signed { 6 } else if i.op is .AddCheck { 2 } else { 3 })
+        }
+        .SetCc => e.setcc(i)
+        .SetCcPair => {
+            e.a.cmp_reg(rn, e.r(i.b), 0)
+            e.a.dp_reg(THUMB_SBC, true, rd, e.r(i.c), e.r(i.d), 0, 0)
+            e.truth(i.cc, rd)
+        }
+        .Guard => {
+            e.flags = keep
+            let cc = e.test(thumb_test(i), dies)
+            e.fault(cc)
+        }
+        .FAdd | .FSub | .FMul | .FDiv | .FCmp | .FSqrt | .FAbs | .FromInt | .ToInt => e.float(i)
+        .Rmw => e.rmw(i)
+        .CmpXchg => e.exchange(i)
+        .System => if i.imm > 65535 { e.a.w(i.imm >> 16, i.imm & 65535) } else { e.a.h(i.imm) }
+        .ReadMask => e.a.w(0xF3EF, 0x8010 | (rd << 8))
+        .WriteMask => e.a.w(0xF380 | rn, 0x8810)
+        .Param => ()
+        _ => e.a.error = "Thumb instruction survived selection"
+    }
+}
+
+/// Bytes of `i` as one predicable instruction, if it is one.
+pub fn ThumbEmit.predicable(mut e: ThumbEmit, i: ThumbInst) -> bool {
+    if !(i.op is .Add | .Sub | .Rsb | .And | .Bic | .Or | .Xor | .Shl | .Lsr | .Asr | .Copy | .Const | .Load | .Store | .Mul | .Mla | .Clz | .Sext | .Ubfx | .Object) { return false }
+    let kept = std.mem.replace(mut e.a, ThumbAsm {})
+    let flags = e.flags
+    e.quiet = true
+    e.inst(i, false)
+    e.quiet = false
+    e.flags = flags
+    let probe = std.mem.replace(mut e.a, move kept)
+    let n = probe.code.len()
+    probe.error == "" && (n == 2 || (n == 4 && probe.code[1] >= 0xE8))
+}
+
+/// Instructions that emit nothing disappear before layout.
+priv fn thumb_real(e: ThumbEmit, i: ThumbInst) -> bool { !(i.op is .Copy && e.r(i.dst) == e.r(i.a)) }
+
+@derive(Copy)
+pub struct ThumbArms {
+    priv yes: u32
+    priv no: u32
+    priv join: u32
+}
+
+/// The arms of a short branch whose sides meet again.
+pub fn ThumbEmit.arms(mut e: ThumbEmit, b: u32, preds: Vec<u32>) -> Option<ThumbArms> {
+    let x = e.f.blocks[b.to_u64()].exit
+    if !(x.kind is .Branch) || x.yes == x.no { return .None }
+    let yes = e.arm(x.yes, b, preds)
+    let no = e.arm(x.no, b, preds)
+    if yes is .Some(p) && no is .Some(q) && p.0 == q.0 && p.1 + q.1 <= 4 && p.1 <= 2 && q.1 <= 2 { return .Some(ThumbArms { yes: x.yes, no: x.no, join: p.0 }) }
+    if yes is .Some(p) && p.0 == x.no { return .Some(ThumbArms { yes: x.yes, no: THUMB_NONE, join: p.0 }) }
+    if no is .Some(q) && q.0 == x.yes { return .Some(ThumbArms { yes: THUMB_NONE, no: x.no, join: q.0 }) }
+    .None
+}
+
+/// `(successor, instructions)` of a predicable block entered only from `b`.
+pub fn ThumbEmit.arm(mut e: ThumbEmit, x: u32, b: u32, preds: Vec<u32>) -> Option<(u32, u64)> {
+    let block = e.f.blocks[x.to_u64()].insts.clone()
+    let exit = e.f.blocks[x.to_u64()].exit
+    if preds[x.to_u64()] != 1 || !(exit.kind is .Jump) || exit.yes == b || block.len() == 0 || block.len() > 2 { return .None }
+    for i in block { if !e.predicable(i) { return .None } }
+    .Some((exit.yes, block.len()))
+}
+
+/// Is `v` unread after instruction `j` of block `b`?
+pub fn ThumbEmit.dead(e: ThumbEmit, b: u32, j: u64, v: u32) -> bool {
+    if thumb_bit(e.homes.out[b.to_u64()], v) { return false }
+    let block = e.f.blocks[b.to_u64()]
+    let reads: Vec<u32> = []
+    for k in (j + 1)..block.insts.len() { thumb_push_reads(e.f, block.insts[k], mut reads) }
+    if j < block.insts.len() { thumb_push_exit_reads(block.exit, mut reads) }
+    !reads.contains(v)
+}
+
+/// Straighten a chain of empty jumps.
+priv fn thumb_landing(f: ThumbIr, start: u32) -> u32 {
+    let b = start
+    for _ in 0..f.blocks.len() {
+        let block = f.blocks[b.to_u64()]
+        if block.insts.len() != 0 || !(block.exit.kind is .Jump) || block.exit.yes == b { return b }
+        b = block.exit.yes
+    }
+    b
+}
+
+/// Bytes of the outgoing area, then SP offsets of every object.
+priv fn thumb_offsets(f: ThumbIr, low: u32) -> (Vec<u32>, u32) {
+    let size = 0u32
+    for c in f.calls { size = std.num.max(size, c.stack) }
+    let at = Vec.filled(f.objects.len(), 0u32)
+    let live = Vec.filled(f.objects.len(), false)
+    for b in f.blocks { for i in b.insts { if i.obj != THUMB_NONE { live[i.obj.to_u64()] = true } } }
+    let ids: Vec<u32> = []
+    if low != THUMB_NONE { ids.push(low) }
+    for o in 0u32..f.objects.len().to_u32() { if o != low { ids.push(o) } }
+    for o in ids {
+        if !live[o.to_u64()] { continue }
+        let a = f.objects[o.to_u64()].align
+        size = (size + a - 1) & ~(a - 1)
+        at[o.to_u64()] = size
+        size += (f.objects[o.to_u64()].size + 3) & ~3u32
+    }
+    (at, size)
+}
+
+pub fn ThumbEmit.adjust(mut e: ThumbEmit, bytes: u32, down: bool) {
+    let left = bytes
+    while left != 0 {
+        let n = std.num.min(left, 508u32)
+        e.a.h((if down { 0xB080u32 } else { 0xB000 }) | (n / 4))
+        left -= n
+    }
+}
+
+/// PUSH or POP of `set`, 16-bit when only r0 to r7 and the link take part.
+pub fn ThumbEmit.stack(mut e: ThumbEmit, set: u32, load: bool) {
+    let low = set & 255
+    let high = set & 0xff00
+    let link: u32 = if load { 0x8000 } else { 0x4000 }
+    if (high & ~link) == 0 { e.a.h((if load { 0xBC00u32 } else { 0xB400 }) | (if high != 0 { 0x100 } else { 0 }) | low) }
+    else { e.a.w(if load { 0xE8BD } else { 0xE92D }, set) }
+}
+
+pub fn ThumbEmit.enter(mut e: ThumbEmit) {
+    if e.saved != 0 { e.stack(e.saved, false) }
+    e.adjust(e.frame, true)
+    let above = e.frame + 4 * e.saved.popcount()
+    let moves: Vec<(u32, u32)> = []
+    let insts = e.f.blocks[0].insts.clone()
+    for i in insts { if i.op is .Param && e.f.lanes[i.imm.to_u64()] is .Core(k) { moves.push((e.r(i.dst), k)) } }
+    e.shuffle(moves, [])
+    for i in insts {
+        if !(i.op is .Param) { continue }
+        match e.f.lanes[i.imm.to_u64()] {
+            .Core => ()
+            .Single(s) => thumb_vmov(mut e.a, true, e.r(i.dst), s)
+            .Stack(off) => e.a.mem(.Load, e.r(i.dst), 13, above + off, 4)
+        }
+    }
+}
+
+pub fn ThumbEmit.leave(mut e: ThumbEmit, x: ThumbExit) {
+    let moves: Vec<(u32, u32)> = []
+    let loads: Vec<(u32, u32)> = []
+    let words = [x.a, x.b, x.c, x.d]
+    for k in 0u32..4 {
+        let v = words[k.to_u64()]
+        if v == THUMB_NONE { continue }
+        if e.f.ret_fp { thumb_vmov(mut e.a, false, e.r(v), k); continue }
+        if e.f.constant_of(v) is .Some(bits) { loads.push((k, bits)) } else { moves.push((k, e.r(v))) }
+    }
+    e.shuffle(moves, loads)
+    e.adjust(e.frame, false)
+    if (e.saved & 0x4000) != 0 { e.stack((e.saved & ~0x4000u32) | 0x8000, true); return }
+    if e.saved != 0 { e.stack(e.saved, true) }
+    e.a.h(0x4770)
+}
+
+priv fn thumb_zero_test(t: ThumbTest, r: u32) -> bool { t.a == r && t.b == THUMB_NONE && !t.mask && t.imm == 0 && (t.cc < 2 || t.cc == 4 || t.cc == 5 || t.cc == 10 || t.cc == 11) }
+
+/// The next flag user compares the result of instruction `j` with zero.
+pub fn ThumbEmit.zero_tested(e: ThumbEmit, insts: Vec<ThumbInst>, j: u64, x: ThumbExit) -> bool {
+    let r = insts[j].dst
+    if r == THUMB_NONE { return false }
+    for k in (j + 1)..insts.len() {
+        let i = insts[k]
+        if i.op is .Guard { return thumb_zero_test(thumb_test(i), r) }
+        if !thumb_calm(i) || (i.dst != THUMB_NONE && e.r(i.dst) == e.r(r)) { return false }
+    }
+    x.kind is .Branch && thumb_zero_test(thumb_exit_test(x), r)
+}
+
+/// Encodings that never touch the flags.
+priv fn thumb_calm(i: ThumbInst) -> bool { i.op is .Load | .Store | .System | .ReadMask | .WriteMask | .Copy | .Symbol }
+
+pub fn ThumbEmit.body(mut e: ThumbEmit, b: u32) {
+    let insts = e.f.blocks[b.to_u64()].insts.clone()
+    let x = e.f.blocks[b.to_u64()].exit
+    let sealed = x.kind is .Trap && x.mask
+    for j in 0..insts.len() {
+        let i = insts[j]
+        let last = j + 1 == insts.len()
+        e.want = e.zero_tested(insts, j, x)
+        if i.op is .Call { e.flags = .None; e.call(i, last && sealed) } else { e.inst(i, i.a != THUMB_NONE && e.dead(b, j, i.a)) }
+        e.want = false
+    }
+}
+
+/// IT mask: `then` instructions on `cc`, then `other` on its inverse.
+pub fn ThumbEmit.predicate(mut e: ThumbEmit, cc: u32, then: Vec<ThumbInst>, other: Vec<ThumbInst>) {
+    let first = if then.len() == 0 { thumb_inverse(cc) } else { cc }
+    let n = then.len() + other.len()
+    let mask = 0u32
+    for k in 1..n {
+        let c = if k < then.len() || then.len() == 0 { cc } else { thumb_inverse(cc) }
+        if then.len() == 0 { c = first }
+        mask |= (c & 1) << (4 - k).to_u32()
+    }
+    mask |= 1u32 << (4 - n).to_u32()
+    e.a.h(0xBF00 | (first << 4) | mask)
+    e.quiet = true
+    for i in then { e.inst(i, false) }
+    for i in other { e.inst(i, false) }
+    e.quiet = false
+    e.flags = .None
+}
+
+/// Branch to `yes` on `cc`, else reach `no`.
+pub fn ThumbEmit.fork(mut e: ThumbEmit, cc: u32, yes: u32, no: u32, next: u32) {
+    if yes == next { e.a.branch(thumb_inverse(cc), no) }
+    else {
+        e.a.branch(cc, yes)
+        if no != next { e.a.branch(14, no) }
+    }
+}
+
+/// Where control goes for block `t`. All bare traps share one instruction.
+pub fn ThumbEmit.target(e: ThumbEmit, t: u32) -> u32 {
+    let block = e.f.blocks[t.to_u64()]
+    if block.insts.len() == 0 && block.exit.kind is .Trap { e.trap } else { t }
+}
+
+priv fn thumb_encode(move f: ThumbIr, move homes: ThumbHomes, low: u32, returns: bool) -> ThumbAsm fails { BodyGap } {
+    let (at, size) = thumb_offsets(f, low)
+    if size > 4000 { fail BodyGap { reason: "Thumb frame exceeds 4000 bytes" } }
+    let used = 0u32
+    let calls = false
+    for b in f.blocks {
+        let writes: Vec<u32> = []
+        for i in b.insts { thumb_push_writes(f, i, mut writes); if i.op is .Call { calls = true } }
+        for r in writes { if homes.color[r.to_u64()] != THUMB_NONE { used |= 1u32 << homes.color[r.to_u64()] } }
+    }
+    let saved = if returns { (used & 0xff0) | (if calls || (used & 0x4000) != 0 { 0x4000 } else { 0 }) } else { 0u32 }
+    let frame = size
+    if (size + 4 * saved.popcount()) % 8 != 0 {
+        // One more saved register costs no instruction. A padded frame may.
+        let spare = 0xf0 & ~saved
+        if size == 0 && saved != 0 && spare != 0 { saved |= spare & (0u32.wrapping_sub(spare)) } else { frame += 4 }
+    }
+    let e = ThumbEmit { f, homes, at, saved, frame }
+    let n = e.f.blocks.len()
+    for b in 0..n {
+        let kept: Vec<ThumbInst> = [i for i in e.f.blocks[b].insts if thumb_real(e, i)]
+        e.f.blocks[b].insts = move kept
+    }
+    for b in 0..n {
+        let x = e.f.blocks[b].exit
+        if x.yes != THUMB_NONE { x.yes = thumb_landing(e.f, x.yes) }
+        if x.no != THUMB_NONE { x.no = thumb_landing(e.f, x.no) }
+        if x.kind is .Branch && x.yes == x.no { x = thumb_jump(x.yes) }
+        e.f.blocks[b].exit = x
+    }
+    let g = thumb_graph(e.f)
+    let preds: Vec<u32> = [p.len().to_u32() for p in g.preds]
+    let joins = Vec.filled(n, THUMB_NONE)
+    let hidden = [!g.reachable(b) for b in 0u32..n.to_u32()]
+    let arms: Vec<Option<ThumbArms>> = [Option<ThumbArms>.None for _ in 0..n]
+    for b in g.order {
+        if e.arms(b, preds) is .Some(x) {
+            joins[b.to_u64()] = x.join
+            if x.yes != THUMB_NONE { hidden[x.yes.to_u64()] = true }
+            if x.no != THUMB_NONE { hidden[x.no.to_u64()] = true }
+            arms[b.to_u64()] = .Some(x)
+        }
+    }
+    for b in 1..n { if e.f.blocks[b].insts.len() == 0 && e.f.blocks[b].exit.kind is .Trap { hidden[b] = true } }
+    let order = thumb_order(e.f, g, joins, hidden)
+    for _ in 0..n { let _ = e.a.label() }
+    e.trap = e.a.label()
+    for k in 0..order.len() {
+        let b = order[k]
+        let next = if k + 1 < order.len() { order[k + 1] } else { e.trap }
+        e.a.bind(b)
+        e.flags = .None
+        if b == 0 { e.enter() }
+        e.body(b)
+        let x = e.f.blocks[b.to_u64()].exit
+        let dies = x.a != THUMB_NONE && e.dead(b, e.f.blocks[b.to_u64()].insts.len(), x.a)
+        match x.kind {
+            .Jump => { let t = e.target(x.yes); if t == e.trap { e.trapped = true }; if t != next || t == e.trap { e.a.branch(14, t) } }
+            .Return => e.leave(x)
+            .Trap => if !x.mask { e.trapped = true; if next != e.trap { e.a.branch(14, e.trap) } }
+            .Branch => {
+                if arms[b.to_u64()] is .Some(w) {
+                    let cc = e.test(thumb_exit_test(x), dies)
+                    let then: Vec<ThumbInst> = if w.yes == THUMB_NONE { [] } else { e.f.blocks[w.yes.to_u64()].insts.clone() }
+                    let other: Vec<ThumbInst> = if w.no == THUMB_NONE { [] } else { e.f.blocks[w.no.to_u64()].insts.clone() }
+                    e.predicate(cc, then, other)
+                    let t = e.target(w.join)
+                    if t == e.trap { e.trapped = true }
+                    if t != next { e.a.branch(14, t) }
+                    continue
+                }
+                let yes = e.target(x.yes)
+                let no = e.target(x.no)
+                if yes == e.trap || no == e.trap { e.trapped = true }
+                let t = thumb_exit_test(x)
+                let rn = e.r(x.a)
+                let zero = t.b == THUMB_NONE && !t.mask && t.imm == 0 && t.cc < 2 && rn < 8 && e.flags != .Some(rn)
+                if zero {
+                    if yes == next { e.a.branch_zero(1 - t.cc, rn, no) } else { e.a.branch_zero(t.cc, rn, yes); if no != next { e.a.branch(14, no) } }
+                } else { let cc = e.test(t, dies); e.fork(cc, yes, no, next) }
+            }
+        }
+    }
+    e.a.bind(e.trap)
+    if e.trapped { e.a.h(0xDE00) }
+    // Folded and shared blocks have labels nothing refers to.
+    e.a.relax()
+    e.a.finish()
+    if e.a.error != "" { fail BodyGap { reason: e.a.error.clone() } }
+    move e.a
+}

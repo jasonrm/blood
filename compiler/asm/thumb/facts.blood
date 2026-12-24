@@ -1,0 +1,372 @@
+/// What holds where: unsigned intervals per register, plus the comparisons that
+/// dominate each block.
+namespace compiler
+
+/// `cc(a, b << shift)`, or with `mask`, whether `a & b` is zero. An absent `b`
+/// means `imm`.
+@derive(Copy, Eq)
+pub struct ThumbTest {
+    priv cc: u32
+    priv a: u32
+    priv b: u32 = 0xffffffff
+    priv imm: u32 = 0
+    priv shift: u32 = 0
+    priv mask: bool = false
+}
+
+/// `lo <= x <= hi` unsigned, no bit outside `may`, and `x` sign-extends from
+/// its low `bits` bits.
+@derive(Copy, Eq)
+pub struct ThumbRange {
+    priv lo: u32 = 0
+    priv hi: u32 = 0xffffffff
+    priv may: u32 = 0xffffffff
+    priv bits: u32 = 32
+}
+
+pub struct ThumbFacts {
+    priv ranges: Vec<ThumbRange> = []
+    /// Defining instruction. A phi or unreached definition is a bare Copy.
+    priv defs: Vec<ThumbInst> = []
+    priv home: Vec<u32> = []
+    priv tests: Vec<Vec<ThumbTest>> = []
+    priv idom: Vec<u32> = []
+}
+
+priv const THUMB_PHI: ThumbInst = ThumbInst { op: .Copy }
+
+priv fn thumb_below(hi: u32) -> u32 { if hi == 0 { 0 } else { 0xffffffffu32 >> hi.leading_zeros() } }
+
+priv fn thumb_point(v: u32) -> ThumbRange { thumb_span(v, v, v) }
+
+/// Every bound sharpens the others.
+priv fn thumb_span(lo: u32, hi: u32, may: u32) -> ThumbRange {
+    let m = may & thumb_below(hi)
+    let h = std.num.min(hi, m)
+    let l = std.num.min(lo, h)
+    ThumbRange { lo: l, hi: h, may: m, bits: if h < 0x80000000 { 33 - h.leading_zeros() } else if l > 0x7fffffff { 33 - (~l).leading_zeros() } else { 32 } }
+}
+
+priv fn thumb_union(x: ThumbRange, y: ThumbRange) -> ThumbRange {
+    let r = thumb_span(std.num.min(x.lo, y.lo), std.num.max(x.hi, y.hi), x.may | y.may)
+    r.bits = std.num.min(r.bits, std.num.max(x.bits, y.bits))
+    r
+}
+
+priv fn thumb_test(i: ThumbInst) -> ThumbTest { ThumbTest { cc: i.cc, a: i.a, b: i.b, imm: i.imm, shift: i.shift, mask: i.mask } }
+
+priv fn thumb_exit_test(e: ThumbExit) -> ThumbTest { ThumbTest { cc: e.cc, a: e.a, b: e.b, imm: e.imm, shift: e.shift, mask: e.mask } }
+
+/// The comparison that control flow from `p` to `b` establishes.
+priv fn thumb_edge_test(f: ThumbIr, p: u32, b: u32) -> Option<ThumbTest> {
+    let e = f.blocks[p.to_u64()].exit
+    if !(e.kind is .Branch) || e.yes == e.no { return .None }
+    let t = thumb_exit_test(e)
+    if e.no == b { t.cc = thumb_inverse(t.cc) }
+    .Some(t)
+}
+
+/// Outcomes a condition accepts: 1 below, 2 equal, 4 above. The second number
+/// tells the order: 0 unsigned, 1 signed, 2 either.
+priv fn thumb_outcomes(cc: u32) -> (u32, u32) {
+    match cc {
+        0 => (2, 2)
+        1 => (5, 2)
+        2 => (6, 0)
+        3 => (1, 0)
+        8 => (4, 0)
+        9 => (3, 0)
+        10 => (6, 1)
+        11 => (1, 1)
+        12 => (4, 1)
+        13 => (3, 1)
+        _ => (7, 2)
+    }
+}
+
+/// Exact answer for constants.
+priv fn thumb_holds(cc: u32, x: u32, y: u32) -> bool {
+    let u: u32 = if x < y { 1 } else if x == y { 2 } else { 4 }
+    let p = x ^ 0x80000000
+    let q = y ^ 0x80000000
+    let s: u32 = if p < q { 1 } else if p == q { 2 } else { 4 }
+    let (set, order) = thumb_outcomes(cc)
+    (set & (if order == 1 { s } else { u })) != 0
+}
+
+priv fn thumb_refine(x: ThumbRange, t: ThumbTest, r: u32, ranges: Vec<ThumbRange>) -> ThumbRange {
+    if t.mask {
+        if t.a == r && t.b == THUMB_NONE && t.cc == 0 { return thumb_span(x.lo, x.hi, x.may & ~t.imm) }
+        if t.a == r && t.b == THUMB_NONE && t.cc == 1 && x.lo == 0 { return thumb_span(1, x.hi, x.may) }
+        return x
+    }
+    let cc = t.cc
+    let y = ThumbRange {}
+    if t.a == r && t.b == THUMB_NONE { y = thumb_point(t.imm) }
+    else if t.a == r && t.shift == 0 { y = ranges[t.b.to_u64()] }
+    else if t.b == r && t.shift == 0 { y = ranges[t.a.to_u64()]; cc = thumb_swapped(cc) }
+    else { return x }
+    if cc == 1 {
+        if y.lo != y.hi { return x }
+        let lo = if x.lo == y.lo && x.lo < x.hi { x.lo + 1 } else { x.lo }
+        let hi = if x.hi == y.lo && x.hi > x.lo { x.hi - 1 } else { x.hi }
+        return ThumbRange { bits: std.num.min(x.bits, 32u32), ..thumb_span(lo, hi, x.may) }
+    }
+    let low = x.hi < 0x80000000 && y.hi < 0x80000000
+    if cc >= 10 && !low {
+        // A signed lower bound of a nonnegative value rules out negatives.
+        if (cc == 10 || cc == 12) && y.hi < 0x80000000 { return thumb_span(std.num.max(x.lo, y.lo), std.num.min(x.hi, 0x7fffffffu32), x.may) }
+        return x
+    }
+    let kept = match cc {
+        0 => thumb_span(std.num.max(x.lo, y.lo), std.num.min(x.hi, y.hi), x.may & y.may)
+        2 | 10 => thumb_span(std.num.max(x.lo, y.lo), x.hi, x.may)
+        3 | 11 => thumb_span(x.lo, std.num.min(x.hi, if y.hi == 0 { 0 } else { y.hi - 1 }), x.may)
+        8 | 12 => thumb_span(std.num.max(x.lo, if y.lo == 0xffffffff { y.lo } else { y.lo + 1 }), x.hi, x.may)
+        9 | 13 => thumb_span(x.lo, std.num.min(x.hi, y.hi), x.may)
+        _ => return x
+    }
+    kept.bits = std.num.min(kept.bits, x.bits)
+    kept
+}
+
+/// The interval of `r` at the current end of block `b`.
+pub fn ThumbFacts.range(w: ThumbFacts, r: u32, b: u32) -> ThumbRange {
+    let x = w.ranges[r.to_u64()]
+    if x.lo == x.hi { return x }
+    let at = b
+    loop {
+        for t in w.tests[at.to_u64()] { x = thumb_refine(x, t, r, w.ranges) }
+        let up = w.idom[at.to_u64()]
+        if up == at || up == THUMB_NONE { return x }
+        at = up
+    }
+}
+
+priv fn ThumbFacts.second(w: ThumbFacts, b: u32, reg: u32, shift: u32, imm: u32) -> ThumbRange {
+    if reg == THUMB_NONE { return thumb_point(imm) }
+    let y = w.range(reg, b)
+    if shift == 0 { return y }
+    if y.hi << shift >> shift != y.hi { return ThumbRange {} }
+    thumb_span(y.lo << shift, y.hi << shift, y.may << shift)
+}
+
+/// Decide a test in block `b`, if dominating facts or intervals do.
+pub fn ThumbFacts.decide(w: ThumbFacts, t: ThumbTest, b: u32) -> Option<bool> {
+    if t.a == THUMB_NONE { return .None }
+    let (want, order) = thumb_outcomes(t.cc)
+    let x = w.range(t.a, b)
+    if t.mask {
+        let y = w.second(b, t.b, 0, t.imm)
+        if (x.may & y.may) == 0 { return .Some(t.cc == 0) }
+        if x.lo == x.hi && y.lo == y.hi { return .Some(((x.lo & y.lo) == 0) == (t.cc == 0)) }
+    }
+    let above: u32 = 7
+    let signed: u32 = 7
+    if !t.mask {
+        let y = w.second(b, t.b, t.shift, t.imm)
+        if t.a == t.b && t.shift == 0 { above = 2 }
+        if x.hi <= y.lo { above &= if x.hi == y.lo { 3 } else { 1 } }
+        if x.lo >= y.hi { above &= if x.lo == y.hi { 6 } else { 4 } }
+        if y.lo == y.hi && (y.lo & ~x.may) != 0 { above &= 5 }
+        let same = (x.hi < 0x80000000 && y.hi < 0x80000000) || (x.lo > 0x7fffffff && y.lo > 0x7fffffff)
+        if same { signed = above }
+        else if x.hi < 0x80000000 && y.lo > 0x7fffffff { signed = 4 }
+        else if x.lo > 0x7fffffff && y.hi < 0x80000000 { signed = 1 }
+        else if (above & 2) == 0 { signed = 5 }
+    }
+    let at = b
+    loop {
+        for s in w.tests[at.to_u64()] {
+            if s.mask != t.mask { continue }
+            let cc = s.cc
+            if s.a == t.a && s.b == t.b && s.shift == t.shift && (t.b != THUMB_NONE || s.imm == t.imm) { () }
+            else if t.shift == 0 && s.shift == 0 && t.b != THUMB_NONE && s.a == t.b && s.b == t.a { cc = thumb_swapped(cc) }
+            else { continue }
+            let (set, kind) = thumb_outcomes(cc)
+            if kind != 1 { above &= set }
+            if kind != 0 { signed &= set }
+        }
+        let up = w.idom[at.to_u64()]
+        if up == at || up == THUMB_NONE { break }
+        at = up
+    }
+    let have = if order == 1 { signed } else if order == 0 { above } else if (above & 2) == 0 || (signed & 2) == 0 { 5u32 } else if above == 2 || signed == 2 { 2u32 } else { 7u32 }
+    if (have & ~want) == 0 { return .Some(true) }
+    if (have & want) == 0 { return .Some(false) }
+    .None
+}
+
+/// `r` where `t` also holds. `r` may be `t.a` plus a constant.
+priv fn ThumbFacts.under(w: ThumbFacts, r: u32, t: ThumbTest, b: u32) -> ThumbRange {
+    let d = w.defs[r.to_u64()]
+    if d.op is .Add && d.b == THUMB_NONE && d.a == t.a && r != t.a {
+        let x = thumb_refine(w.range(d.a, b), t, d.a, w.ranges)
+        return thumb_shifted_range(x, d.imm)
+    }
+    thumb_refine(w.range(r, b), t, r, w.ranges)
+}
+
+/// `x + imm`, unless it may or may not wrap.
+priv fn thumb_shifted_range(x: ThumbRange, imm: u32) -> ThumbRange {
+    let lo = x.lo.wrapping_add(imm)
+    let hi = x.hi.wrapping_add(imm)
+    if lo > hi || (lo < x.lo) != (hi < x.hi) { return ThumbRange {} }
+    thumb_span(lo, hi, 0xffffffff)
+}
+
+/// Interval of the primary result of `i` in block `b`.
+pub fn ThumbFacts.transfer(w: ThumbFacts, i: ThumbInst, b: u32) -> ThumbRange {
+    let full = ThumbRange {}
+    match i.op {
+        .Load => return if i.width == 4 { full } else if i.signed { ThumbRange { bits: 8 * i.width, ..full } }
+            else { thumb_span(0, (1u32 << (8 * i.width)) - 1, 0xffffffff) }
+        .Param => return if i.width == 4 { full } else if i.signed { ThumbRange { bits: 8 * i.width, ..full } }
+            else { thumb_span(0, (1u32 << (8 * i.width)) - 1, 0xffffffff) }
+        .Rmw | .CmpXchg => return if i.width == 4 { full } else { thumb_span(0, (1u32 << (8 * i.width)) - 1, 0xffffffff) }
+        .SetCc | .SetCcPair | .FCmp | .ReadMask => return thumb_span(0, 1, 1)
+        .Ubfx => return thumb_span(0, (1u32 << i.imm) - 1, 0xffffffff)
+        .Object | .Symbol => return thumb_span(1, 0xffffffff, 0xffffffff)
+        .Select => {
+            let t = thumb_test(i)
+            let not = ThumbTest { cc: thumb_inverse(t.cc), ..t }
+            return thumb_union(w.under(i.c, t, b), w.under(i.d, not, b))
+        }
+        _ => ()
+    }
+    if i.a == THUMB_NONE { return full }
+    let x = w.range(i.a, b)
+    match i.op {
+        .Copy => return x
+        .Sext => return if x.bits <= 8 * i.width { x } else { ThumbRange { bits: 8 * i.width, ..full } }
+        .Clz => {
+            let hi = if x.lo == 0 { 32u32 } else { x.lo.leading_zeros() }
+            let d = w.defs[i.a.to_u64()]
+            if d.op is .Rbit {
+                let y = w.range(d.a, b)
+                if y.lo > 0 { hi = std.num.min(hi, 31 - y.may.leading_zeros()) }
+            }
+            return thumb_span(x.hi.leading_zeros(), std.num.max(hi, x.hi.leading_zeros()), 63)
+        }
+        _ => ()
+    }
+    let y = w.second(b, i.b, i.shift, i.imm)
+    match i.op {
+        .Add | .AddCheck => {
+            if x.hi <= 0xffffffff - y.hi { return thumb_span(x.lo + y.lo, x.hi + y.hi, 0xffffffff) }
+            if i.op is .AddCheck { return if i.signed { full } else { thumb_span(if x.lo <= 0xffffffff - y.lo { x.lo + y.lo } else { 0xffffffff }, 0xffffffff, 0xffffffff) } }
+            if y.lo == y.hi { return thumb_shifted_range(x, y.lo) }
+        }
+        .Sub | .SubCheck => {
+            let safe = x.lo >= y.hi || (i.op is .SubCheck && !i.signed) || w.decide(ThumbTest { cc: 2, a: i.a, b: i.b, imm: i.imm, shift: i.shift }, b) is .Some(true)
+            if safe { return thumb_span(if x.lo >= y.hi { x.lo - y.hi } else { 0 }, if x.hi >= y.lo { x.hi - y.lo } else { 0 }, 0xffffffff) }
+        }
+        .Rsb => if y.lo >= x.hi { return thumb_span(y.lo - x.hi, y.hi - x.lo, 0xffffffff) }
+        .And => return thumb_span(0, std.num.min(x.hi, y.hi), x.may & y.may)
+        .Bic => return thumb_span(0, x.hi, if y.lo == y.hi { x.may & ~y.lo } else { x.may })
+        .Or => return thumb_span(std.num.max(x.lo, y.lo), 0xffffffff, x.may | y.may)
+        .Xor => return thumb_span(0, 0xffffffff, x.may | y.may)
+        .Shl => if y.hi < 32 && x.hi << y.hi >> y.hi == x.hi {
+            return thumb_span(x.lo << y.lo, x.hi << y.hi, if y.lo == y.hi { x.may << y.lo } else { 0xffffffff })
+        }
+        .Lsr => return if y.lo == y.hi && y.lo < 32 { thumb_span(x.lo >> y.lo, x.hi >> y.lo, x.may >> y.lo) }
+            else { thumb_span(0, if y.lo < 32 { x.hi >> y.lo } else { 0 }, 0xffffffff) }
+        .Mul => if x.hi.to_u64() * y.hi.to_u64() <= 0xffffffff { return thumb_span(x.lo * y.lo, x.hi * y.hi, 0xffffffff) }
+        .UDiv => return thumb_span(if y.hi == 0 { 0 } else { x.lo / y.hi }, if y.lo == 0 { x.hi } else { x.hi / y.lo }, 0xffffffff)
+        .URem => if y.hi != 0 { return thumb_span(0, std.num.min(x.hi, y.hi - 1), 0xffffffff) }
+        _ => ()
+    }
+    full
+}
+
+/// Forward interval analysis. Phis widen after a few rounds, then two descending
+/// rounds recover the bounds that loop conditions impose. Upper bounds widen to
+/// the next constant of the function first, which exact bounds often meet.
+priv fn thumb_facts(f: ThumbIr, g: ThumbGraph) -> ThumbFacts {
+    let n = f.regs.to_u64()
+    let w = ThumbFacts { ranges: Vec.filled(n, ThumbRange {}), defs: Vec.filled(n, THUMB_PHI), home: Vec.filled(n, 0u32), tests: [[] for _ in f.blocks], idom: g.idom.clone() }
+    let seen = Vec.filled(n, false)
+    for r in 0..n { if f.known[r] is .Some(v) { w.ranges[r] = thumb_point(v); seen[r] = true } }
+    let writes: Vec<u32> = []
+    for b in g.order {
+        for phi in f.blocks[b.to_u64()].phis { w.home[phi.dst.to_u64()] = b }
+        for i in f.blocks[b.to_u64()].insts {
+            writes.clear()
+            thumb_push_writes(f, i, mut writes)
+            for r in writes { w.home[r.to_u64()] = b }
+            if i.dst != THUMB_NONE { w.defs[i.dst.to_u64()] = i }
+        }
+    }
+    let steps = thumb_steps(f)
+    // Edges some execution may take under the bounds found so far.
+    let flows = Set.new<(u32, u32)>()
+    let round = 0u32
+    let descend = 0u32
+    loop {
+        let changed = false
+        for b in g.order {
+            let bi = b.to_u64()
+            let open = b == 0
+            for p in g.preds[bi] { if flows.contains((p, b)) { open = true } }
+            if !open { continue }
+            for phi in f.blocks[bi].phis {
+                let joined = Option<ThumbRange>.None
+                for e in phi.args {
+                    if e.value == phi.dst || !flows.contains((e.from_bb, b)) || !seen[e.value.to_u64()] { continue }
+                    let x = w.range(e.value, e.from_bb)
+                    if thumb_edge_test(f, e.from_bb, b) is .Some(t) { x = thumb_refine(x, t, e.value, w.ranges) }
+                    joined = .Some(if joined is .Some(j) { thumb_union(j, x) } else { x })
+                }
+                let .Some(next) = joined else { continue }
+                let d = phi.dst.to_u64()
+                if seen[d] && descend == 0 {
+                    let old = w.ranges[d]
+                    next = thumb_union(old, next)
+                    if round > 3 && next != old {
+                        next = ThumbRange { bits: if next.bits > old.bits { 32 } else { old.bits }, ..thumb_span(if next.lo < old.lo { 0 } else { old.lo }, if next.hi > old.hi { if round > 20 { 0xffffffff } else { thumb_step(steps, next.hi) } } else { old.hi }, 0xffffffff) }
+                    }
+                }
+                if !seen[d] || w.ranges[d] != next { w.ranges[d] = next; seen[d] = true; changed = true }
+            }
+            w.tests[bi].clear()
+            if g.preds[bi].len() == 1 && b != 0 {
+                if thumb_edge_test(f, g.preds[bi][0], b) is .Some(t) { w.tests[bi].push(t) }
+            }
+            for i in f.blocks[bi].insts {
+                if i.op is .Guard { w.tests[bi].push(ThumbTest { cc: thumb_inverse(i.cc), ..thumb_test(i) }) }
+                writes.clear()
+                thumb_push_writes(f, i, mut writes)
+                for r in writes {
+                    let next = if r == i.dst { w.transfer(i, b) } else if i.op is .CmpXchg | .Rmw { thumb_span(0, 1, 1) } else { ThumbRange {} }
+                    if i.op is .Rmw && r == i.dst2 { next = ThumbRange {} }
+                    if !seen[r.to_u64()] || w.ranges[r.to_u64()] != next { w.ranges[r.to_u64()] = next; seen[r.to_u64()] = true; changed = true }
+                }
+            }
+            let e = f.blocks[bi].exit
+            let sure = if e.kind is .Branch { w.decide(thumb_exit_test(e), b) } else { Option<bool>.None }
+            if e.kind is .Jump | .Branch && sure != .Some(false) && flows.insert((b, e.yes)) { changed = true }
+            if e.kind is .Branch && sure != .Some(true) && flows.insert((b, e.no)) { changed = true }
+        }
+        round += 1
+        if descend > 0 { descend += 1; if descend > 3 { break } }
+        else if !changed || round > 40 { descend = 1 }
+    }
+    w
+}
+
+/// Constants that comparisons and remainders may bound a value by.
+priv fn thumb_steps(f: ThumbIr) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for k in f.known { if k is .Some(v) { out.push(v); if v > 0 { out.push(v - 1) } } }
+    for b in f.blocks {
+        for i in b.insts { if i.b == THUMB_NONE && i.imm > 0 && !(i.op is .Call | .Symbol | .System) { out.push(i.imm); out.push(i.imm - 1) } }
+        if b.exit.kind is .Branch && b.exit.imm > 0 { out.push(b.exit.imm); out.push(b.exit.imm - 1) }
+    }
+    out
+}
+
+priv fn thumb_step(steps: Vec<u32>, hi: u32) -> u32 {
+    let best = thumb_below(hi)
+    for v in steps { if v >= hi && v < best { best = v } }
+    best
+}

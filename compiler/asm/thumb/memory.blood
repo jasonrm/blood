@@ -1,0 +1,574 @@
+/// Places, aggregates and system operations over [[compiler.ThumbIr]] objects.
+namespace compiler
+
+/// Values above this many scalar pieces stay in memory and copy in a loop.
+priv const THUMB_MAX_PIECES: u64 = 32
+
+@derive(Copy)
+pub struct ThumbPiece {
+    priv off: u32
+    priv width: u32
+    priv signed: bool = false
+}
+
+priv fn thumb_chunk(left: u32) -> u32 {
+    if left >= 4 { 4 } else if left >= 2 { 2 } else { 1 }
+}
+
+/// Scalar pieces of a type, each naturally aligned within it. An enum mixes
+/// variants, so it splits at its alignment instead. False: too many pieces.
+priv fn thumb_pieces(m: BirModule, mut memo: AbiMemo, ty: u32, at: u32, mut out: Vec<ThumbPiece>) -> bool fails { BodyGap } {
+    let l = thumb_layout(m, mut memo, ty)?
+    if l.size == 0 { return true }
+    if out.len() >= THUMB_MAX_PIECES || l.size > 4 * THUMB_MAX_PIECES { return false }
+    match m.types[ty.to_u64()] {
+        .Bool => { out.push(ThumbPiece { off: at, width: 1 }); return true }
+        .Scalar { scalar } if l.size <= 4 => {
+            out.push(ThumbPiece { off: at, width: l.size.to_u32(), signed: is_signed_int(scalar) && l.size < 4 })
+            return true
+        }
+        .Array { elem, len } => {
+            let stride = thumb_layout(m, mut memo, elem)?.size.to_u32()
+            for i in 0u32..len { if !thumb_pieces(m, mut memo, elem, at + i * stride, mut out)? { return false } }
+            return true
+        }
+        .Tuple { items } => {
+            for i in 0..items.len() {
+                let off = thumb_field(m, mut memo, ty, .None, i)?
+                if !thumb_pieces(m, mut memo, items[i], at + off, mut out)? { return false }
+            }
+            return true
+        }
+        .Struct { def } => {
+            for row in m.structs {
+                if row.def != def { continue }
+                for i in 0..row.fields.len() {
+                    let off = thumb_field(m, mut memo, ty, .None, i)?
+                    if !thumb_pieces(m, mut memo, row.fields[i].ty, at + off, mut out)? { return false }
+                }
+                // A union or explicit layout may leave bytes no field names.
+                if row.fields.len() != 0 { return true }
+                break
+            }
+        }
+        _ => ()
+    }
+    let i = 0u32
+    let size = l.size.to_u32()
+    while i < size {
+        let w = std.num.min(thumb_chunk(size - i), l.align.to_u32())
+        if out.len() >= THUMB_MAX_PIECES { return false }
+        out.push(ThumbPiece { off: at + i, width: w })
+        i += w
+    }
+    true
+}
+
+priv fn thumb_field(m: BirModule, mut memo: AbiMemo, ty: u32, vi: Option<u32>, i: u64) -> u32 fails { BodyGap } {
+    let gap = BodyGap { reason: "Thumb field layout for type $ty" }
+    if vi is .Some(v) {
+        let .Enum { def } = m.types[ty.to_u64()] else { fail gap }
+        let row = memo_enum_row(memo, def) ?? fail gap
+        if is_cell(m.enums[row.to_u64()], m, v) { fail BodyGap { reason: "Thumb recursive enum cell" } }
+        return (variant_field_offset(m, mut memo, ty, v, i) ?? fail gap).to_u32()
+    }
+    if m.types[ty.to_u64()] is .Array { elem, len } && i < len.to_u64() {
+        return (thumb_layout(m, mut memo, elem)?.size * i).to_u32()
+    }
+    (field_offset(m, mut memo, ty, i) ?? fail gap).to_u32()
+}
+
+pub fn ThumbPlace.plus(p: ThumbPlace, off: u32) -> ThumbPlace { ThumbPlace { off: p.off + off, ..p } }
+
+/// A word register keeps narrow values extended, so it ignores `width`.
+pub fn ThumbBuild.load(mut b: ThumbBuild, p: ThumbPlace, width: u32, signed: bool) -> u32 {
+    if p.word { return b.emit(ThumbInst { op: .Load, obj: p.obj, a: p.base, imm: p.off }) }
+    b.emit(ThumbInst { op: .Load, obj: p.obj, a: p.base, imm: p.off, width, signed })
+}
+
+pub fn ThumbBuild.store(mut b: ThumbBuild, p: ThumbPlace, width: u32, value: u32) {
+    b.push(ThumbInst { op: .Store, obj: p.obj, a: p.base, imm: p.off, width: if p.word { 4 } else { width }, c: value })
+}
+
+/// The address of a place whose pointer may reach `extent` bytes.
+pub fn ThumbBuild.address(mut b: ThumbBuild, p: ThumbPlace, extent: u32) -> u32 {
+    b.emit(ThumbInst { op: .Object, obj: p.obj, a: p.base, imm: p.off, width: extent })
+}
+
+/// Copy forward through a counted loop. Cortex-M4 word accesses need no
+/// alignment on normal memory, and both operands are normal memory here.
+pub fn ThumbBuild.copy_loop(mut b: ThumbBuild, to: u32, src: Option<u32>, size: u32) {
+    let words = size / 4
+    let at = b.ir.object(4, 4)
+    let zero = b.ir.constant(0)
+    b.push(ThumbInst { op: .Store, obj: at, c: zero })
+    let head = b.ir.block()
+    let done = b.ir.block()
+    b.ir.blocks[b.cur.to_u64()].exit = thumb_jump(head)
+    b.cur = head
+    let i = b.emit(ThumbInst { op: .Load, obj: at })
+    let value = if src is .Some(from_ptr) {
+        let p = b.bin(.Add, from_ptr, i)
+        b.emit(ThumbInst { op: .Load, a: p })
+    } else { zero }
+    let q = b.bin(.Add, to, i)
+    b.push(ThumbInst { op: .Store, a: q, c: value })
+    let next = b.imm(.Add, i, 4)
+    b.push(ThumbInst { op: .Store, obj: at, c: next })
+    b.ir.blocks[head.to_u64()].exit = ThumbExit { kind: .Branch, cc: 1, a: next, imm: words * 4, yes: head, no: done }
+    b.cur = done
+    let k = words * 4
+    while k < size {
+        let w = thumb_chunk(size - k)
+        let v = if src is .Some(from_ptr) { b.emit(ThumbInst { op: .Load, a: from_ptr, imm: k, width: w }) } else { zero }
+        b.push(ThumbInst { op: .Store, a: to, imm: k, width: w, c: v })
+        k += w
+    }
+}
+
+pub fn ThumbBuild.transfer(mut b: ThumbBuild, m: BirModule, mut memo: AbiMemo, to: ThumbPlace, src: ThumbPlace, ty: u32) fails { BodyGap } {
+    let pieces: Vec<ThumbPiece> = []
+    if thumb_pieces(m, mut memo, ty, 0, mut pieces)? {
+        // Read everything first: a place may overlap its own source.
+        let values = [b.load(src.plus(p.off), p.width, p.signed) for p in pieces]
+        for i in 0..pieces.len() { b.store(to.plus(pieces[i].off), pieces[i].width, values[i]) }
+        return
+    }
+    let size = thumb_layout(m, mut memo, ty)?.size.to_u32()
+    let s = b.address(src, size)
+    let d = b.address(to, size)
+    b.copy_loop(d, .Some(s), size)
+}
+
+/// `(data, length)` of a sequence. Blood slice lengths are u64 even on this
+/// target. Refuse lengths beyond the address space.
+pub fn ThumbBuild.sequence(mut b: ThumbBuild, m: BirModule, mut memo: AbiMemo, p: ThumbPlace, ty: u32) -> (ThumbPlace, u32) fails { BodyGap } {
+    match m.types[ty.to_u64()] {
+        .Array { len, .. } => (p, b.ir.constant(len))
+        .View { elem } | .Mut { elem } => {
+            let q = if view_is_pair(m, elem) { p } else { let base = b.load(p, 4, false); ThumbPlace { base } }
+            b.sequence(m, mut memo, q, elem)?
+        }
+        .Slice => {
+            let high = b.load(p.plus(12), 4, false)
+            b.guard(1, high, 0)
+            let len = b.load(p.plus(8), 4, false)
+            let base = b.load(p, 4, false)
+            (ThumbPlace { base }, len)
+        }
+        _ => fail BodyGap { reason: "Thumb sequence type $ty" }
+    }
+}
+
+/// Write a slice: a data pointer and a u64 length, each padded to eight bytes.
+priv fn ThumbBuild.pair(mut b: ThumbBuild, to: ThumbPlace, data: u32, len: u32) {
+    let zero = b.ir.constant(0)
+    b.store(to, 4, data)
+    b.store(to.plus(4), 4, zero)
+    b.store(to.plus(8), 4, len)
+    b.store(to.plus(12), 4, zero)
+}
+
+/// Trap before a u64 index can wrap a 32-bit address.
+pub fn ThumbBuild.index(mut b: ThumbBuild, reg: u32, len: u32, check: bool) -> u32 {
+    let i = b.word(reg, 0)
+    if check {
+        if b.ir.objects[b.regs[reg.to_u64()].obj.to_u64()].size == 8 { let high = b.word(reg, 1); b.guard(1, high, 0) }
+        b.push(ThumbInst { op: .Guard, cc: 2, a: i, b: len })
+    }
+    i
+}
+
+pub fn ThumbBuild.place(mut b: ThumbBuild, m: BirModule, mut memo: AbiMemo, f: BirFunction, place: BirPlace) -> (ThumbPlace, u32) fails { BodyGap } {
+    let i = place.root.to_u64()
+    let p = b.slots[i]
+    let ty = f.slots[i].ty
+    for step in place.projections {
+        match step {
+            .Field { field_idx, .. } => p = p.plus(thumb_field(m, mut memo, ty, .None, field_idx)?)
+            .Variant { field_idx, variant_idx, .. } => p = p.plus(thumb_field(m, mut memo, ty, .Some(variant_idx), field_idx)?)
+            .UnionField => ()
+            .Deref { elem_ty, .. } => if !view_is_pair(m, elem_ty) { let base = b.load(p, 4, false); p = ThumbPlace { base } }
+            .Index { index, elem_ty, bounds } => {
+                let (data, len) = b.sequence(m, mut memo, p, ty)?
+                let at = b.index(index, len, !(bounds is .Proved))
+                let stride = thumb_layout(m, mut memo, elem_ty)?.size.to_u32()
+                let start = if b.ir.constant_of(len) is .Some(n) { b.address(data, n * stride) } else { data.base }
+                let scaled = b.imm(.Mul, at, stride)
+                let base = b.bin(.Add, start, scaled)
+                p = ThumbPlace { base }
+            }
+        }
+        ty = proj_ty(step)
+    }
+    (p, ty)
+}
+
+pub fn ThumbBuild.fields(mut b: ThumbBuild, m: BirModule, mut memo: AbiMemo, f: BirFunction, dst: u32, vi: Option<u32>, fields: Vec<u32>) fails { BodyGap } {
+    let ty = f.reg_types[dst.to_u64()]
+    let to = b.regs[dst.to_u64()]
+    let size = thumb_layout(m, mut memo, ty)?.size
+    for i in 0..fields.len() {
+        let src = fields[i]
+        let field_ty = f.reg_types[src.to_u64()]
+        let off = thumb_field(m, mut memo, ty, vi, i)?
+        if off.to_u64() + thumb_layout(m, mut memo, field_ty)?.size > size { fail BodyGap { reason: "Thumb aggregate field exceeds cell" } }
+        b.transfer(m, mut memo, to.plus(off), b.regs[src.to_u64()], field_ty)?
+    }
+}
+
+/// Clear every byte before writing one variant, so a copy of the whole enum
+/// never depends on a stale payload.
+pub fn ThumbBuild.clear(mut b: ThumbBuild, m: BirModule, mut memo: AbiMemo, to: ThumbPlace, ty: u32) fails { BodyGap } {
+    let pieces: Vec<ThumbPiece> = []
+    if thumb_pieces(m, mut memo, ty, 0, mut pieces)? {
+        let zero = b.ir.constant(0)
+        for p in pieces { b.store(to.plus(p.off), p.width, zero) }
+        return
+    }
+    let size = thumb_layout(m, mut memo, ty)?.size.to_u32()
+    let d = b.address(to, size)
+    b.copy_loop(d, .None, size)
+}
+
+priv fn thumb_tag_layout(m: BirModule, mut memo: AbiMemo, def: u32) -> EnumLayout fails { BodyGap } {
+    let l = enum_layout(m, mut memo, def) ?? fail BodyGap { reason: "Thumb enum layout" }
+    if l.encoding is .Uninhabited || l.tag_size > 4 { fail BodyGap { reason: "Thumb enum tag representation" } }
+    l
+}
+
+pub fn ThumbBuild.read_tag(mut b: ThumbBuild, m: BirModule, mut memo: AbiMemo, f: BirFunction, def: u32, src: u32) -> u32 fails { BodyGap } {
+    let l = thumb_tag_layout(m, mut memo, def)?
+    let p = b.regs[src.to_u64()]
+    if m.types[f.reg_types[src.to_u64()].to_u64()] is .View | .Mut { let base = b.load(p, 4, false); p = ThumbPlace { base } }
+    let raw = b.load(p.plus(niche_offset(l).to_u32()), l.tag_size.to_u32(), false)
+    let .Niche { niche } = l.encoding else { return raw }
+    let row = memo_enum_row(memo, def) ?? fail BodyGap { reason: "Thumb enum missing" }
+    let tag = b.ir.constant(niche.dataful_variant)
+    for i in 0..m.enums[row.to_u64()].variants.len() {
+        if encoded_unit(l, i.to_u32()) is .Some(bits) {
+            let unit = b.ir.constant(i.to_u32())
+            tag = b.emit(ThumbInst { op: .Select, cc: 0, a: raw, imm: bits.to_u32(), c: unit, d: tag })
+        }
+    }
+    tag
+}
+
+pub fn ThumbBuild.memory(mut b: ThumbBuild, m: BirModule, mut memo: AbiMemo, f: BirFunction, op: BirOp) -> bool fails { BodyGap } {
+    match op {
+        .BlackBox { dst, src, .. } => {
+            let ty = f.reg_types[dst.to_u64()]
+            let l = thumb_layout(m, mut memo, ty)?
+            let spare = ThumbPlace { obj: b.ir.object(l.size.to_u32(), std.num.max(4u32, l.align.to_u32())) }
+            let home = b.cur.to_u64()
+            b.transfer(m, mut memo, spare, b.regs[src.to_u64()], ty)?
+            b.transfer(m, mut memo, b.regs[dst.to_u64()], spare, ty)?
+            for i in mut b.ir.blocks[home].insts { if i.obj == spare.obj { i.volatile = true } }
+        }
+        .Copy { dst, src } | .RtBindBorrow { dst, src, .. } =>
+            b.transfer(m, mut memo, b.regs[dst.to_u64()], b.regs[src.to_u64()], f.reg_types[dst.to_u64()])?
+        .LoadPlace { dst, place } => {
+            let (p, ty) = b.place(m, mut memo, f, place)?
+            if m.types[ty.to_u64()] is .Str { fail BodyGap { reason: "Thumb string place" } }
+            b.transfer(m, mut memo, b.regs[dst.to_u64()], p, f.reg_types[dst.to_u64()])?
+        }
+        .StorePlace { place, src } => {
+            let (p, _) = b.place(m, mut memo, f, place)?
+            b.transfer(m, mut memo, p, b.regs[src.to_u64()], f.reg_types[src.to_u64()])?
+        }
+        .TakeSlot { dst, slot } => {
+            let (p, _) = b.place(m, mut memo, f, BirPlace { root: slot, projections: [] })?
+            b.transfer(m, mut memo, b.regs[dst.to_u64()], p, f.reg_types[dst.to_u64()])?
+        }
+        .DropSlot { slot } => if !(f.slots[slot.to_u64()].ownership is .Ordinary) { fail BodyGap { reason: "Thumb slot requires drop glue" } }
+        .SwapPlaces { a: lhs, b: rhs } => {
+            let (x, ty) = b.place(m, mut memo, f, lhs)?
+            let (y, _) = b.place(m, mut memo, f, rhs)?
+            let l = thumb_layout(m, mut memo, ty)?
+            let spare = ThumbPlace { obj: b.ir.object(l.size.to_u32(), std.num.max(4u32, l.align.to_u32())) }
+            b.transfer(m, mut memo, spare, x, ty)?
+            b.transfer(m, mut memo, x, y, ty)?
+            b.transfer(m, mut memo, y, spare, ty)?
+        }
+        .LendPlace { dst, place } => {
+            let (p, ty) = b.place(m, mut memo, f, place)?
+            let to = b.regs[dst.to_u64()]
+            let is_pair = match m.types[f.reg_types[dst.to_u64()].to_u64()] {
+                .View { elem } | .Mut { elem } => view_is_pair(m, elem)
+                _ => false
+            }
+            if is_pair {
+                let (data, len) = b.sequence(m, mut memo, p, ty)?
+                let extent = thumb_layout(m, mut memo, ty)?.size.to_u32()
+                let start = b.address(data, extent)
+                b.pair(to, start, len)
+            } else {
+                let start = b.address(p, thumb_layout(m, mut memo, ty)?.size.to_u32())
+                b.store(to, 4, start)
+            }
+        }
+        .BufSlice { dst, elem_ty, place, start, end, bounds, .. } => {
+            let (p, ty) = b.place(m, mut memo, f, place)?
+            let (data, len) = b.sequence(m, mut memo, p, ty)?
+            let lo = b.word(start, 0)
+            let hi = b.word(end, 0)
+            if !(bounds is .Proved) {
+                let lo_high = b.word(start, 1)
+                let hi_high = b.word(end, 1)
+                b.guard(1, lo_high, 0)
+                b.guard(1, hi_high, 0)
+                b.push(ThumbInst { op: .Guard, cc: 8, a: hi, b: len })
+                b.push(ThumbInst { op: .Guard, cc: 8, a: lo, b: hi })
+            }
+            let stride = thumb_layout(m, mut memo, elem_ty)?.size.to_u32()
+            let first = if b.ir.constant_of(len) is .Some(n) { b.address(data, n * stride) } else { data.base }
+            let scaled = b.imm(.Mul, lo, stride)
+            let base = b.bin(.Add, first, scaled)
+            let count = b.bin(.Sub, hi, lo)
+            b.pair(b.regs[dst.to_u64()], base, count)
+        }
+        .CheckBounds { place, index } => {
+            let (p, ty) = b.place(m, mut memo, f, place)?
+            let (_, len) = b.sequence(m, mut memo, p, ty)?
+            let _ = b.index(index, len, true)
+        }
+        .SliceLen { dst, place } => {
+            let (p, ty) = b.place(m, mut memo, f, place)?
+            let (_, len) = b.sequence(m, mut memo, p, ty)?
+            b.put(dst, len, .None)
+        }
+        .MakeStruct { dst, fields, .. } | .MakeTuple { dst, elems: fields, .. } => b.fields(m, mut memo, f, dst, .None, fields)?
+        .MakeArrayRepeat { dst, elem_ty, len, elem } => b.repeat(m, mut memo, dst, elem_ty, len, elem)?
+        .ExtractField { dst, base_ty, base, field_idx } => {
+            let off = thumb_field(m, mut memo, base_ty, .None, field_idx)?
+            b.transfer(m, mut memo, b.regs[dst.to_u64()], b.regs[base.to_u64()].plus(off), f.reg_types[dst.to_u64()])?
+        }
+        .ExtractEnumField { dst, variant_idx, field_idx, src, .. } => {
+            let off = thumb_field(m, mut memo, f.reg_types[src.to_u64()], .Some(variant_idx), field_idx)?
+            b.transfer(m, mut memo, b.regs[dst.to_u64()], b.regs[src.to_u64()].plus(off), f.reg_types[dst.to_u64()])?
+        }
+        .MakeEnum { dst, enum_hash, variant_idx, fields } => {
+            let l = thumb_tag_layout(m, mut memo, enum_hash)?
+            let to = b.regs[dst.to_u64()]
+            b.clear(m, mut memo, to, f.reg_types[dst.to_u64()])?
+            b.fields(m, mut memo, f, dst, .Some(variant_idx), fields)?
+            let bits = if l.encoding is .Niche { niche } {
+                if variant_idx == niche.dataful_variant { return true }
+                (encoded_unit(l, variant_idx) ?? fail BodyGap { reason: "Thumb invalid niche variant" }).to_u32()
+            } else { variant_idx }
+            let tag = b.ir.constant(bits)
+            b.store(to.plus(niche_offset(l).to_u32()), l.tag_size.to_u32(), tag)
+        }
+        .ExtractEnumTag { dst, enum_hash, src } => {
+            let tag = b.read_tag(m, mut memo, f, enum_hash, src)?
+            b.put(dst, tag, .None)
+        }
+        _ => return false
+    }
+    true
+}
+
+pub fn ThumbBuild.repeat(mut b: ThumbBuild, m: BirModule, mut memo: AbiMemo, dst: u32, elem_ty: u32, len: u32, elem: u32) fails { BodyGap } {
+    let stride = thumb_layout(m, mut memo, elem_ty)?.size.to_u32()
+    if len == 0 || stride == 0 { return }
+    let to = b.regs[dst.to_u64()]
+    let src = b.regs[elem.to_u64()]
+    let pieces: Vec<ThumbPiece> = []
+    let small = thumb_pieces(m, mut memo, elem_ty, 0, mut pieces)?
+    if small && pieces.len() * len.to_u64() <= THUMB_MAX_PIECES {
+        for i in 0u32..len { b.transfer(m, mut memo, to.plus(i * stride), src, elem_ty)? }
+        return
+    }
+    let start = b.address(to, stride * len)
+    let at = b.ir.object(4, 4)
+    let zero = b.ir.constant(0)
+    b.push(ThumbInst { op: .Store, obj: at, c: zero })
+    let head = b.ir.block()
+    b.ir.blocks[b.cur.to_u64()].exit = thumb_jump(head)
+    b.cur = head
+    let i = b.emit(ThumbInst { op: .Load, obj: at })
+    let base = b.bin(.Add, start, i)
+    b.transfer(m, mut memo, ThumbPlace { base }, src, elem_ty)?
+    let next = b.imm(.Add, i, stride)
+    b.push(ThumbInst { op: .Store, obj: at, c: next })
+    let done = b.ir.block()
+    b.ir.blocks[b.cur.to_u64()].exit = ThumbExit { kind: .Branch, cc: 1, a: next, imm: stride * len, yes: head, no: done }
+    b.cur = done
+}
+
+priv fn thumb_mmio_width(width: AtomWidth) -> u32 fails { BodyGap } {
+    if width is .U64 { fail BodyGap { reason: "Thumb cannot issue a single 64-bit volatile access" } }
+    atom_bytes(width).to_u32()
+}
+
+priv const THUMB_DMB: u32 = 0xf3bf8f5f
+
+pub fn ThumbBuild.system(mut b: ThumbBuild, word: u32) { b.push(ThumbInst { op: .System, imm: word }) }
+
+pub fn ThumbBuild.arm_system(mut b: ThumbBuild, kind: ArmSysKind, dst: Option<u32>, arg: Option<u32>) fails { BodyGap } {
+    match kind {
+        .Wfe => b.system(0xbf20)
+        .Wfi => b.system(0xbf30)
+        .Sev => b.system(0xbf40)
+        .Dmb => b.system(THUMB_DMB)
+        .Dsb => b.system(0xf3bf8f4f)
+        .Isb => b.system(0xf3bf8f6f)
+        .Bkpt => b.system(0xbe00)
+        .Cpsie => b.system(0xb662)
+        .Cpsid => b.system(0xb672)
+        .PrimaskDisable => {
+            let d = dst ?? fail BodyGap { reason: "arm_primask_disable missing result" }
+            let old = b.emit(ThumbInst { op: .ReadMask })
+            b.system(0xb672)
+            b.put(d, old, .None)
+        }
+        .PrimaskRestore => {
+            let v = arg ?? fail BodyGap { reason: "arm_primask_restore missing argument" }
+            let x = b.word(v, 0)
+            b.push(ThumbInst { op: .WriteMask, a: x })
+        }
+    }
+}
+
+/// `(address, bytes)` of an atomic cell. M4 lacks doubleword exclusives.
+pub fn ThumbBuild.atomic(mut b: ThumbBuild, m: BirModule, mut memo: AbiMemo, f: BirFunction, target: AtomTarget, width: AtomWidth) -> (ThumbPlace, u32) fails { BodyGap } {
+    if width is .U64 { fail BodyGap { reason: "Thumb 64-bit atomics need a critical section" } }
+    let bytes = atom_bytes(width).to_u32()
+    let p = match target {
+        .Place { place } => { let (p, _) = b.place(m, mut memo, f, place)?; p }
+        .Addr { addr } => ThumbPlace { base: b.word(addr, 0) }
+    }
+    // Taking the address keeps the cell in memory where handlers can see it.
+    (ThumbPlace { base: b.address(p, bytes) }, bytes)
+}
+
+/// Every order known here is `std.sync.Ordering`'s tag. Barriers depend on the
+/// value, so [[compiler.thumb_build]] reads it from its only definition.
+priv fn thumb_order_tag(f: BirFunction, reg: u32) -> u32 {
+    let tag = Option<u32>.None
+    for block in f.blocks {
+        for inst in block.insts {
+            let (first, second) = op_defs(inst.op)
+            if first != .Some(reg) && second != .Some(reg) { continue }
+            if tag is .Some { return 4 }
+            match inst.op {
+                .MakeEnum { variant_idx, .. } => tag = .Some(variant_idx)
+                .Const { value: .Scalar { bits, .. }, .. } if bits < 4 => tag = .Some(bits.to_u32())
+                _ => return 4
+            }
+        }
+    }
+    tag ?? 4
+}
+
+/// Orders 2 and up publish earlier writes. Order 2 alone does not acquire.
+priv fn thumb_releases(order: u32) -> bool { order >= 2 }
+priv fn thumb_acquires(order: u32) -> bool { order == 1 || order >= 3 }
+
+pub fn ThumbBuild.runtime(mut b: ThumbBuild, m: BirModule, mut memo: AbiMemo, f: BirFunction, op: BirOp) -> bool fails { BodyGap } {
+    match op {
+        .VolatileLoad { dst, addr, width } => {
+            let bytes = thumb_mmio_width(width)?
+            let a = b.word(addr, 0)
+            let r = b.emit(ThumbInst { op: .Load, a, width: bytes, volatile: true })
+            b.put(dst, r, .None)
+        }
+        .VolatileStore { addr, val, width } => {
+            let bytes = thumb_mmio_width(width)?
+            let a = b.word(addr, 0)
+            let c = b.word(val, 0)
+            b.push(ThumbInst { op: .Store, a, c, width: bytes, volatile: true })
+        }
+        .ArmSysOp { dst, op: kind, arg } => b.arm_system(kind, dst, arg)?
+        .AtomicAddr { dst, place } => {
+            let (p, ty) = b.place(m, mut memo, f, place)?
+            let r = b.address(p, thumb_layout(m, mut memo, ty)?.size.to_u32())
+            b.put(dst, r, .None)
+        }
+        .AtomicFence { .. } => b.system(THUMB_DMB)
+        .AtomicLoad { dst, target, width, order } => {
+            let tag = thumb_order_tag(f, order)
+            let (p, bytes) = b.atomic(m, mut memo, f, target, width)?
+            if tag >= 4 { b.system(THUMB_DMB) }
+            let r = b.emit(ThumbInst { op: .Load, a: p.base, width: bytes, volatile: true })
+            if thumb_acquires(tag) { b.system(THUMB_DMB) }
+            b.define_atomic(f, m, dst, r)
+        }
+        .AtomicStore { target, val, width, order } => {
+            let tag = thumb_order_tag(f, order)
+            let (p, bytes) = b.atomic(m, mut memo, f, target, width)?
+            let c = b.word(val, 0)
+            if thumb_releases(tag) { b.system(THUMB_DMB) }
+            b.push(ThumbInst { op: .Store, a: p.base, c, width: bytes, volatile: true })
+            if tag >= 4 { b.system(THUMB_DMB) }
+        }
+        .AtomicRmw { dst, target, val, width, op: kind, order } => {
+            let tag = thumb_order_tag(f, order)
+            let (p, bytes) = b.atomic(m, mut memo, f, target, width)?
+            let v = b.word(val, 0)
+            let which: u32 = match kind { .Xchg => 0, .Add => 1, .Sub => 2, .And => 3, .Or => 4, .Xor => 5 }
+            if thumb_releases(tag) { b.system(THUMB_DMB) }
+            let next = b.ir.reg()
+            let status = b.ir.reg()
+            let r = b.emit(ThumbInst { op: .Rmw, dst2: next, dst3: status, a: p.base, b: v, shift: which, width: bytes })
+            if thumb_acquires(tag) { b.system(THUMB_DMB) }
+            b.define_atomic(f, m, dst, r)
+        }
+        .AtomicCmpXchg { dst, target, expected, desired, width, ok, fail_order } => {
+            let tag = std.num.max(thumb_order_tag(f, ok), thumb_order_tag(f, fail_order))
+            let (p, bytes) = b.atomic(m, mut memo, f, target, width)?
+            // LDREX zero-extends, so compare the zero-extended expectation.
+            let want = b.word(expected, 0)
+            if bytes < 4 { want = b.imm(.And, want, (1u32 << (bytes * 8)) - 1) }
+            let next = b.word(desired, 0)
+            if tag != 0 { b.system(THUMB_DMB) }
+            let done = b.ir.reg()
+            let status = b.ir.reg()
+            let r = b.emit(ThumbInst { op: .CmpXchg, dst2: done, dst3: status, a: p.base, b: want, c: next, width: bytes })
+            if tag != 0 { b.system(THUMB_DMB) }
+            let to = b.regs[dst.to_u64()]
+            b.store(to, bytes, r)
+            b.store(to.plus(bytes), 1, done)
+        }
+        .TypeSize { dst, ty, query } => {
+            let bits = layout_query(m, mut memo, ty, query) ?? fail BodyGap { reason: "no ARM layout for type $ty" }
+            let lo = b.ir.constant(bits.to_u32())
+            let hi = b.ir.constant((bits >> 32).to_u32())
+            b.put(dst, lo, .Some(hi))
+        }
+        .RtLoadU8 { dst, base, off } | .RtLoadU64 { dst, base, off } => {
+            let p = b.word(base, 0)
+            let q = b.word(off, 0)
+            let at = b.bin(.Add, p, q)
+            // An unaligned LDR is valid here. LDRD and LDM are not.
+            if op is .RtLoadU8 { let r = b.emit(ThumbInst { op: .Load, a: at, width: 1, volatile: true }); b.put(dst, r, .None) }
+            else {
+                let lo = b.emit(ThumbInst { op: .Load, a: at, volatile: true })
+                let hi = b.emit(ThumbInst { op: .Load, a: at, imm: 4, volatile: true })
+                b.put(dst, lo, .Some(hi))
+            }
+        }
+        .RtStoreU8 { base, off, val } | .RtStoreU64 { base, off, val } => {
+            let p = b.word(base, 0)
+            let q = b.word(off, 0)
+            let at = b.bin(.Add, p, q)
+            let lo = b.word(val, 0)
+            b.push(ThumbInst { op: .Store, a: at, c: lo, width: if op is .RtStoreU8 { 1 } else { 4 }, volatile: true })
+            if op is .RtStoreU64 { let hi = b.word(val, 1); b.push(ThumbInst { op: .Store, a: at, imm: 4, c: hi, volatile: true }) }
+        }
+        .RtTrap { .. } => {
+            let zero = b.ir.constant(0)
+            b.guard(0, zero, 0)
+        }
+        _ => return false
+    }
+    true
+}
+
+/// Exclusive loads zero-extend. Restore a signed cell's canonical form.
+pub fn ThumbBuild.define_atomic(mut b: ThumbBuild, f: BirFunction, m: BirModule, dst: u32, value: u32) {
+    let ty = f.reg_types[dst.to_u64()].to_u64()
+    let r = if m.types[ty] is .Scalar { scalar } { b.canon(scalar, value) } else { value }
+    if m.types[ty] is .Unit { return }
+    b.put(dst, r, .None)
+}

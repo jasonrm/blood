@@ -1,0 +1,85 @@
+/// Replace a call by the callee's body.
+namespace compiler
+
+priv fn thumb_renamed(map: Vec<u32>, r: u32) -> u32 { if r == THUMB_NONE { r } else { map[r.to_u64()] } }
+
+/// Copy `i` of `src` into `f`, renaming registers and side table entries.
+priv fn thumb_import(mut f: ThumbIr, src: ThumbIr, given: ThumbInst, map: Vec<u32>, objects: u32, symbols: u32) -> ThumbInst {
+    let i = ThumbInst {
+        dst: thumb_renamed(map, given.dst), dst2: thumb_renamed(map, given.dst2), dst3: thumb_renamed(map, given.dst3),
+        a: thumb_renamed(map, given.a), b: thumb_renamed(map, given.b), c: thumb_renamed(map, given.c), d: thumb_renamed(map, given.d), ..given
+    }
+    if i.obj != THUMB_NONE { i.obj += objects }
+    if i.op is .Symbol { i.imm += symbols }
+    if i.op is .Call {
+        let k = src.calls[given.imm.to_u64()].clone()
+        for j in 0..k.args.len() { k.args[j] = map[k.args[j].to_u64()] }
+        for j in 0..k.rets.len() { k.rets[j] = map[k.rets[j].to_u64()] }
+        k.target = thumb_renamed(map, k.target)
+        k.env = thumb_renamed(map, k.env)
+        i.imm = f.calls.len().to_u32()
+        f.calls.push(move k)
+    }
+    i
+}
+
+/// Inline `src` at instruction `at` of block `b`. The rest of the block moves
+/// to a new one, which this returns.
+priv fn thumb_splice(mut f: ThumbIr, b: u32, at: u64, src: ThumbIr) -> u32 {
+    let site = f.calls[f.blocks[b.to_u64()].insts[at].imm.to_u64()].clone()
+    let map: Vec<u32> = []
+    for r in 0..src.regs.to_u64() { map.push(if src.known[r] is .Some(v) { f.constant(v) } else { f.reg() }) }
+    for i in src.blocks[0].insts { if i.op is .Param { map[i.dst.to_u64()] = site.args[i.imm.to_u64()] } }
+    let objects = f.objects.len().to_u32()
+    for o in src.objects { f.objects.push(o) }
+    let symbols = f.symbols.len().to_u32()
+    for s in src.symbols { f.symbols.push(s.clone()) }
+    let base = f.blocks.len().to_u32()
+    for _ in src.blocks { let _ = f.block() }
+    let rest = f.block()
+    let head = std.mem.replace(mut f.blocks[b.to_u64()], ThumbBlock {})
+    let results: Vec<ThumbPhi> = [ThumbPhi { dst: r } for r in site.rets]
+    for k in 0..src.blocks.len() {
+        let id = base + k.to_u32()
+        let out = ThumbBlock {}
+        for phi in src.blocks[k].phis {
+            out.phis.push(ThumbPhi { dst: map[phi.dst.to_u64()], args: [ThumbEdge { from_bb: base + a.from_bb, value: map[a.value.to_u64()] } for a in phi.args] })
+        }
+        for i in src.blocks[k].insts { if !(i.op is .Param) { out.insts.push(thumb_import(mut f, src, i, map, objects, symbols)) } }
+        let e = src.blocks[k].exit
+        if e.kind is .Return {
+            let words = [e.a, e.b, e.c, e.d]
+            for j in 0..results.len() { results[j].args.push(ThumbEdge { from_bb: id, value: map[words[j].to_u64()] }) }
+            e = thumb_jump(rest)
+        } else {
+            e = ThumbExit { a: thumb_renamed(map, e.a), b: thumb_renamed(map, e.b), ..e }
+            if e.yes != THUMB_NONE { e.yes += base }
+            if e.no != THUMB_NONE { e.no += base }
+        }
+        out.exit = e
+        f.blocks[id.to_u64()] = move out
+    }
+    f.blocks[rest.to_u64()] = ThumbBlock { phis: results, insts: head.insts.slice(at + 1, head.insts.len()), exit: head.exit }
+    f.blocks[b.to_u64()] = ThumbBlock { phis: head.phis, insts: head.insts.slice(0, at), exit: thumb_jump(base) }
+    // A loop may lead straight back here, so rename once `b` is whole again.
+    thumb_rename_edge(mut f, f.blocks[rest.to_u64()].exit, b, rest)
+    rest
+}
+
+/// Rough instruction count.
+priv fn thumb_cost(f: ThumbIr) -> u64 {
+    let n = 0u64
+    for b in f.blocks {
+        for i in b.insts {
+            n += match i.op {
+                .Param | .Object => 0u64
+                .Call => 2 + f.calls[i.imm.to_u64()].args.len()
+                .Guard | .SetCc | .Select | .Symbol => 2
+                .MulWide | .AddPair | .SubPair | .Rmw | .CmpXchg | .URem | .SRem => 3
+                _ => 1
+            }
+        }
+        n += if b.exit.kind is .Branch { 2 } else { 1 }
+    }
+    n
+}

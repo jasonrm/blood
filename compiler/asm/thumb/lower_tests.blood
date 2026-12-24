@@ -1,0 +1,221 @@
+namespace compiler
+
+/// Halfwords after the whole pipeline. Goldens come from llvm-mc
+/// -triple=thumbv7em-none-eabihf -mcpu=cortex-m4 -show-encoding.
+priv fn thumb_lowered(m: BirModule, f: BirFunction) -> ThumbAsm fails { BodyGap } {
+    let memo = abi_memo_at(m, .B32)
+    let ir = thumb_build(m, mut memo, f)?
+    thumb_optimize(mut ir)
+    thumb_assemble(move ir)?
+}
+
+priv fn thumb_probe(move regs: Vec<u32>, move insts: Vec<BirInst>, value: u32) -> BirFunction {
+    xt_fn(0, .None, [], 1, [], regs, [xt_block(0, insts, .Return { value, origin: .None })])
+}
+
+test "Thumb recursive calls resolve once and unreachable hosted operations stay out" {
+    let w = xt_fib_wire()
+    let m = w.module.clone()
+    let expected = thumb_object(m, [])?
+    let unsupported = xt_fn(2, .None, [], 1, [], [1], [
+        xt_block(0, [xt_inst(.WallNs { dst: 0 })], .Return { value: 0, origin: .None })
+    ])
+    m.functions.push(BirFunctionEntry { def: 2, function: unsupported })
+    assert thumb_object(m, [])? == expected
+    let reason = try { let _ = thumb_object(m, [2])?; "" } catch { BodyGap { reason } => reason }
+    assert reason.contains("WallNs")
+}
+
+test "Thumb volatile accesses keep their number, order and width" {
+    let m = xt_base()
+    let widths: [AtomWidth; 3] = [.U8, .U16, .U32]
+    // ldrb, ldrh and ldr r1, [r0]. Each matching store clears bit 11.
+    let loads: [u16; 3] = [0x7801, 0x8801, 0x6801]
+    for k in 0u64..3 {
+        let w = widths[k]
+        let f = thumb_probe([1, 1, 1], [
+            xt_const(0, .U64, 0x40000000),
+            xt_inst(.VolatileLoad { dst: 1, addr: 0, width: w }),
+            xt_inst(.VolatileLoad { dst: 1, addr: 0, width: w }),
+            xt_inst(.VolatileStore { addr: 0, val: 1, width: w }),
+            xt_inst(.VolatileStore { addr: 0, val: 1, width: w }),
+            xt_const(2, .U64, 0),
+        ], 2)
+        // The first load is dead yet stays. mov.w r0, #0x40000000 leads.
+        let a = thumb_lowered(m, f)?
+        assert a.error == ""
+        let seen: Vec<u16> = [std.bytes.load_u16_le(a.code, at * 2) for at in 2..a.code.len() / 2]
+        assert std.bytes.load_u16_le(a.code, 0) == 0xF04F
+        assert [h & 0xF800 for h in seen.slice(0, 4)] == [loads[k] & 0xF800, loads[k] & 0xF800, (loads[k] - 0x800) & 0xF800, (loads[k] - 0x800) & 0xF800]
+    }
+    let wide = thumb_probe([1, 1], [xt_const(0, .U64, 0), xt_inst(.VolatileLoad { dst: 1, addr: 0, width: .U64 })], 1)
+    let reason = try { let _ = thumb_lowered(m, wide)?; "" } catch { BodyGap { reason } => reason }
+    assert reason.contains("64-bit volatile")
+}
+
+test "Thumb PRIMASK survives DSB and WFI" {
+    let m = xt_base()
+    m.types.push(.Scalar { scalar: .U32 })
+    let f = thumb_probe([3, 1], [
+        xt_inst(.ArmSysOp { dst: .Some(0), op: .PrimaskDisable, arg: .None }),
+        xt_inst(.ArmSysOp { dst: .None, op: .Dsb, arg: .None }),
+        xt_inst(.ArmSysOp { dst: .None, op: .Wfi, arg: .None }),
+        xt_inst(.ArmSysOp { dst: .None, op: .PrimaskRestore, arg: .Some(0) }),
+        xt_const(1, .U64, 0),
+    ], 1)
+    // mrs r0, primask / cpsid i / dsb sy / wfi / msr primask, r0
+    let a = thumb_lowered(m, f)?
+    thumb_expect(ThumbAsm { code: a.code.slice(0, 16) }, [0xF3EF, 0x8010, 0xB672, 0xF3BF, 0x8F4F, 0xBF30, 0xF380, 0x8810])
+}
+
+test "Thumb atomic exchange pairs its exclusives inside barriers" {
+    let m = xt_base()
+    m.types.push(.Scalar { scalar: .U32 })
+    let f = thumb_probe([1, 3, 3, 3, 1], [
+        xt_const(0, .U64, 0x20000000), xt_const(1, .U32, 5), xt_const(2, .U32, 4),
+        xt_inst(.AtomicRmw { dst: 3, target: .Addr { addr: 0 }, val: 1, width: .U32, op: .Add, order: 2 }),
+        xt_const(4, .U64, 0),
+    ], 4)
+    let a = thumb_lowered(m, f)?
+    let words: Vec<u16> = [std.bytes.load_u16_le(a.code, at * 2) for at in 0..a.code.len() / 2]
+    let linked: Vec<u64> = [at for at in 0..words.len() if words[at] & 0xFFF0 == 0xE850]
+    let tried: Vec<u64> = [at for at in 0..words.len() if words[at] & 0xFFF0 == 0xE840]
+    let fenced: Vec<u64> = [at for at in 0..words.len() if words[at] == 0xF3BF]
+    assert linked.len() == 1 && tried.len() == 1 && fenced.len() == 2
+    assert fenced[0] < linked[0] && linked[0] < tried[0] && tried[0] < fenced[1]
+}
+
+test "Thumb identity leaf needs neither frame nor moves" {
+    let m = xt_base()
+    let p = BirSlot { id: 0, name: "x", ty: 1, kind: .ParamValue }
+    let f = xt_fn(0, .None, [BirParam { name: "x", ty: 1, slot: 0, convention: .Read }], 1, [p], [1], [xt_block(0, [xt_load(0, 0)], .Return { value: 0, origin: .None })])
+    thumb_expect(thumb_lowered(m, f)?, [0x4770])
+}
+
+test "Thumb index checks reject the high word before the low one wraps" {
+    let m = xt_base()
+    m.types.push(.Array { elem: 1, len: 8 })
+    let memo = abi_memo_at(m, .B32)
+    let index = BirSlot { id: 0, name: "i", ty: 1, kind: .ParamValue }
+    let pick = BirPlace { root: 1, projections: [.Index { index: 1, elem_ty: 1, bounds: .Checked }] }
+    let f = xt_fn(0, .None, [BirParam { name: "x", ty: 1, slot: 0, convention: .Read }], 1, [index, xt_slot(1, "values", 3, .Local)], [1, 1, 1, 3], [
+        xt_block(0, [
+            xt_const(0, .U64, 0x7_0000_0009), xt_load(1, 0), xt_inst(.MakeArrayRepeat { dst: 3, elem_ty: 1, len: 8, elem: 0 }), xt_store(1, 3),
+            xt_inst(.LoadPlace { dst: 2, place: pick }),
+        ], .Return { value: 2, origin: .None })
+    ])
+    let raw = thumb_build(m, mut memo, f)?
+    let tuned = raw.clone()
+    thumb_optimize(mut tuned)
+    for ir in [raw, tuned] {
+        assert machine_run(ir, [], [0, 0, 0]) == .Some((9, 7))
+        assert machine_run(ir, [], [7, 0, 0]) == .Some((9, 7))
+        assert machine_run(ir, [], [8, 0, 0]) is .None
+        assert machine_run(ir, [], [0, 1, 0]) is .None
+        assert machine_run(ir, [], [0xffffffff, 0xffffffff, 0]) is .None
+    }
+}
+
+/// Count `n` down in one block that is its own successor.
+priv fn thumb_spin(move body: ThumbInst) -> ThumbIr {
+    let f = ThumbIr { lanes: [.Core(0), .Core(1)] }
+    for _ in 0..3 { let _ = f.block() }
+    let n = f.reg()
+    let k = f.reg()
+    let zero = f.constant(0)
+    let at = f.reg()
+    let sum = f.reg()
+    let next = f.reg()
+    let more = f.reg()
+    let got = f.reg()
+    f.blocks[0].insts = [ThumbInst { op: .Param, dst: n, imm: 0 }, ThumbInst { op: .Param, dst: k, imm: 1 }]
+    f.blocks[0].exit = thumb_jump(1)
+    f.blocks[1].phis = [
+        ThumbPhi { dst: at, args: [ThumbEdge { from_bb: 0, value: n }, ThumbEdge { from_bb: 1, value: next }] },
+        ThumbPhi { dst: sum, args: [ThumbEdge { from_bb: 0, value: zero }, ThumbEdge { from_bb: 1, value: more }] },
+    ]
+    f.blocks[1].insts = [
+        ThumbInst { dst: got, a: at, c: k, d: at, ..body },
+        ThumbInst { op: .Add, dst: more, a: sum, b: got },
+        ThumbInst { op: .Sub, dst: next, a: at, imm: 1 },
+    ]
+    f.blocks[1].exit = ThumbExit { kind: .Branch, cc: 1, a: next, yes: 1, no: 2 }
+    f.blocks[2].exit = ThumbExit { kind: .Return, a: more, b: next }
+    f
+}
+
+test "Thumb select inside a single-block loop keeps the back edge" {
+    let f = thumb_spin(ThumbInst { op: .Select, cc: 3, imm: 3 })
+    let _ = thumb_select(mut f)
+    let homes = thumb_allocate(mut f, 0x5fff, true)?
+    // 1 and 2 select k. 3, 4 and 5 add themselves.
+    assert machine_run(f, homes.color, [5, 100, 0]) == .Some((212, 0))
+}
+
+test "Thumb inlining into a single-block loop keeps the back edge" {
+    let f = thumb_spin(ThumbInst { op: .Copy })
+    let callee = ThumbIr { lanes: [.Core(0)] }
+    let _ = callee.block()
+    let x = callee.reg()
+    let y = callee.reg()
+    callee.blocks[0].insts = [ThumbInst { op: .Param, dst: x, imm: 0 }, ThumbInst { op: .Add, dst: y, a: x, imm: 10 }]
+    callee.blocks[0].exit = ThumbExit { kind: .Return, a: y }
+    let i = f.blocks[1].insts[0]
+    f.calls.push(ThumbCall { def: 1, args: [i.a], lanes: [.Core(0)], rets: [i.dst] })
+    f.blocks[1].insts[0] = ThumbInst { op: .Call, imm: 0 }
+    let _ = thumb_splice(mut f, 1, 0, callee)
+    assert machine_run(f, [], [3, 0, 0]) == .Some((36, 0))
+    thumb_optimize(mut f)
+    assert machine_run(f, [], [3, 0, 0]) == .Some((36, 0))
+}
+
+test "Thumb constant arguments reach stack and VFP lanes through a register" {
+    let f = ThumbIr {}
+    let _ = f.block()
+    let one = f.constant(1)
+    let far = f.constant(0x3F800000)
+    f.calls.push(ThumbCall { symbol: "callee", args: [one, one, far], lanes: [.Core(0), .Stack(0), .Single(0)], stack: 8 })
+    f.blocks[0].insts = [ThumbInst { op: .Call, imm: 0 }]
+    f.blocks[0].exit = ThumbExit { kind: .Return }
+    let a = thumb_assemble(move f)?
+    assert a.error == "" && a.relocs.len() == 1
+    let words: Vec<u16> = [std.bytes.load_u16_le(a.code, at * 2) for at in 0..a.code.len() / 2]
+    // str rN, [sp] and vmov s0, rN
+    assert [h for h in words if h & 0xF8FF == 0x9000].len() == 1
+    assert words.contains(0xEE00)
+}
+
+test "Thumb array slices trap on reversed and overlong ranges" {
+    let m = xt_base()
+    m.types.push(.Array { elem: 1, len: 8 })
+    m.types.push(.Slice { elem: 1 })
+    let memo = abi_memo_at(m, .B32)
+    let hi = BirSlot { id: 0, name: "hi", ty: 1, kind: .ParamValue }
+    let whole = BirPlace { root: 1, projections: [] }
+    let view = BirPlace { root: 2, projections: [] }
+    let f = xt_fn(0, .None, [BirParam { name: "hi", ty: 1, slot: 0, convention: .Read }], 1, [hi, xt_slot(1, "values", 3, .Local), xt_slot(2, "part", 4, .Local)], [1, 1, 1, 3, 4, 1], [
+        xt_block(0, [
+            xt_const(0, .U64, 3), xt_load(1, 0), xt_inst(.MakeArrayRepeat { dst: 3, elem_ty: 1, len: 8, elem: 0 }), xt_store(1, 3),
+            xt_inst(.BufSlice { dst: 4, elem_ty: 1, place: whole, start: 0, end: 1, writable: false, bounds: .Checked }), xt_store(2, 4),
+            xt_inst(.SliceLen { dst: 5, place: view }),
+        ], .Return { value: 5, origin: .None })
+    ])
+    let raw = thumb_build(m, mut memo, f)?
+    let tuned = raw.clone()
+    thumb_optimize(mut tuned)
+    for ir in [raw, tuned] {
+        assert machine_run(ir, [], [3, 0, 0]) == .Some((0, 0))
+        assert machine_run(ir, [], [8, 0, 0]) == .Some((5, 0))
+        for bad in [[2u32, 0, 0], [9, 0, 0], [4, 1, 0]] { assert machine_run(ir, [], bad) is .None }
+    }
+}
+
+test "Thumb refuses a step budget it cannot count and accepts heap budgets" {
+    let m = xt_base()
+    let f = thumb_probe([1], [xt_const(0, .U64, 1)], 0)
+    f.budget = .Some(BirBudget { max_heap_allocs: .Some(0), max_buffer_copies: .None, max_steps: .None })
+    assert thumb_lowered(m, f)?.error == ""
+    f.budget = .Some(BirBudget { max_heap_allocs: .None, max_buffer_copies: .None, max_steps: .Some(6) })
+    let reason = try { let _ = thumb_lowered(m, f)?; "" } catch { BodyGap { reason } => reason }
+    assert reason.contains("step budget")
+}

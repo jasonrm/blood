@@ -1727,7 +1727,8 @@ fn qv2_artifacts(
     // into the provider directory, which cannot outlive the disposable scratch dir.
     let native = !cold_oracle && !(env.cmd is .Build { trap: .Brief | .Abort, .. }) && qv2_native(env.cmd, triple)
     let no_fallback = env.cmd is .Build { no_fallback: true, .. }
-    if no_fallback && !native {
+    let thumb = thumb_candidate(env.cmd, triple)
+    if no_fallback && !native && !thumb {
         fail HostRefusal { text: "native dev backend refused for this build (--no-fallback): target $triple, selected build flags, cold-oracle mode, or BLOOD_DEV_BACKEND require the LLVM backend" }
     }
     for ri in 0..env.roots.len() {
@@ -1748,19 +1749,24 @@ fn qv2_artifacts(
         let .Build { out, dev, emit_ir, emit_header, rt_prefix, trap, .. } = env.cmd else { fail HostRefusal { text: "expected a build request" } }
         product.warnings = []
         if native_simulation_warning(link, env.request) is .Some(warning) { product.warnings.push(warning) }
-        // Bankless IR export writes every shard and its bootstrap files without compiling objects.
-        if emit_ir {
+        // Bankless IR export and direct Thumb emission need only the closed bundle.
+        if emit_ir || thumb {
             prefetched = Map.new()
+            prefetched_sources = .None
             blood.drive_core.advance_span(mut prof, mut phase, .Close)
             let prog = try { cs.closed_with_link(root.product, link)? } catch {
                 why => fail HostRefusal { text: "${root.name}: ${qv2_query_fault_text(why)}" }
             }
             trace_evidence_fanout(mut prof, root.name, link.units.view_of(), prog)
             let library_prog = qv2_target_program(prog, env.shape.kind)
-            if release_dbg_warning(link, library_prog, .EmitIr) is .Some(warning) { product.warnings.push(warning) }
+            if emit_ir && release_dbg_warning(link, library_prog, .EmitIr) is .Some(warning) { product.warnings.push(warning) }
             blood.drive_core.advance_span(mut prof, mut phase, .ReleaseForEmit)
             release_session_for_emit(mut cs, mut link)
             blood.drive_core.advance_span(mut prof, mut phase, .Emit)
+            if thumb {
+                thumb_build(library_prog, root.native, out, mut disk)?
+                return .Built { text: "ok: built ${root.name} -> $out\n" }
+            }
             let report = try {
                 blood.emit.emit_ir_export(mut disk, library_prog, env.identity.emitter, root.name, triple, out, root.native, trap)?
             } catch {

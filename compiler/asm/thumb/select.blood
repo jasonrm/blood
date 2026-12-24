@@ -1,0 +1,350 @@
+/// Choose machine forms: encodable immediates, shifted operands, addressing
+/// modes and shared address bases. Constants, symbols and stack addresses then
+/// become instructions at the outermost point that dominates their uses.
+namespace compiler
+
+/// Shifted operand kinds above the 5-bit count.
+priv const THUMB_LSR: u32 = 32
+priv const THUMB_ASR: u32 = 64
+
+pub struct ThumbPick {
+    priv f: ThumbIr
+    priv uses: Vec<u32>
+    priv defs: Vec<ThumbInst>
+    priv out: Vec<ThumbInst> = []
+    /// Bases for absolute addresses, ascending.
+    priv bases: Vec<u32> = []
+    /// Object at SP + 0, which alone can be indexed from SP.
+    priv low: u32 = 0xffffffff
+}
+
+pub fn ThumbPick.def(s: ThumbPick, r: u32) -> ThumbInst { if r == THUMB_NONE { THUMB_PHI } else { s.defs[r.to_u64()] } }
+
+pub fn ThumbPick.once(s: ThumbPick, r: u32) -> bool { s.uses[r.to_u64()] == 1 }
+
+pub fn ThumbPick.emit(mut s: ThumbPick, i: ThumbInst) -> u32 {
+    let r = i.dst
+    if r == THUMB_NONE { r = s.f.reg(); s.uses.push(1); s.defs.push(THUMB_PHI) }
+    let n = ThumbInst { dst: r, ..i }
+    s.defs[r.to_u64()] = n
+    s.out.push(n)
+    r
+}
+
+/// `imm` as a register operand.
+pub fn ThumbPick.wide(mut s: ThumbPick, i: ThumbInst) -> ThumbInst {
+    let r = s.f.constant(i.imm)
+    while s.uses.len() < s.f.regs.to_u64() { s.uses.push(1); s.defs.push(THUMB_PHI) }
+    ThumbInst { b: r, imm: 0, shift: 0, ..i }
+}
+
+/// Take a single-use shift of the second operand into this instruction.
+pub fn ThumbPick.shifted(s: ThumbPick, i: ThumbInst) -> ThumbInst {
+    if i.b == THUMB_NONE || i.shift != 0 || !s.once(i.b) { return i }
+    let d = s.def(i.b)
+    if d.b != THUMB_NONE || d.a == THUMB_NONE || d.imm == 0 || d.imm > 31 { return i }
+    match d.op {
+        .Shl => ThumbInst { b: d.a, shift: d.imm, ..i }
+        .Lsr => ThumbInst { b: d.a, shift: THUMB_LSR | d.imm, ..i }
+        .Asr => ThumbInst { b: d.a, shift: THUMB_ASR | d.imm, ..i }
+        _ => i
+    }
+}
+
+pub fn ThumbPick.either(s: ThumbPick, i: ThumbInst) -> ThumbInst {
+    let n = s.shifted(i)
+    if n.shift != 0 || i.b == THUMB_NONE || i.shift != 0 { return n }
+    let m = s.shifted(ThumbInst { a: i.b, b: i.a, ..i })
+    if m.shift != 0 { m } else { i }
+}
+
+/// Encodable form of a comparison.
+pub fn ThumbPick.test(mut s: ThumbPick, given: ThumbInst) -> ThumbInst {
+    let i = given
+    if i.b == THUMB_NONE && !i.mask && i.imm == 0 {
+        let d = s.def(i.a)
+        if i.cc < 2 && d.op is .And && s.once(i.a) && s.f.constant_of(d.a) is .None {
+            i = ThumbInst { a: d.a, b: d.b, imm: d.imm, shift: d.shift, mask: true, ..i }
+        } else if (i.cc == 10 || i.cc == 11) && d.op is .Sub && s.once(i.a) {
+            // The sign of a difference is N after comparing its terms.
+            i = ThumbInst { a: d.a, b: d.b, imm: d.imm, shift: d.shift, cc: i.cc - 5, ..i }
+            i.cc = if given.cc == 10 { 5 } else { 4 }
+        }
+    }
+    if s.f.constant_of(i.b) is .Some(v) && i.shift == 0 { i.imm = v; i.b = THUMB_NONE }
+    if i.b != THUMB_NONE { return s.shifted(i) }
+    if i.mask { return if thumb_expand(i.imm) is .Some || i.imm.popcount() == 1 { i } else { s.wide(i) } }
+    for _ in 0..2 {
+        let v = i.imm
+        if thumb_expand(v) is .Some || (v != 0 && thumb_expand(0u32.wrapping_sub(v)) is .Some) { return i }
+        // `x > k` is `x >= k + 1`, and one of the two may encode.
+        match i.cc {
+            8 | 9 if v != 0xffffffff => { i.cc = if i.cc == 8 { 2 } else { 3 }; i.imm = v + 1 }
+            2 | 3 if v != 0 => { i.cc = if i.cc == 2 { 8 } else { 9 }; i.imm = v - 1 }
+            _ => break
+        }
+    }
+    s.wide(ThumbInst { cc: given.cc, imm: if given.b == THUMB_NONE { given.imm } else { i.imm }, ..i })
+}
+
+priv fn thumb_add_fits(k: u32) -> bool {
+    let n = 0u32.wrapping_sub(k)
+    k < 4096 || n < 4096 || thumb_expand(k) is .Some || thumb_expand(n) is .Some
+}
+
+pub fn ThumbPick.alu(mut s: ThumbPick, given: ThumbInst) {
+    let i = given
+    let k = i.imm
+    if i.b != THUMB_NONE {
+        let p = s.def(i.a)
+        let q = s.def(i.b)
+        if i.shift == 0 && i.op is .Add {
+            if q.op is .Mul && s.once(i.b) { let m = s.factor(q); let _ = s.emit(ThumbInst { op: .Mla, dst: i.dst, a: m.a, b: m.b, c: i.a }); return }
+            if p.op is .Mul && s.once(i.a) { let m = s.factor(p); let _ = s.emit(ThumbInst { op: .Mla, dst: i.dst, a: m.a, b: m.b, c: i.b }); return }
+        }
+        if i.shift == 0 && i.op is .Sub && q.op is .Mul && s.once(i.b) { let m = s.factor(q); let _ = s.emit(ThumbInst { op: .Mls, dst: i.dst, a: m.a, b: m.b, c: i.a }); return }
+        i = match i.op {
+            .Add | .And | .Or | .Xor => s.either(i)
+            .Sub | .Rsb | .Bic => s.shifted(i)
+            _ => i
+        }
+        let _ = s.emit(i)
+        return
+    }
+    match i.op {
+        .Add => if !thumb_add_fits(k) { i = s.wide(i) }
+        .Rsb => if thumb_expand(k) is .None { i = ThumbInst { op: .Sub, a: s.wide(i).b, b: i.a, imm: 0, ..i } }
+        .And => {
+            let d = s.def(i.a)
+            let ones = k.popcount()
+            if k == thumb_low_mask(ones) && d.op is .Lsr && d.b == THUMB_NONE && s.once(i.a) {
+                i = ThumbInst { op: .Ubfx, a: d.a, shift: d.imm, imm: std.num.min(ones, 32 - d.imm), ..i }
+            } else if k == 255 || k == 65535 { () }
+            else if thumb_expand(k) is .Some || thumb_expand(~k) is .Some { () }
+            else if k == thumb_low_mask(ones) { i = ThumbInst { op: .Ubfx, shift: 0, imm: ones, ..i } }
+            else { i = s.wide(i) }
+        }
+        .Or => if thumb_expand(k) is .None && thumb_expand(~k) is .None { i = s.wide(i) }
+        .Xor => if k != 0xffffffff && thumb_expand(k) is .None { i = s.wide(i) }
+        .Mul | .UDiv | .SDiv => i = s.wide(i)
+        _ => ()
+    }
+    let _ = s.emit(i)
+}
+
+pub fn ThumbPick.factor(mut s: ThumbPick, m: ThumbInst) -> ThumbInst { if m.b == THUMB_NONE { s.wide(m) } else { m } }
+
+pub fn ThumbPick.address(mut s: ThumbPick, given: ThumbInst) -> ThumbInst {
+    let i = given
+    if i.obj != THUMB_NONE {
+        if i.b == THUMB_NONE || (i.obj == s.low && i.imm == 0) { return i }
+        let base = s.emit(ThumbInst { op: .Object, obj: i.obj, imm: i.imm })
+        return ThumbInst { a: base, obj: THUMB_NONE, imm: 0, ..i }
+    }
+    if i.a == THUMB_NONE {
+        let base = i.imm
+        for b in s.bases { if b <= i.imm && i.imm - b < 4096 { base = b } }
+        let r = s.wide(ThumbInst { imm: base, ..i }).b
+        return ThumbInst { a: r, imm: i.imm - base, ..i }
+    }
+    let d = s.def(i.a)
+    if i.b == THUMB_NONE && i.imm == 0 && d.op is .Add && d.b != THUMB_NONE && d.shift < 4 {
+        if d.shift != 0 { return ThumbInst { a: d.a, b: d.b, shift: d.shift, ..i } }
+        for (p, q) in [(d.a, d.b), (d.b, d.a)] {
+            let n = s.def(q)
+            if n.op is .Shl && n.b == THUMB_NONE && n.imm < 4 { return ThumbInst { a: p, b: n.a, shift: n.imm, ..i } }
+        }
+        return ThumbInst { a: d.a, b: d.b, ..i }
+    }
+    if i.imm > 4095 && i.imm < 0xffffff01 {
+        let r = s.wide(ThumbInst { imm: i.imm, ..i }).b
+        return ThumbInst { b: r, imm: 0, ..i }
+    }
+    i
+}
+
+pub fn ThumbPick.visit(mut s: ThumbPick, i: ThumbInst) {
+    match i.op {
+        .URem | .SRem => {
+            let k = if i.b == THUMB_NONE { s.wide(i).b } else { i.b }
+            let q = s.emit(ThumbInst { op: if i.op is .URem { .UDiv } else { .SDiv }, a: i.a, b: k })
+            let _ = s.emit(ThumbInst { op: .Mls, dst: i.dst, a: q, b: k, c: i.a })
+        }
+        .SetCc | .Guard | .Select => {
+            let n = s.test(i)
+            if i.op is .Guard { s.out.push(n) } else { let _ = s.emit(n) }
+        }
+        .Object if i.obj == THUMB_NONE => s.alu(ThumbInst { op: .Add, width: 4, ..i })
+        .Load => { let n = s.address(i); let _ = s.emit(n) }
+        .Store => { let n = s.address(i); s.out.push(n) }
+        .Rmw | .CmpXchg if i.a == THUMB_NONE && i.obj == THUMB_NONE => { let r = s.wide(i).b; s.out.push(ThumbInst { a: r, imm: 0, ..i }) }
+        .AddCheck | .SubCheck if i.b == THUMB_NONE && thumb_expand(i.imm) is .None => { let n = s.wide(i); let _ = s.emit(n) }
+        .Add | .Sub | .Rsb | .Mul | .And | .Bic | .Or | .Xor | .Shl | .Lsr | .Asr | .UDiv | .SDiv => s.alu(i)
+        _ => if i.dst == THUMB_NONE || i.op is .Call { s.out.push(i) } else { let _ = s.emit(i) }
+    }
+}
+
+/// Bytes to reach every address of a group from `base`.
+priv fn thumb_reach_cost(base: u32, at: Vec<(u32, u32)>, first: u64) -> (u32, u64) {
+    let bytes: u32 = if thumb_cheap(base) { 4 } else { 8 }
+    let k = first
+    while k < at.len() && at[k].0 - base < 4096 {
+        let off = at[k].0 - base
+        bytes += if off % at[k].1 == 0 && off / at[k].1 < 32 { 2 } else { 4 }
+        k += 1
+    }
+    (bytes, k)
+}
+
+/// Cover the absolute addresses of a function with few base registers.
+priv fn thumb_bases(f: ThumbIr) -> Vec<u32> {
+    let at: Vec<(u32, u32)> = []
+    for b in f.blocks { for i in b.insts { if i.op is .Load | .Store && i.a == THUMB_NONE && i.obj == THUMB_NONE { at.push((i.imm, i.width)) } } }
+    at.sort_by { x, y => x.0.cmp(y.0) }
+    let out: Vec<u32> = []
+    let k = 0u64
+    while k < at.len() {
+        let best = at[k].0
+        let (cost, end) = thumb_reach_cost(best, at, k)
+        for low in [0xfffu32, 0x3ff, 0xff] {
+            let base = at[k].0 & ~low
+            if !thumb_cheap(base) { continue }
+            let (c, e) = thumb_reach_cost(base, at, k)
+            if e >= end && c <= cost { best = base; cost = c; end = e }
+        }
+        out.push(best)
+        k = end
+    }
+    out
+}
+
+/// The object most often indexed sits at SP, unless calls pass stack words.
+priv fn thumb_lowest_object(f: ThumbIr, g: ThumbGraph) -> u32 {
+    for c in f.calls { if c.stack != 0 { return THUMB_NONE } }
+    let score = Vec.filled(f.objects.len(), 0u32)
+    for b in 0..f.blocks.len() {
+        for i in f.blocks[b].insts { if i.obj != THUMB_NONE && i.b != THUMB_NONE && i.imm == 0 && i.op is .Load | .Store { score[i.obj.to_u64()] += 1u32 << (3 * std.num.min(g.depth[b], 5u32)) } }
+    }
+    let best = THUMB_NONE
+    for o in 0..score.len() { if score[o] > 0 && (best == THUMB_NONE || score[o] > score[best.to_u64()]) { best = o.to_u32() } }
+    best
+}
+
+priv fn thumb_select(mut f: ThumbIr) -> u32 {
+    let g = thumb_graph(f)
+    let uses = thumb_use_counts(f)
+    let defs = Vec.filled(f.regs.to_u64(), THUMB_PHI)
+    for b in f.blocks { for i in b.insts { if i.dst != THUMB_NONE { defs[i.dst.to_u64()] = i } } }
+    let bases = thumb_bases(f)
+    let low = thumb_lowest_object(f, g)
+    let s = ThumbPick { f: std.mem.replace(mut f, ThumbIr {}), uses, defs, bases, low }
+    for b in g.order {
+        let insts = std.mem.take(mut s.f.blocks[b.to_u64()].insts)
+        s.out = []
+        for i in insts { s.visit(i) }
+        let e = s.f.blocks[b.to_u64()].exit
+        if e.kind is .Branch {
+            let n = s.test(ThumbInst { op: .Guard, cc: e.cc, a: e.a, b: e.b, imm: e.imm, shift: e.shift, mask: e.mask })
+            e = ThumbExit { cc: n.cc, a: n.a, b: n.b, imm: n.imm, shift: n.shift, mask: n.mask, ..e }
+        }
+        s.f.blocks[b.to_u64()].insts = std.mem.take(mut s.out)
+        s.f.blocks[b.to_u64()].exit = e
+    }
+    f = std.mem.replace(mut s.f, ThumbIr {})
+    thumb_sweep(mut f)
+    thumb_lower_pure(mut f)
+    thumb_expand_selects(mut f)
+    thumb_place(mut f)
+    low
+}
+
+/// A Select becomes a branch over a phi. The emitter turns short arms back into
+/// predicated instructions once registers are known.
+priv fn thumb_expand_selects(mut f: ThumbIr) {
+    let work: Vec<u32> = [b for b in 0u32..f.blocks.len().to_u32()]
+    loop {
+        let b = work.pop() ?? break
+        let at = Option<u64>.None
+        for j in 0..f.blocks[b.to_u64()].insts.len() { if at is .None && f.blocks[b.to_u64()].insts[j].op is .Select { at = .Some(j) } }
+        let .Some(j) = at else { continue }
+        let arm = f.block()
+        let rest = f.block()
+        let head = std.mem.replace(mut f.blocks[b.to_u64()], ThumbBlock {})
+        let i = head.insts[j]
+        let phi = ThumbPhi { dst: i.dst, args: [ThumbEdge { from_bb: arm, value: i.c }, ThumbEdge { from_bb: b, value: i.d }] }
+        f.blocks[arm.to_u64()].exit = thumb_jump(rest)
+        f.blocks[rest.to_u64()] = ThumbBlock { phis: [phi], insts: head.insts.slice(j + 1, head.insts.len()), exit: head.exit }
+        f.blocks[b.to_u64()] = ThumbBlock { phis: head.phis, insts: head.insts.slice(0, j), exit: ThumbExit { kind: .Branch, cc: i.cc, a: i.a, b: i.b, imm: i.imm, shift: i.shift, mask: i.mask, yes: arm, no: rest } }
+        // A loop may lead straight back here, so rename once `b` is whole again.
+        thumb_rename_edge(mut f, f.blocks[rest.to_u64()].exit, b, rest)
+        work.push(rest)
+    }
+    thumb_prune(mut f)
+}
+
+/// Values without operands: cheap to recompute anywhere.
+priv fn thumb_leaf(i: ThumbInst) -> bool { i.op is .Const | .Symbol || (i.op is .Object && i.a == THUMB_NONE) }
+
+/// Operands the emitter can load as immediates while moving words into place.
+priv fn thumb_loose(f: ThumbIr, r: u32) -> bool { if f.constant_of(r) is .Some(v) { thumb_cheap(v) } else { false } }
+
+/// Give each used leaf one definition, out of loops and above all its uses.
+priv fn thumb_place(mut f: ThumbIr) {
+    let g = thumb_graph(f)
+    let leaf = Vec.filled(f.regs.to_u64(), Option<ThumbInst>.None)
+    for r in 0..f.regs.to_u64() { if f.known[r] is .Some(v) { leaf[r] = .Some(ThumbInst { op: .Const, dst: r.to_u32(), imm: v }) } }
+    for b in 0..f.blocks.len() {
+        let old = std.mem.take(mut f.blocks[b].insts)
+        for i in old { if thumb_leaf(i) { leaf[i.dst.to_u64()] = .Some(i) } else { f.blocks[b].insts.push(i) } }
+    }
+    let home = Vec.filled(f.regs.to_u64(), THUMB_NONE)
+    let deepest = Vec.filled(f.regs.to_u64(), 0u32)
+    let reads: Vec<u32> = []
+    for b in g.order {
+        reads.clear()
+        for i in f.blocks[b.to_u64()].insts {
+            if i.op is .Call {
+                let c = f.calls[i.imm.to_u64()]
+                for r in c.args { if !thumb_loose(f, r) { reads.push(r) } }
+                if c.target != THUMB_NONE { reads.push(c.target); if !thumb_loose(f, c.env) { reads.push(c.env) } }
+            } else { thumb_push_reads(f, i, mut reads) }
+        }
+        let e = f.blocks[b.to_u64()].exit
+        if e.kind is .Return { for r in [e.a, e.b, e.c, e.d] { if r != THUMB_NONE && !thumb_loose(f, r) { reads.push(r) } } }
+        else { thumb_push_exit_reads(e, mut reads) }
+        let next: Vec<u32> = []
+        thumb_push_targets(e, mut next)
+        for t in next { for phi in f.blocks[t.to_u64()].phis { for a in phi.args { if a.from_bb == b && !thumb_loose(f, a.value) { reads.push(a.value) } } } }
+        for r in reads {
+            if leaf[r.to_u64()] is .None { continue }
+            deepest[r.to_u64()] = std.num.max(deepest[r.to_u64()], g.depth[b.to_u64()])
+            home[r.to_u64()] = if home[r.to_u64()] == THUMB_NONE { b } else { thumb_meet(g, home[r.to_u64()], b) }
+        }
+    }
+    let late: Vec<Vec<ThumbInst>> = [[] for _ in f.blocks]
+    for r in 0..home.len() {
+        let h = home[r]
+        if h == THUMB_NONE { continue }
+        let i = leaf[r] ?? THUMB_PHI
+        let up = h
+        while g.depth[up.to_u64()] > 0 && up != 0 { up = g.idom[up.to_u64()]; if g.depth[up.to_u64()] < g.depth[h.to_u64()] { h = up } }
+        late[h.to_u64()].push(i)
+    }
+    for b in 0..f.blocks.len() {
+        let old = std.mem.take(mut f.blocks[b].insts)
+        let done = Vec.filled(late[b].len(), false)
+        for i in old {
+            reads.clear()
+            thumb_push_reads(f, i, mut reads)
+            for k in 0..done.len() { if !done[k] && reads.contains(late[b][k].dst) { done[k] = true; f.blocks[b].insts.push(late[b][k]) } }
+            f.blocks[b].insts.push(i)
+        }
+        for k in 0..done.len() { if !done[k] { f.blocks[b].insts.push(late[b][k]) } }
+    }
+}
+
+priv fn thumb_meet(g: ThumbGraph, x: u32, y: u32) -> u32 {
+    let a = x
+    while !g.dominates(a, y) { a = g.idom[a.to_u64()] }
+    a
+}

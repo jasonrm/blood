@@ -1,0 +1,103 @@
+namespace compiler
+
+test "ARM ELF relocations point to odd Thumb symbols while BSS consumes no file bytes" {
+    let len: u64 = 0
+    for reserve in [4u32, 16384u32] {
+        let obj = thumb_elf([
+            ThumbSection {
+                name: ".text.handler"
+                exec: true
+                bytes: [0x70, 0x47]
+                symbols: [ThumbSymbol { name: "handler", at: 0, size: 2 }]
+            },
+            ThumbSection {
+                name: ".bss"
+                bss: reserve
+                write: true
+                symbols: [ThumbSymbol { name: "scratch", at: 0, size: reserve, global: false }]
+            },
+            ThumbSection {
+                name: ".vectors"
+                align: 128
+                bytes: [0, 0, 0, 0]
+                relocs: [ThumbReloc { at: 0, name: "handler", kind: 2 }]
+            }
+        ])?
+        if len > 0 { assert obj.len() == len }
+        len = obj.len()
+        let b = obj.view_of()
+        let table = (binfmt.u32_le(b, 32) ?? 0).to_u64()
+        assert binfmt.u32_le(b, table + 80 + 4) == .Some(8)
+        assert binfmt.u32_le(b, table + 80 + 20) == .Some(reserve)
+        assert (binfmt.u32_le(b, table + 120 + 16) ?? 1) % 128 == 0
+        let rel = table + 160
+        assert binfmt.u32_le(b, rel + 28) == .Some(3)
+        let syms = table + (binfmt.u32_le(b, rel + 24) ?? 0).to_u64() * 40
+        let entry = (binfmt.u32_le(b, rel + 16) ?? 0).to_u64()
+        let info = binfmt.u32_le(b, entry + 4) ?? 0
+        assert (info & 255) == 2
+        let sym = (binfmt.u32_le(b, syms + 16) ?? 0).to_u64() + (info >> 8).to_u64() * 16
+        assert binfmt.u32_le(b, sym + 4) == .Some(1)
+        assert b[sym + 12] == 0x12
+        assert binfmt.u16_le(b, sym + 14) == .Some(1)
+    }
+}
+
+test "ARM ELF keeps section names and header offsets across all four padding lengths" {
+    for name in [".a", ".ab", ".abc", ".abcd"] {
+        let obj = thumb_elf([ThumbSection { name: name.clone(), bytes: [42] }])?
+        let b = obj.view_of()
+        let table = (binfmt.u32_le(b, 32) ?? 0).to_u64()
+        let count = (binfmt.u16_le(b, 48) ?? 0).to_u64()
+        let names = (binfmt.u16_le(b, 50) ?? 0).to_u64()
+        assert table % 4 == 0 && table + count * 40 == b.len
+        let pool = (binfmt.u32_le(b, table + names * 40 + 16) ?? 0).to_u64()
+        let offset = (binfmt.u32_le(b, table + 40) ?? 0).to_u64()
+        assert (binfmt.cstr(b, pool + offset, name.len() + 1) ?? "") == name
+    }
+}
+
+test "ARM ELF rejects truncated and misaligned call relocation fields" {
+    for at in [1u32, 4u32, 0xfffffffeu32] {
+        assert (try thumb_elf([ThumbSection {
+            name: ".text"
+            exec: true
+            bytes: [0, 0, 0, 0, 0, 0]
+            relocs: [ThumbReloc { at, name: "external", kind: 10 }]
+        }])) is .Err(_)
+    }
+}
+
+test "ARM ELF emits .ARM.attributes matching TargetProfile FPU tags" {
+    let obj = thumb_elf([ThumbSection { name: ".text", exec: true, bytes: [0x70, 0x47] }])?
+    let b = obj.view_of()
+    let table = (binfmt.u32_le(b, 32) ?? 0).to_u64()
+    let count = (binfmt.u16_le(b, 48) ?? 0).to_u64()
+    let names = (binfmt.u16_le(b, 50) ?? 0).to_u64()
+    let pool = (binfmt.u32_le(b, table + names * 40 + 16) ?? 0).to_u64()
+    let .Some(fpu_attrs) = target_profile(LlvmTarget.Thumbv7emNoneEabihf).fpu.arm_eabi_attrs() else {
+        assert false; return
+    }
+    let found = false
+    for i in 1..count {
+        let sh = table + i * 40
+        let name_off = (binfmt.u32_le(b, sh) ?? 0).to_u64()
+        let name = binfmt.cstr(b, pool + name_off, 32) ?? ""
+        if name == ".ARM.attributes" {
+            found = true
+            assert binfmt.u32_le(b, sh + 4) == .Some(0x70000003)
+            let off = (binfmt.u32_le(b, sh + 16) ?? 0).to_u64()
+            let size = (binfmt.u32_le(b, sh + 20) ?? 0).to_u64()
+            let want: [u8; 32] = [
+                65, 31, 0, 0, 0, 97, 101, 97, 98, 105, 0, 1, 21, 0, 0, 0,
+                6, 13, 7, 77, 9, 2, 10, fpu_attrs.fp_arch, 24, 1, 25, 1,
+                27, fpu_attrs.hardfp_use, 28, fpu_attrs.vfp_args,
+            ]
+            assert size == 32u64
+            for j in 0..want.len() {
+                assert b[off + j] == want[j]
+            }
+        }
+    }
+    assert found
+}

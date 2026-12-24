@@ -1,0 +1,235 @@
+/// Turn memory no pointer can reach into SSA values, then shrink what is left.
+/// A cell is a naturally aligned group of at most four bytes that accesses
+/// treat as one unit. Reads on demand create phis only where a value is live.
+namespace compiler
+
+/// Larger objects stay in memory.
+priv const THUMB_MAX_PROMOTED: u32 = 1024
+
+pub struct ThumbCells {
+    /// Per object and byte: the width of its cell, 0 if unused.
+    priv width: Vec<Vec<u32>> = []
+    priv pinned: Vec<Vec<bool>> = []
+    priv ids: Map<(u32, u32), u32> = Map.new()
+    priv ends: Map<(u32, u32), u32> = Map.new()
+    priv open: Vec<(u32, u32, u32)> = []
+    priv alias: Vec<u32> = []
+}
+
+/// Container of an access, or none when it straddles a word.
+priv fn thumb_container(off: u32, width: u32) -> Option<(u32, u32)> {
+    if off % width == 0 { return .Some((off, width)) }
+    if off % 4 + width <= 4 { return .Some((off & ~3u32, 4)) }
+    .None
+}
+
+pub fn ThumbCells.pin(mut c: ThumbCells, obj: u32, off: u32, width: u32) {
+    let n = c.pinned[obj.to_u64()].len()
+    for k in 0..width {
+        let at = off.to_u64() + k.to_u64()
+        if at < n { c.pinned[obj.to_u64()][at] = true }
+    }
+}
+
+/// Bytes from `imm` that an instruction naming an object can touch.
+priv fn thumb_reach(i: ThumbInst) -> u32 { if i.span != 0 { i.span } else { std.num.max(i.width, 1u32) } }
+
+priv fn thumb_direct(i: ThumbInst) -> bool { (i.op is .Load | .Store) && i.obj != THUMB_NONE }
+
+priv fn thumb_cells(f: ThumbIr) -> ThumbCells {
+    let c = ThumbCells { alias: [r for r in 0u32..f.regs] }
+    for o in f.objects {
+        // Round up so every container of an in-bounds access has bytes here.
+        let n = if o.size > THUMB_MAX_PROMOTED { 0u64 } else { ((o.size + 3) & ~3u32).to_u64() }
+        c.width.push(Vec.filled(n, 0u32))
+        c.pinned.push(Vec.filled(n, false))
+    }
+    for b in f.blocks {
+        for i in b.insts {
+            if i.obj == THUMB_NONE { continue }
+            if !thumb_direct(i) || i.b != THUMB_NONE { c.pin(i.obj, i.imm, thumb_reach(i)); continue }
+            let o = i.obj.to_u64()
+            let spot = thumb_container(i.imm, i.width)
+            if i.volatile || spot is .None { c.pin(i.obj, i.imm, i.width); continue }
+            let (base, width) = spot ?? (0, 0)
+            if base.to_u64() + width.to_u64() > c.width[o].len() { c.pin(i.obj, i.imm, i.width); continue }
+            for k in 0..width { let at = (base + k).to_u64(); c.width[o][at] = std.num.max(c.width[o][at], width) }
+        }
+    }
+    // One pinned byte keeps its whole cell in memory.
+    for o in 0..c.width.len() {
+        let at = 0u64
+        while at < c.width[o].len() {
+            let n = std.num.max(c.width[o][at], 1u32).to_u64()
+            let any = false
+            for k in 0..n { if c.pinned[o][at + k] { any = true } }
+            if any { for k in 0..n { c.pinned[o][at + k] = true } }
+            at += n
+        }
+    }
+    c
+}
+
+/// `(cell, its first byte, its width)` when this access is promotable.
+pub fn ThumbCells.cell(mut c: ThumbCells, i: ThumbInst) -> Option<(u32, u32, u32)> {
+    if !thumb_direct(i) || i.b != THUMB_NONE { return .None }
+    let o = i.obj.to_u64()
+    let at = i.imm.to_u64()
+    if at >= c.width[o].len() || c.pinned[o][at] || c.width[o][at] == 0 { return .None }
+    let w = c.width[o][at]
+    let base = i.imm & ~(w - 1)
+    let id = c.ids.lookup((i.obj, base)) ?? c.ids.len().to_u32()
+    c.ids.insert((i.obj, base), id)
+    .Some((id, base, w))
+}
+
+/// Value of a cell on leaving a block. An unknown one is what entered it.
+pub fn ThumbCells.leaving(mut c: ThumbCells, mut f: ThumbIr, cell: u32, b: u32) -> u32 {
+    if c.ends.lookup((cell, b)) is .Some(r) { return r }
+    let r = f.reg()
+    c.alias.push(r)
+    c.ends.insert((cell, b), r)
+    c.open.push((cell, b, r))
+    r
+}
+
+priv fn thumb_promote(mut f: ThumbIr) {
+    let c = thumb_cells(f)
+    let g = thumb_graph(f)
+    let make = (0u32, 0u32)
+    let _ = make
+    for b in g.order {
+        let old = std.mem.take(mut f.blocks[b.to_u64()].insts)
+        let out: Vec<ThumbInst> = []
+        for i in old {
+            let .Some((id, base, w)) = c.cell(i) else { out.push(i); continue }
+            let shift = 8 * (i.imm - base)
+            let mask = thumb_low_mask(8 * i.width)
+            if i.op is .Store {
+                if i.width == w { c.ends.insert((id, b), i.c); continue }
+                let was = c.leaving(mut f, id, b)
+                let kept = f.reg()
+                let part = f.reg()
+                let moved = f.reg()
+                let all = f.reg()
+                for r in [kept, part, moved, all] { c.alias.push(r) }
+                out.push(ThumbInst { op: .And, dst: kept, a: was, imm: ~(mask << shift) })
+                out.push(ThumbInst { op: .And, dst: part, a: i.c, imm: mask })
+                out.push(ThumbInst { op: .Shl, dst: moved, a: part, imm: shift })
+                out.push(ThumbInst { op: .Or, dst: all, a: kept, b: moved })
+                c.ends.insert((id, b), all)
+                continue
+            }
+            let value = c.leaving(mut f, id, b)
+            if i.width == 4 { c.alias[i.dst.to_u64()] = value; continue }
+            if shift != 0 {
+                let low = f.reg()
+                c.alias.push(low)
+                out.push(ThumbInst { op: .Lsr, dst: low, a: value, imm: shift })
+                value = low
+            }
+            if i.signed { out.push(ThumbInst { op: .Sext, dst: i.dst, a: value, width: i.width }) }
+            else { out.push(ThumbInst { op: .And, dst: i.dst, a: value, imm: mask }) }
+        }
+        f.blocks[b.to_u64()].insts = move out
+    }
+    loop {
+        let (id, b, r) = c.open.pop() ?? break
+        // The first placeholder of a block is what flows in, even if a later
+        // store replaced the value that flows out.
+        let preds = g.preds[b.to_u64()].len()
+        if preds == 0 || b == 0 {
+            let zero = f.constant(0)
+            while c.alias.len() < f.regs.to_u64() { c.alias.push(c.alias.len().to_u32()) }
+            c.alias[r.to_u64()] = zero
+        } else if preds == 1 {
+            let v = c.leaving(mut f, id, g.preds[b.to_u64()][0])
+            c.alias[r.to_u64()] = v
+        } else {
+            let phi = ThumbPhi { dst: r }
+            for k in 0..preds {
+                let p = g.preds[b.to_u64()][k]
+                phi.args.push(ThumbEdge { from_bb: p, value: c.leaving(mut f, id, p) })
+            }
+            f.blocks[b.to_u64()].phis.push(move phi)
+        }
+    }
+    thumb_rename(mut f, c.alias)
+    thumb_compact(mut f)
+}
+
+/// Replace every read by its alias.
+priv fn thumb_rename(mut f: ThumbIr, alias: Vec<u32>) {
+    for b in 0..f.blocks.len() {
+        for phi in mut f.blocks[b].phis { for a in mut phi.args { a.value = thumb_mapped(alias, a.value) } }
+        for j in 0..f.blocks[b].insts.len() {
+            let i = f.blocks[b].insts[j]
+            thumb_map_reads(mut f, mut i, alias)
+            f.blocks[b].insts[j] = i
+        }
+        thumb_map_exit(mut f.blocks[b].exit, alias)
+    }
+}
+
+/// Split each object into the disjoint ranges still in memory.
+priv fn thumb_compact(mut f: ThumbIr) {
+    thumb_drop_stores(mut f)
+    let spans: Vec<Vec<(u32, u32)>> = [[] for _ in f.objects]
+    for b in f.blocks {
+        for i in b.insts {
+            if i.obj == THUMB_NONE { continue }
+            let o = f.objects[i.obj.to_u64()]
+            let unit = if o.align >= 8 { 7u32 } else { 3u32 }
+            let start = i.imm & ~unit
+            spans[i.obj.to_u64()].push((start, i.imm + thumb_reach(i)))
+        }
+    }
+    let old = std.mem.take(mut f.objects)
+    let moved: Vec<Vec<(u32, u32, u32)>> = []
+    for o in 0..old.len() {
+        spans[o].sort_by { x, y => x.0.cmp(y.0) }
+        let rows: Vec<(u32, u32, u32)> = []
+        for (lo, hi) in spans[o] {
+            if rows.len() > 0 && lo < rows[rows.len() - 1].1 {
+                let last = rows.len() - 1
+                rows[last] = (rows[last].0, std.num.max(rows[last].1, hi), rows[last].2)
+            } else { rows.push((lo, hi, 0)) }
+        }
+        for k in 0..rows.len() {
+            let (lo, hi, _) = rows[k]
+            rows[k] = (lo, hi, f.objects.len().to_u32())
+            f.objects.push(ThumbObject { size: hi - lo, align: old[o].align })
+        }
+        moved.push(move rows)
+    }
+    for b in 0..f.blocks.len() {
+        for j in 0..f.blocks[b].insts.len() {
+            let i = f.blocks[b].insts[j]
+            if i.obj == THUMB_NONE { continue }
+            for (lo, hi, id) in moved[i.obj.to_u64()] {
+                if i.imm >= lo && i.imm < hi { f.blocks[b].insts[j] = ThumbInst { obj: id, imm: i.imm - lo, ..i }; break }
+            }
+        }
+    }
+}
+
+/// Delete stores to bytes nothing can read.
+priv fn thumb_drop_stores(mut f: ThumbIr) {
+    let read: Vec<Vec<(u32, u32)>> = [[] for _ in f.objects]
+    for b in f.blocks {
+        for i in b.insts {
+            if i.obj != THUMB_NONE && (!(i.op is .Store) || i.volatile) { read[i.obj.to_u64()].push((i.imm, i.imm + thumb_reach(i))) }
+        }
+    }
+    for b in 0..f.blocks.len() {
+        let old = std.mem.take(mut f.blocks[b].insts)
+        for i in old {
+            if i.op is .Store && i.obj != THUMB_NONE && !i.volatile {
+                let seen = false
+                for (lo, hi) in read[i.obj.to_u64()] { if i.imm < hi && lo < i.imm + thumb_reach(i) { seen = true } }
+                if !seen { continue }
+            }
+            f.blocks[b].insts.push(i)
+        }
+    }
+}

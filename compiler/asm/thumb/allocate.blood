@@ -1,0 +1,495 @@
+/// Graph coloring over r0 to r12 and LR. Phis become copies that coalescing
+/// removes again. Values that do not fit reload from the frame, or are computed
+/// again when they need no operands.
+namespace compiler
+
+pub struct ThumbHomes {
+    /// Physical register of each virtual one.
+    priv color: Vec<u32> = []
+    /// Registers live out of each block, as bits.
+    priv out: Vec<Vec<u64>> = []
+}
+
+priv fn thumb_bit(set: Vec<u64>, r: u32) -> bool { (set[r.to_u64() / 64] >> (r.to_u64() % 64)) & 1 != 0 }
+priv fn thumb_set(mut set: Vec<u64>, r: u32) { set[r.to_u64() / 64] |= 1u64 << (r.to_u64() % 64) }
+priv fn thumb_unset(mut set: Vec<u64>, r: u32) { set[r.to_u64() / 64] &= ~(1u64 << (r.to_u64() % 64)) }
+
+/// Operands that occupy a register. Loose constants load straight into their
+/// ABI register instead.
+priv fn thumb_seen_reads(f: ThumbIr, i: ThumbInst, mut out: Vec<u32>) {
+    let at = out.len()
+    thumb_push_reads(f, i, mut out)
+    if !(i.op is .Call) { return }
+    let all = out.slice(at, out.len())
+    out.truncate(at)
+    for r in all { if f.constant_of(r) is .None || !thumb_loose(f, r) { out.push(r) } }
+}
+
+priv fn thumb_seen_exit(f: ThumbIr, e: ThumbExit, mut out: Vec<u32>) {
+    for r in [e.a, e.b, e.c, e.d] { if r != THUMB_NONE && !(e.kind is .Return && thumb_loose(f, r)) { out.push(r) } }
+}
+
+/// Live-out sets of a phi-free function.
+priv fn thumb_live_out(f: ThumbIr, order: Vec<u32>) -> Vec<Vec<u64>> {
+    let words = f.regs.to_u64() / 64 + 1
+    let gen: Vec<Vec<u64>> = [Vec.filled(words, 0u64) for _ in f.blocks]
+    let kill: Vec<Vec<u64>> = [Vec.filled(words, 0u64) for _ in f.blocks]
+    let reads: Vec<u32> = []
+    let writes: Vec<u32> = []
+    for b in 0..f.blocks.len() {
+        for i in f.blocks[b].insts {
+            reads.clear()
+            writes.clear()
+            thumb_seen_reads(f, i, mut reads)
+            thumb_push_writes(f, i, mut writes)
+            for r in reads { if !thumb_bit(kill[b], r) { thumb_set(mut gen[b], r) } }
+            for r in writes { thumb_set(mut kill[b], r) }
+        }
+        reads.clear()
+        thumb_seen_exit(f, f.blocks[b].exit, mut reads)
+        for r in reads { if !thumb_bit(kill[b], r) { thumb_set(mut gen[b], r) } }
+    }
+    let out: Vec<Vec<u64>> = [Vec.filled(words, 0u64) for _ in f.blocks]
+    let next: Vec<u32> = []
+    loop {
+        let changed = false
+        for k in 0..order.len() {
+            let b = order[order.len() - 1 - k].to_u64()
+            next.clear()
+            thumb_push_targets(f.blocks[b].exit, mut next)
+            for t in next {
+                for w in 0..words {
+                    let bits = gen[t.to_u64()][w] | (out[t.to_u64()][w] & ~kill[t.to_u64()][w])
+                    if (bits & ~out[b][w]) != 0 { out[b][w] |= bits; changed = true }
+                }
+            }
+        }
+        if !changed { return out }
+    }
+    out
+}
+
+/// Replace phis by copies through one fresh register per phi. The fresh names
+/// keep swaps and lost copies correct whatever coalescing does later.
+priv fn thumb_leave_ssa(mut f: ThumbIr) {
+    let g = thumb_graph(f)
+    for b in g.order {
+        if f.blocks[b.to_u64()].phis.len() == 0 { continue }
+        for p in g.preds[b.to_u64()] {
+            if !(f.blocks[p.to_u64()].exit.kind is .Branch) { continue }
+            let mid = f.block()
+            f.blocks[mid.to_u64()].exit = thumb_jump(b)
+            if f.blocks[p.to_u64()].exit.yes == b { f.blocks[p.to_u64()].exit.yes = mid }
+            if f.blocks[p.to_u64()].exit.no == b { f.blocks[p.to_u64()].exit.no = mid }
+            for phi in mut f.blocks[b.to_u64()].phis { for a in mut phi.args { if a.from_bb == p { a.from_bb = mid } } }
+        }
+    }
+    for b in 0..f.blocks.len() {
+        let phis = std.mem.take(mut f.blocks[b].phis)
+        if phis.len() == 0 { continue }
+        let insts: Vec<ThumbInst> = []
+        for phi in phis {
+            let t = f.reg()
+            insts.push(ThumbInst { op: .Copy, dst: phi.dst, a: t })
+            for a in phi.args {
+                let i = if thumb_loose(f, a.value) { ThumbInst { op: .Const, dst: t, imm: f.constant_of(a.value) ?? 0 } } else { ThumbInst { op: .Copy, dst: t, a: a.value } }
+                f.blocks[a.from_bb.to_u64()].insts.push(i)
+            }
+        }
+        for i in f.blocks[b].insts { insts.push(i) }
+        f.blocks[b].insts = move insts
+    }
+    thumb_detach(mut f)
+}
+
+pub struct ThumbColoring {
+    priv n: u64 = 0
+    priv words: u64 = 0
+    priv matrix: Vec<u64> = []
+    priv near: Vec<Vec<u32>> = []
+    priv mask: Vec<u32> = []
+    /// Dynamic and static access counts.
+    priv heat: Vec<u64> = []
+    priv sites: Vec<u32> = []
+    priv hints: Vec<Vec<u32>> = []
+    /// Copies, hottest first.
+    priv pairs: Vec<(u64, u32, u32)> = []
+}
+
+pub fn ThumbColoring.meets(c: ThumbColoring, x: u32, y: u32) -> bool {
+    (c.matrix[x.to_u64() * c.words + y.to_u64() / 64] >> (y.to_u64() % 64)) & 1 != 0
+}
+
+pub fn ThumbColoring.join(mut c: ThumbColoring, x: u32, y: u32) {
+    if x == y || c.meets(x, y) { return }
+    c.matrix[x.to_u64() * c.words + y.to_u64() / 64] |= 1u64 << (y.to_u64() % 64)
+    c.matrix[y.to_u64() * c.words + x.to_u64() / 64] |= 1u64 << (x.to_u64() % 64)
+    c.near[x.to_u64()].push(y)
+    c.near[y.to_u64()].push(x)
+}
+
+/// Results written before the last operand is read.
+priv fn thumb_early(op: ThumbOp) -> bool { op is .AddPair | .SubPair | .AddPairCheck | .SubPairCheck | .Rmw | .CmpXchg }
+
+priv fn thumb_interfere(f: ThumbIr, g: ThumbGraph, live_out: Vec<Vec<u64>>, all: u32) -> ThumbColoring {
+    let n = f.regs.to_u64()
+    let c = ThumbColoring {
+        n, words: n / 64 + 1, matrix: Vec.filled(n * (n / 64 + 1), 0u64), near: [[] for _ in 0..n], mask: Vec.filled(n, all),
+        heat: Vec.filled(n, 0u64), sites: Vec.filled(n, 0u32), hints: [[] for _ in 0..n],
+    }
+    let often = thumb_frequency(f, g)
+    let copies: Vec<(u64, u32, u32)> = []
+    let reads: Vec<u32> = []
+    let writes: Vec<u32> = []
+    for b in g.order {
+        let live = live_out[b.to_u64()].clone()
+        let weight = often[b.to_u64()]
+        let e = f.blocks[b.to_u64()].exit
+        reads.clear()
+        thumb_seen_exit(f, e, mut reads)
+        for r in reads { thumb_set(mut live, r); c.heat[r.to_u64()] += weight; c.sites[r.to_u64()] += 1 }
+        if e.kind is .Return && !f.ret_fp {
+            let words = [e.a, e.b, e.c, e.d]
+            for k in 0u32..4 { if words[k.to_u64()] != THUMB_NONE { c.hints[words[k.to_u64()].to_u64()].push(k) } }
+        }
+        let count = f.blocks[b.to_u64()].insts.len()
+        for j in 0..count {
+            let i = f.blocks[b.to_u64()].insts[count - 1 - j]
+            reads.clear()
+            writes.clear()
+            thumb_seen_reads(f, i, mut reads)
+            thumb_push_writes(f, i, mut writes)
+            for r in reads { c.heat[r.to_u64()] += weight; c.sites[r.to_u64()] += 1 }
+            for r in writes { c.heat[r.to_u64()] += weight; c.sites[r.to_u64()] += 1 }
+            if i.op is .Copy { thumb_unset(mut live, i.a); copies.push((weight, i.dst, i.a)) }
+            for r in writes { thumb_set(mut live, r) }
+            for r in writes {
+                for w in 0..c.words {
+                    let bits = live[w]
+                    while bits != 0 {
+                        c.join(r, (w * 64 + bits.trailing_zeros()).to_u32())
+                        bits &= bits - 1
+                    }
+                }
+                if thumb_early(i.op) { for u in reads { c.join(r, u) } }
+            }
+            for r in writes { thumb_unset(mut live, r) }
+            if i.op is .Param && f.lanes[i.imm.to_u64()] is .Core(k) { c.hints[i.dst.to_u64()].push(k) }
+            if i.op is .Call {
+                for w in 0..c.words {
+                    let bits = live[w]
+                    while bits != 0 {
+                        c.mask[w * 64 + bits.trailing_zeros()] &= 0xff0
+                        bits &= bits - 1
+                    }
+                }
+                let site = f.calls[i.imm.to_u64()]
+                for k in 0..site.args.len() { if site.lanes[k] is .Core(r) { c.hints[site.args[k].to_u64()].push(r) } }
+                if !site.fp { for k in 0..site.rets.len() { if site.rets[k] != THUMB_NONE { c.hints[site.rets[k].to_u64()].push(k.to_u32()) } } }
+            }
+            for r in reads { thumb_set(mut live, r) }
+        }
+    }
+    copies.sort_by { x, y => y.0.cmp(x.0) }
+    c.pairs = move copies
+    for b in f.blocks { for i in b.insts { if i.op is .Symbol || (i.op is .Const && !thumb_cheap(i.imm)) { c.heat[i.dst.to_u64()] *= 2 } } }
+    c
+}
+
+/// Merge copies whose ends never interfere, unless that could cost a spill.
+/// Returns replacements, or nothing once no copy can merge.
+priv fn thumb_coalesce(mut c: ThumbColoring) -> Option<Vec<u32>> {
+    let map: Vec<u32> = [r for r in 0u32..c.n.to_u32()]
+    let any = false
+    let touched = Vec.filled(c.n, false)
+    for (_, p, q) in c.pairs {
+        let x = p
+        let y = q
+        if x == y || c.meets(x, y) { continue }
+        // A hotter copy waiting for the next round keeps its ends to itself.
+        if touched[x.to_u64()] || touched[y.to_u64()] { touched[x.to_u64()] = true; touched[y.to_u64()] = true; continue }
+        let mask = c.mask[x.to_u64()] & c.mask[y.to_u64()]
+        let heavy = 0u32
+        for list in [x, y] {
+            for r in c.near[list.to_u64()] {
+                if list == y && c.meets(x, r) { continue }
+                let shared = if list == x && c.meets(y, r) { 1u64 } else { 0u64 }
+                if c.near[r.to_u64()].len() - shared >= c.mask[r.to_u64()].popcount().to_u64() { heavy += 1 }
+            }
+        }
+        if heavy >= mask.popcount() { continue }
+        // Neighbors of a merged pair changed, so leave them to the next round.
+        map[y.to_u64()] = x
+        touched[x.to_u64()] = true
+        touched[y.to_u64()] = true
+        for list in [x, y] { for r in c.near[list.to_u64()] { touched[r.to_u64()] = true } }
+        any = true
+    }
+    if any { .Some(map) } else { .None }
+}
+
+/// Colors in `Ok`, else the registers to spill.
+priv fn thumb_paint(c: ThumbColoring, fixed: Vec<bool>, used: Vec<bool>, saves: bool) -> (Vec<u32>, Vec<u32>) {
+    let degree: Vec<u64> = [near.len() for near in c.near]
+    let gone = Vec.filled(c.n, false)
+    let stack: Vec<u32> = []
+    let left = 0u64
+    for r in 0..c.n { if used[r] { left += 1 } else { gone[r] = true } }
+    while left > 0 {
+        let pick = THUMB_NONE
+        // Push registers with few uses for their reach first. Busy short ones
+        // then choose first and get the low registers that encode best.
+        for r in 0..c.n { if !gone[r] && degree[r] < c.mask[r].popcount().to_u64() && (pick == THUMB_NONE || thumb_denser(c, pick, r.to_u32())) { pick = r.to_u32() } }
+        if pick == THUMB_NONE {
+            for r in 0..c.n {
+                if gone[r] { continue }
+                if pick == THUMB_NONE { pick = r.to_u32(); continue }
+                let p = pick.to_u64()
+                if fixed[r] != fixed[p] { if fixed[p] { pick = r.to_u32() }; continue }
+                if c.heat[r] * (degree[p] + 1) < c.heat[p] * (degree[r] + 1) { pick = r.to_u32() }
+            }
+        }
+        gone[pick.to_u64()] = true
+        stack.push(pick)
+        for r in c.near[pick.to_u64()] { if degree[r.to_u64()] > 0 { degree[r.to_u64()] -= 1 } }
+        left -= 1
+    }
+    let color = Vec.filled(c.n, THUMB_NONE)
+    let spill: Vec<u32> = []
+    let opened = 0u32
+    loop {
+        let r = stack.pop() ?? break
+        let open = c.mask[r.to_u64()]
+        for q in c.near[r.to_u64()] { if color[q.to_u64()] != THUMB_NONE { open &= ~(1u32 << color[q.to_u64()]) } }
+        if open == 0 { spill.push(r); continue }
+        let best = THUMB_NONE
+        let price = 0u32
+        for k in 0u32..15 {
+            if (open >> k) & 1 == 0 { continue }
+            let cost = 100 + k / 4
+            if k > 7 { cost += std.num.min(c.sites[r.to_u64()], 8u32) * 2 }
+            if saves && k > 3 && k < 12 && (opened >> k) & 1 == 0 { cost += 20 }
+            for h in c.hints[r.to_u64()] { if h == k { cost -= 6 } }
+            for (_, x, y) in c.pairs { if (x == r && color[y.to_u64()] == k) || (y == r && color[x.to_u64()] == k) { cost -= 6 } }
+            cost = std.num.max(cost, 1u32)
+            if best == THUMB_NONE || cost < price { best = k; price = cost }
+        }
+        color[r.to_u64()] = best
+        opened |= 1u32 << best
+    }
+    (color, spill)
+}
+
+/// Rewrite `r` to live only around its uses.
+priv fn thumb_spill(mut f: ThumbIr, list: Vec<u32>, mut fixed: Vec<bool>) {
+    let count = Vec.filled(f.regs.to_u64(), 0u32)
+    let maker = Vec.filled(f.regs.to_u64(), THUMB_PHI)
+    let writes: Vec<u32> = []
+    for b in f.blocks {
+        for i in b.insts {
+            writes.clear()
+            thumb_push_writes(f, i, mut writes)
+            for r in writes { count[r.to_u64()] += 1; maker[r.to_u64()] = i }
+        }
+    }
+    let reads: Vec<u32> = []
+    for r in list {
+        let again = count[r.to_u64()] == 1 && thumb_leaf(maker[r.to_u64()])
+        let obj = if again { THUMB_NONE } else { f.object(4, 4) }
+        for b in 0..f.blocks.len() {
+            let old = std.mem.take(mut f.blocks[b].insts)
+            let out: Vec<ThumbInst> = []
+            for given in old {
+                let i = given
+                if again && i.dst == r { continue }
+                reads.clear()
+                thumb_seen_reads(f, i, mut reads)
+                if reads.contains(r) {
+                    if i.op is .Copy {
+                        out.push(if again { ThumbInst { dst: i.dst, ..maker[r.to_u64()] } } else { ThumbInst { op: .Load, dst: i.dst, obj } })
+                        continue
+                    }
+                    let n = f.reg()
+                    fixed.push(true)
+                    out.push(if again { ThumbInst { dst: n, ..maker[r.to_u64()] } } else { ThumbInst { op: .Load, dst: n, obj } })
+                    thumb_swap_reads(mut f, mut i, r, n)
+                }
+                writes.clear()
+                thumb_push_writes(f, i, mut writes)
+                if writes.contains(r) {
+                    if i.op is .Copy { out.push(ThumbInst { op: .Store, obj, c: i.a }); continue }
+                    let n = f.reg()
+                    fixed.push(true)
+                    let map = [k for k in 0u32..f.regs]
+                    map[r.to_u64()] = n
+                    thumb_map_writes(mut f, mut i, map)
+                    out.push(i)
+                    out.push(ThumbInst { op: .Store, obj, c: n })
+                } else { out.push(i) }
+            }
+            let e = f.blocks[b].exit
+            reads.clear()
+            thumb_seen_exit(f, e, mut reads)
+            if reads.contains(r) {
+                let n = f.reg()
+                fixed.push(true)
+                out.push(if again { ThumbInst { dst: n, ..maker[r.to_u64()] } } else { ThumbInst { op: .Load, dst: n, obj } })
+                if e.a == r { e.a = n }
+                if e.b == r { e.b = n }
+                if e.c == r { e.c = n }
+                if e.d == r { e.d = n }
+                f.blocks[b].exit = e
+            }
+            if b == 0 {
+                // Incoming words arrive together, before anything else runs.
+                f.blocks[0].insts = [i for i in out if i.op is .Param]
+                for i in out { if !(i.op is .Param) { f.blocks[0].insts.push(i) } }
+            } else { f.blocks[b].insts = move out }
+        }
+    }
+}
+
+/// Assign registers. `all` holds the ones this function may use.
+priv fn thumb_allocate(mut f: ThumbIr, all: u32, saves: bool) -> ThumbHomes fails { BodyGap } {
+    thumb_leave_ssa(mut f)
+    let fixed = Vec.filled(f.regs.to_u64(), false)
+    let g = thumb_graph(f)
+    for _ in 0..200 {
+        let out = thumb_live_out(f, g.order)
+        let c = thumb_interfere(f, g, out, all)
+        let used = [s != 0 for s in c.sites]
+        let merged = if c.n <= THUMB_TRY_REGS { thumb_gamble(mut c, fixed, used, saves) } else { thumb_coalesce(mut c) }
+        if merged is .Some(map) { thumb_merge(mut f, map, mut fixed); continue }
+        let (color, spill) = thumb_paint(c, fixed, used, saves)
+        if spill.len() == 0 { return ThumbHomes { color, out } }
+        for r in spill { if fixed[r.to_u64()] { fail BodyGap { reason: "Thumb register pressure" } } }
+        thumb_spill(mut f, spill, mut fixed)
+    }
+    fail BodyGap { reason: "Thumb register allocation does not converge" }
+}
+
+/// Loose constants reach only core registers unaided. Stack and VFP lanes need
+/// one in a register first.
+priv fn thumb_ground(mut f: ThumbIr) {
+    for b in 0..f.blocks.len() {
+        let out: Vec<ThumbInst> = []
+        for i in std.mem.take(mut f.blocks[b].insts) {
+            if i.op is .Call {
+                let c = i.imm.to_u64()
+                for k in 0..f.calls[c].args.len() {
+                    if !(f.calls[c].lanes[k] is .Core) { f.calls[c].args[k] = thumb_grounded(mut f, mut out, f.calls[c].args[k]) }
+                }
+            }
+            out.push(i)
+        }
+        if f.ret_fp && f.blocks[b].exit.kind is .Return {
+            let e = f.blocks[b].exit
+            e.a = thumb_grounded(mut f, mut out, e.a)
+            e.b = thumb_grounded(mut f, mut out, e.b)
+            e.c = thumb_grounded(mut f, mut out, e.c)
+            e.d = thumb_grounded(mut f, mut out, e.d)
+            f.blocks[b].exit = e
+        }
+        f.blocks[b].insts = move out
+    }
+}
+
+priv fn thumb_grounded(mut f: ThumbIr, mut out: Vec<ThumbInst>, r: u32) -> u32 {
+    if r == THUMB_NONE || !thumb_loose(f, r) { return r }
+    let dst = f.reg()
+    out.push(ThumbInst { op: .Const, dst, imm: f.constant_of(r) ?? 0 })
+    dst
+}
+
+/// Give each constant that loads straight into an ABI register its own name.
+/// Every other constant has an instruction by now and is an ordinary value.
+priv fn thumb_detach(mut f: ThumbIr) {
+    thumb_ground(mut f)
+    let split: Map<u32, u32> = Map.new()
+    for k in 0..f.calls.len() {
+        for j in 0..f.calls[k].args.len() { f.calls[k].args[j] = thumb_apart(mut f, mut split, f.calls[k].args[j]) }
+        f.calls[k].env = thumb_apart(mut f, mut split, f.calls[k].env)
+    }
+    for b in 0..f.blocks.len() {
+        if !(f.blocks[b].exit.kind is .Return) { continue }
+        let e = f.blocks[b].exit
+        e.a = thumb_apart(mut f, mut split, e.a)
+        e.b = thumb_apart(mut f, mut split, e.b)
+        e.c = thumb_apart(mut f, mut split, e.c)
+        e.d = thumb_apart(mut f, mut split, e.d)
+        f.blocks[b].exit = e
+    }
+    for b in 0..f.blocks.len() { for i in f.blocks[b].insts { if i.op is .Const { f.known[i.dst.to_u64()] = .None } } }
+}
+
+priv fn thumb_apart(mut f: ThumbIr, mut split: Map<u32, u32>, r: u32) -> u32 {
+    if r == THUMB_NONE || !thumb_loose(f, r) { return r }
+    if split.lookup(r) is .Some(n) { return n }
+    let n = f.reg()
+    f.known[n.to_u64()] = f.known[r.to_u64()]
+    split.insert(r, n)
+    n
+}
+
+/// Larger functions merge copies by neighbor counts alone.
+priv const THUMB_TRY_REGS: u64 = 600
+
+priv fn thumb_denser(c: ThumbColoring, x: u32, y: u32) -> bool {
+    let p = x.to_u64()
+    let q = y.to_u64()
+    c.sites[p].to_u64() * (c.near[q].len() + 4) > c.sites[q].to_u64() * (c.near[p].len() + 4)
+}
+
+priv fn thumb_merge(mut f: ThumbIr, map: Vec<u32>, mut fixed: Vec<bool>) {
+    for b in 0..f.blocks.len() {
+        let old = std.mem.take(mut f.blocks[b].insts)
+        for given in old {
+            let i = given
+            thumb_map_reads(mut f, mut i, map)
+            thumb_map_writes(mut f, mut i, map)
+            if !(i.op is .Copy && i.dst == i.a) { f.blocks[b].insts.push(i) }
+        }
+        thumb_map_exit(mut f.blocks[b].exit, map)
+    }
+    for r in 0..map.len() { if map[r] != r.to_u32() && fixed[r] { fixed[map[r].to_u64()] = true } }
+}
+
+/// Merge copies, hottest first, unless new spills would run more often. The merged node keeps the union of both neighborhoods.
+priv fn thumb_gamble(mut c: ThumbColoring, fixed: Vec<bool>, given: Vec<bool>, saves: bool) -> Option<Vec<u32>> {
+    let map: Vec<u32> = [r for r in 0u32..c.n.to_u32()]
+    let used = given.clone()
+    let any = false
+    let (_, first) = thumb_paint(c, fixed, used, saves)
+    let before = thumb_toll(c, fixed, first)
+    for k in 0..c.pairs.len() {
+        let x = thumb_mapped(map, c.pairs[k].1)
+        let y = thumb_mapped(map, c.pairs[k].2)
+        if x == y || c.meets(x, y) || (c.mask[x.to_u64()] & c.mask[y.to_u64()]) == 0 { continue }
+        let t = c.clone()
+        for r in c.near[y.to_u64()] {
+            t.join(x, r)
+            t.near[r.to_u64()] = [q for q in t.near[r.to_u64()] if q != y]
+        }
+        t.near[y.to_u64()] = []
+        t.mask[x.to_u64()] &= t.mask[y.to_u64()]
+        t.sites[x.to_u64()] += t.sites[y.to_u64()]
+        t.heat[x.to_u64()] += t.heat[y.to_u64()]
+        for h in c.hints[y.to_u64()] { t.hints[x.to_u64()].push(h) }
+        used[y.to_u64()] = false
+        let (_, spill) = thumb_paint(t, fixed, used, saves)
+        let after = thumb_toll(t, fixed, spill)
+        if after > before + c.pairs[k].0 { used[y.to_u64()] = true; continue }
+        before = after
+        c = move t
+        map[y.to_u64()] = x
+        any = true
+    }
+    if any { .Some([thumb_mapped(map, r) for r in map]) } else { .None }
+}
+
+/// Estimated accesses a set of spills adds.
+priv fn thumb_toll(c: ThumbColoring, fixed: Vec<bool>, spill: Vec<u32>) -> u64 {
+    let sum = 0u64
+    for r in spill { sum += if fixed[r.to_u64()] { 1u64 << 48 } else { c.heat[r.to_u64()] } }
+    sum
+}

@@ -1,0 +1,529 @@
+/// Lower BIR scalars and control flow to [[compiler.ThumbIr]]. A scalar BIR
+/// register always holds its canonical extension: zero for unsigned and Bool,
+/// sign for signed. Every operation below keeps that promise.
+namespace compiler
+
+/// A typed location: an object or a pointer plus a byte offset. `word` marks a
+/// scalar BIR register, whose narrow values occupy the whole word.
+@derive(Copy)
+pub struct ThumbPlace {
+    priv obj: u32 = 0xffffffff
+    priv base: u32 = 0xffffffff
+    priv off: u32 = 0
+    priv word: bool = false
+}
+
+pub struct ThumbBuild {
+    priv ir: ThumbIr = ThumbIr {}
+    priv regs: Vec<ThumbPlace> = []
+    priv slots: Vec<ThumbPlace> = []
+    priv sret: u32 = 0xffffffff
+    priv cur: u32 = 0
+}
+
+pub fn ThumbBuild.push(mut b: ThumbBuild, i: ThumbInst) {
+    b.ir.blocks[b.cur.to_u64()].insts.push(i)
+}
+
+/// Append `i` with a fresh result register.
+pub fn ThumbBuild.emit(mut b: ThumbBuild, i: ThumbInst) -> u32 {
+    let r = b.ir.reg()
+    b.push(ThumbInst { dst: r, ..i })
+    r
+}
+
+pub fn ThumbBuild.bin(mut b: ThumbBuild, op: ThumbOp, x: u32, y: u32) -> u32 {
+    b.emit(ThumbInst { op, a: x, b: y })
+}
+
+pub fn ThumbBuild.imm(mut b: ThumbBuild, op: ThumbOp, x: u32, imm: u32) -> u32 {
+    b.emit(ThumbInst { op, a: x, imm })
+}
+
+pub fn ThumbBuild.compare(mut b: ThumbBuild, cc: u32, x: u32, y: u32) -> u32 {
+    b.emit(ThumbInst { op: .SetCc, cc, a: x, b: y })
+}
+
+pub fn ThumbBuild.guard(mut b: ThumbBuild, cc: u32, x: u32, imm: u32) {
+    b.push(ThumbInst { op: .Guard, cc, a: x, imm })
+}
+
+/// Reduce a full word to the canonical form of `s`.
+pub fn ThumbBuild.canon(mut b: ThumbBuild, s: BirScalar, x: u32) -> u32 {
+    let bits = bit_width(s).to_u32()
+    if bits >= 32 { return x }
+    if is_signed_int(s) { return b.emit(ThumbInst { op: .Sext, a: x, width: bits / 8 }) }
+    b.imm(.And, x, (1u32 << bits) - 1)
+}
+
+priv fn thumb_number(m: BirModule, ty: u32) -> BirScalar fails { BodyGap } {
+    try { native_scalar(m, ty)? } catch {
+        _ => fail BodyGap { reason: "Thumb expected scalar type $ty" }
+    }
+}
+
+priv fn thumb_layout(m: BirModule, mut memo: AbiMemo, ty: u32) -> TypeLayout fails { BodyGap } {
+    type_layout(m, mut memo, ty) ?? fail BodyGap { reason: "no ARM layout for type $ty" }
+}
+
+priv fn thumb_is_word(m: BirModule, ty: u32) -> bool { m.types[ty.to_u64()] is .Bool | .Scalar }
+
+/// Word `i` of a scalar register.
+pub fn ThumbBuild.word(mut b: ThumbBuild, reg: u32, i: u32) -> u32 {
+    let at = b.regs[reg.to_u64()]
+    b.emit(ThumbInst { op: .Load, obj: at.obj, imm: 4 * i })
+}
+
+/// Define a scalar register. A 64-bit one without a high word is zero-extended.
+pub fn ThumbBuild.put(mut b: ThumbBuild, reg: u32, lo: u32, hi: Option<u32>) {
+    let obj = b.regs[reg.to_u64()].obj
+    b.push(ThumbInst { op: .Store, obj, c: lo })
+    if b.ir.objects[obj.to_u64()].size == 8 {
+        let top = hi ?? b.ir.constant(0)
+        b.push(ThumbInst { op: .Store, obj, imm: 4, c: top })
+    }
+}
+
+priv fn thumb_condition(s: BirScalar, op: BirBinOp) -> u32 fails { BodyGap } {
+    let signed = is_signed_int(s)
+    let fp = is_float(s)
+    match op {
+        .Eq => 0
+        .Ne => 1
+        .Lt => if signed { 11 } else { 3 }
+        .Ge => if signed || fp { 10 } else { 2 }
+        .Gt => if signed || fp { 12 } else { 8 }
+        .Le => if signed { 13 } else { 9 }
+        _ => fail BodyGap { reason: "Thumb invalid comparison" }
+    }
+}
+
+/// Parallel bit count. Each step doubles the field width.
+pub fn ThumbBuild.popcount(mut b: ThumbBuild, x: u32) -> u32 {
+    let half = b.imm(.Lsr, x, 1)
+    let odd = b.imm(.And, half, 0x55555555)
+    let pairs = b.bin(.Sub, x, odd)
+    let high = b.imm(.Lsr, pairs, 2)
+    let left = b.imm(.And, high, 0x33333333)
+    let right = b.imm(.And, pairs, 0x33333333)
+    let fours = b.bin(.Add, right, left)
+    let shifted = b.imm(.Lsr, fours, 4)
+    let both = b.bin(.Add, fours, shifted)
+    let bytes = b.imm(.And, both, 0x0f0f0f0f)
+    let ones = b.ir.constant(0x01010101)
+    let sum = b.bin(.Mul, bytes, ones)
+    b.imm(.Lsr, sum, 24)
+}
+
+pub fn ThumbBuild.unary(mut b: ThumbBuild, s: BirScalar, op: BirUnaryOp, dst: u32, src: u32) {
+    let bits = bit_width(s).to_u32()
+    let wide = bits == 64
+    let x = b.word(src, 0)
+    let top = if wide { b.word(src, 1) } else { THUMB_NONE }
+    let zero = b.ir.constant(0)
+    match op {
+        .IntNegWrap | .IntNegChecked | .IntNegNoWrap => {
+            if wide {
+                let hi = b.ir.reg()
+                let kind: ThumbOp = if op is .IntNegChecked { .SubPairCheck } else { .SubPair }
+                let lo = b.emit(ThumbInst { op: kind, dst2: hi, a: zero, b: x, c: zero, d: top, signed: true })
+                b.put(dst, lo, .Some(hi))
+                return
+            }
+            if op is .IntNegChecked { b.guard(0, x, 0u32.wrapping_sub(1u32 << (bits - 1))) }
+            let r = b.imm(.Rsb, x, 0)
+            if op is .IntNegWrap { r = b.canon(s, r) }
+            b.put(dst, r, .None)
+        }
+        .BoolNot => { let r = b.imm(.Xor, x, 1); b.put(dst, r, .None) }
+        .BitNot => {
+            let r = b.imm(.Xor, x, 0xffffffff)
+            let lo = b.canon(s, r)
+            let hi = if wide { Option.Some(b.imm(.Xor, top, 0xffffffff)) } else { Option<u32>.None }
+            b.put(dst, lo, hi)
+        }
+        .FloatNeg => {
+            if wide { let hi = b.imm(.Xor, top, 0x80000000); b.put(dst, x, .Some(hi)) }
+            else { let r = b.imm(.Xor, x, if bits == 16 { 0x8000 } else { 0x80000000 }); b.put(dst, r, .None) }
+        }
+        .SwapBytes => {
+            if wide {
+                let lo = b.imm(.Rev, top, 0)
+                let hi = b.imm(.Rev, x, 0)
+                b.put(dst, lo, .Some(hi))
+            } else if bits == 32 { let r = b.imm(.Rev, x, 0); b.put(dst, r, .None) }
+            else if bits == 16 { let r = b.imm(.Rev16, x, 0); let c = b.canon(s, r); b.put(dst, c, .None) }
+            else { b.put(dst, x, .None) }
+        }
+        .TrailingZeros => {
+            if bits < 32 { x = b.imm(.Or, x, 1u32 << bits) }
+            let flipped = b.imm(.Rbit, x, 0)
+            let n = b.imm(.Clz, flipped, 0)
+            if wide {
+                let above = b.imm(.Rbit, top, 0)
+                let m = b.imm(.Clz, above, 0)
+                let far = b.imm(.Add, m, 32)
+                n = b.emit(ThumbInst { op: .Select, cc: 1, a: x, imm: 0, c: n, d: far })
+            }
+            b.put(dst, n, .None)
+        }
+        .LeadingZeros => {
+            if wide {
+                let near = b.imm(.Clz, top, 0)
+                let low = b.imm(.Clz, x, 0)
+                let far = b.imm(.Add, low, 32)
+                let n = b.emit(ThumbInst { op: .Select, cc: 1, a: top, imm: 0, c: near, d: far })
+                b.put(dst, n, .None)
+                return
+            }
+            if bits < 32 { x = b.imm(.And, x, (1u32 << bits) - 1) }
+            let n = b.imm(.Clz, x, 0)
+            if bits < 32 { n = b.imm(.Sub, n, 32 - bits) }
+            b.put(dst, n, .None)
+        }
+        .PopCount => {
+            if bits < 32 { x = b.imm(.And, x, (1u32 << bits) - 1) }
+            let n = b.popcount(x)
+            if wide { let k = b.popcount(top); n = b.bin(.Add, n, k) }
+            b.put(dst, n, .None)
+        }
+    }
+}
+
+/// Trap unless `x` already is the canonical form of `s`.
+pub fn ThumbBuild.fits(mut b: ThumbBuild, s: BirScalar, x: u32) {
+    if is_signed_int(s) {
+        let c = b.canon(s, x)
+        b.push(ThumbInst { op: .Guard, cc: 1, a: c, b: x })
+    } else { b.guard(8, x, (1u32 << bit_width(s).to_u32()) - 1) }
+}
+
+/// ARM register shifts use the low byte of the count and yield zero from 32
+/// up, so each displaced half vanishes when its count wraps or overflows.
+pub fn ThumbBuild.shift_pair(mut b: ThumbBuild, kind: ThumbOp, lo: u32, hi: u32, n: u32) -> (u32, u32) {
+    let under = b.imm(.Rsb, n, 32)
+    let over = b.imm(.Sub, n, 32)
+    if kind is .Shl {
+        let low = b.bin(.Shl, lo, n)
+        let kept = b.bin(.Shl, hi, n)
+        let carried = b.bin(.Lsr, lo, under)
+        let moved = b.bin(.Shl, lo, over)
+        let some = b.bin(.Or, kept, carried)
+        return (low, b.bin(.Or, some, moved))
+    }
+    let high = b.bin(kind, hi, n)
+    let kept = b.bin(.Lsr, lo, n)
+    let carried = b.bin(.Shl, hi, under)
+    let near = b.bin(.Or, kept, carried)
+    if kind is .Asr {
+        // ASR fills with the sign instead of zero, so choose explicitly.
+        let far = b.bin(.Asr, hi, over)
+        return (b.emit(ThumbInst { op: .Select, cc: 2, a: n, imm: 32, c: far, d: near }), high)
+    }
+    let moved = b.bin(.Lsr, hi, over)
+    (b.bin(.Or, near, moved), high)
+}
+
+pub fn ThumbBuild.binary_wide(mut b: ThumbBuild, s: BirScalar, op: BirBinOp, dst: u32, lhs: u32, rhs: u32) fails { BodyGap } {
+    let x = b.word(lhs, 0)
+    let xh = b.word(lhs, 1)
+    let y = b.word(rhs, 0)
+    let yh = b.word(rhs, 1)
+    let signed = is_signed_int(s)
+    match op {
+        .Eq | .Ne => {
+            let p = b.bin(.Xor, x, y)
+            let q = b.bin(.Xor, xh, yh)
+            let any = b.bin(.Or, p, q)
+            let r = b.emit(ThumbInst { op: .SetCc, cc: if op is .Eq { 0 } else { 1 }, a: any, imm: 0 })
+            b.put(dst, r, .None)
+        }
+        .Lt | .Ge | .Gt | .Le => {
+            let cc: u32 = if op is .Lt | .Gt { if signed { 11 } else { 3 } } else if signed { 10 } else { 2 }
+            let r = if op is .Lt | .Ge { b.emit(ThumbInst { op: .SetCcPair, cc, a: x, b: y, c: xh, d: yh }) }
+                else { b.emit(ThumbInst { op: .SetCcPair, cc, a: y, b: x, c: yh, d: xh }) }
+            b.put(dst, r, .None)
+        }
+        .IntAddChecked | .IntAddWrap | .IntAddNoWrap | .IntSubChecked | .IntSubWrap | .IntSubNoWrap => {
+            let kind: ThumbOp = match op {
+                .IntAddChecked => .AddPairCheck
+                .IntSubChecked => .SubPairCheck
+                .IntAddWrap | .IntAddNoWrap => .AddPair
+                _ => .SubPair
+            }
+            let hi = b.ir.reg()
+            let lo = b.emit(ThumbInst { op: kind, dst2: hi, a: x, b: y, c: xh, d: yh, signed })
+            b.put(dst, lo, .Some(hi))
+        }
+        .IntMulWrap | .IntMulNoWrap => {
+            let hi = b.ir.reg()
+            let lo = b.emit(ThumbInst { op: .MulWide, dst2: hi, a: x, b: y })
+            let p = b.bin(.Mul, xh, y)
+            let q = b.bin(.Mul, x, yh)
+            let sum = b.bin(.Add, hi, p)
+            let top = b.bin(.Add, sum, q)
+            b.put(dst, lo, .Some(top))
+        }
+        .BitAnd | .BitOr | .BitXor => {
+            let kind: ThumbOp = match op { .BitAnd => .And, .BitOr => .Or, _ => .Xor }
+            let lo = b.bin(kind, x, y)
+            let hi = b.bin(kind, xh, yh)
+            b.put(dst, lo, .Some(hi))
+        }
+        .ShlChecked | .ShlInRange | .ShlWrap | .ShrChecked | .ShrInRange | .ShrWrap => {
+            if op is .ShlChecked | .ShrChecked {
+                b.guard(1, yh, 0)
+                b.guard(2, y, 64)
+            } else if op is .ShlWrap | .ShrWrap { y = b.imm(.And, y, 63) }
+            let (lo, hi) = b.shift_pair(if op is .ShlChecked | .ShlInRange | .ShlWrap { .Shl } else if signed { .Asr } else { .Lsr }, x, xh, y)
+            b.put(dst, lo, .Some(hi))
+        }
+        .IntMulChecked | .IntMulHigh => fail BodyGap { reason: "Thumb full 64-bit product" }
+        .IntDivChecked | .IntDivNonZero | .IntRemChecked | .IntRemNonZero => fail BodyGap { reason: "Thumb 64-bit division" }
+        _ => fail BodyGap { reason: "unsupported Thumb binary operation" }
+    }
+}
+
+pub fn ThumbBuild.binary(mut b: ThumbBuild, s: BirScalar, op: BirBinOp, dst: u32, lhs: u32, rhs: u32) fails { BodyGap } {
+    let bits = bit_width(s).to_u32()
+    let signed = is_signed_int(s)
+    if is_float(s) {
+        if !(s is .F32) { fail BodyGap { reason: "Thumb hardware requires f32" } }
+        let x = b.word(lhs, 0)
+        let y = b.word(rhs, 0)
+        let r = match op {
+            .Eq | .Ne | .Lt | .Le | .Gt | .Ge => b.emit(ThumbInst { op: .FCmp, cc: thumb_condition(s, op)?, a: x, b: y })
+            .FloatAdd => b.bin(.FAdd, x, y)
+            .FloatSub => b.bin(.FSub, x, y)
+            .FloatMul => b.bin(.FMul, x, y)
+            .FloatDiv => b.bin(.FDiv, x, y)
+            _ => fail BodyGap { reason: "unsupported Thumb binary operation" }
+        }
+        b.put(dst, r, .None)
+        return
+    }
+    if bits == 64 { b.binary_wide(s, op, dst, lhs, rhs)?; return }
+    let x = b.word(lhs, 0)
+    let y = b.word(rhs, 0)
+    let r = match op {
+        .Eq | .Ne | .Lt | .Le | .Gt | .Ge => b.compare(thumb_condition(s, op)?, x, y)
+        .IntAddChecked | .IntSubChecked if bits == 32 =>
+            b.emit(ThumbInst { op: if op is .IntAddChecked { .AddCheck } else { .SubCheck }, a: x, b: y, signed })
+        .IntAddChecked | .IntAddWrap | .IntAddNoWrap | .IntSubChecked | .IntSubWrap | .IntSubNoWrap | .IntMulWrap | .IntMulNoWrap => {
+            let kind: ThumbOp = match op {
+                .IntAddChecked | .IntAddWrap | .IntAddNoWrap => .Add
+                .IntMulWrap | .IntMulNoWrap => .Mul
+                _ => .Sub
+            }
+            let sum = b.bin(kind, x, y)
+            if op is .IntAddChecked | .IntSubChecked { b.fits(s, sum); sum }
+            else if op is .IntAddWrap | .IntSubWrap | .IntMulWrap { b.canon(s, sum) }
+            else { sum }
+        }
+        .IntMulChecked if bits < 32 => {
+            let p = b.bin(.Mul, x, y)
+            b.fits(s, p)
+            p
+        }
+        .IntMulChecked | .IntMulHigh if bits == 32 => {
+            let hi = b.ir.reg()
+            let lo = b.emit(ThumbInst { op: .MulWide, dst2: hi, a: x, b: y, signed })
+            if op is .IntMulHigh { hi }
+            else {
+                if signed {
+                    let sign = b.imm(.Asr, lo, 31)
+                    b.push(ThumbInst { op: .Guard, cc: 1, a: hi, b: sign })
+                } else { b.guard(1, hi, 0) }
+                lo
+            }
+        }
+        .IntMulHigh => {
+            let p = b.bin(.Mul, x, y)
+            let top = b.imm(.Lsr, p, bits)
+            b.canon(s, top)
+        }
+        .IntDivChecked | .IntDivNonZero | .IntRemChecked | .IntRemNonZero => {
+            if op is .IntDivChecked | .IntRemChecked {
+                b.guard(0, y, 0)
+                if signed {
+                    // Both terms vanish only for MIN / -1.
+                    let p = b.imm(.Xor, x, 0u32.wrapping_sub(1u32 << (bits - 1)))
+                    let q = b.imm(.Xor, y, 0xffffffff)
+                    let both = b.bin(.Or, p, q)
+                    b.guard(0, both, 0)
+                }
+            }
+            let div = op is .IntDivChecked | .IntDivNonZero
+            b.bin(if div { if signed { .SDiv } else { .UDiv } } else if signed { .SRem } else { .URem }, x, y)
+        }
+        .BitAnd => b.bin(.And, x, y)
+        .BitOr => b.bin(.Or, x, y)
+        .BitXor => b.bin(.Xor, x, y)
+        .ShlChecked | .ShlInRange | .ShlWrap | .ShrChecked | .ShrInRange | .ShrWrap => {
+            if op is .ShlChecked | .ShrChecked { b.guard(2, y, bits) }
+            else if op is .ShlWrap | .ShrWrap { y = b.imm(.And, y, bits - 1) }
+            if op is .ShlChecked | .ShlInRange | .ShlWrap { let v = b.bin(.Shl, x, y); b.canon(s, v) }
+            else { b.bin(if signed { .Asr } else { .Lsr }, x, y) }
+        }
+        _ => fail BodyGap { reason: "unsupported Thumb binary operation" }
+    }
+    b.put(dst, r, .None)
+}
+
+pub fn ThumbBuild.cast(mut b: ThumbBuild, from_s: BirScalar, to_s: BirScalar, kind: BirCastKind, dst: u32, src: u32) fails { BodyGap } {
+    let x = b.word(src, 0)
+    let wide = bit_width(from_s) == 64
+    match kind {
+        .Bitcast | .IntTrunc => {
+            let hi = if wide && bit_width(to_s) == 64 { Option.Some(b.word(src, 1)) } else { Option<u32>.None }
+            let lo = b.canon(to_s, x)
+            b.put(dst, lo, hi)
+        }
+        .IntExtendSigned | .IntExtendUnsigned => {
+            // The kind, not the source type, names the extension.
+            let bits = bit_width(from_s).to_u32()
+            let signed = kind is .IntExtendSigned
+            if bits < 32 && signed != is_signed_int(from_s) {
+                x = if signed { b.emit(ThumbInst { op: .Sext, a: x, width: bits / 8 }) } else { b.imm(.And, x, (1u32 << bits) - 1) }
+            }
+            if signed && bit_width(to_s) == 64 { let hi = b.imm(.Asr, x, 31); b.put(dst, x, .Some(hi)) }
+            else { let lo = b.canon(to_s, x); b.put(dst, lo, .None) }
+        }
+        .IntToFloatSigned | .IntToFloatUnsigned if to_s is .F32 && !wide => {
+            let r = b.emit(ThumbInst { op: .FromInt, a: x, signed: kind is .IntToFloatSigned })
+            b.put(dst, r, .None)
+        }
+        .FloatToIntSatSigned | .FloatToIntSatUnsigned if from_s is .F32 && bit_width(to_s) == 32 => {
+            let r = b.emit(ThumbInst { op: .ToInt, a: x, signed: kind is .FloatToIntSatSigned })
+            b.put(dst, r, .None)
+        }
+        _ => fail BodyGap { reason: "unsupported Thumb numeric cast" }
+    }
+}
+
+pub fn ThumbBuild.literal(mut b: ThumbBuild, dst: u32, value: BirLiteral) {
+    match value {
+        .Unit => ()
+        .Bool { value: v } => { let r = b.ir.constant(if v { 1 } else { 0 }); b.put(dst, r, .None) }
+        .Scalar { scalar, bits } => {
+            let full = canonical_scalar_bits(scalar, bits)
+            let lo = b.ir.constant(full.to_u32())
+            let hi = b.ir.constant((full >> 32).to_u32())
+            b.put(dst, lo, .Some(hi))
+        }
+    }
+}
+
+pub fn ThumbBuild.scalar(mut b: ThumbBuild, m: BirModule, f: BirFunction, op: BirOp) -> bool fails { BodyGap } {
+    match op {
+        .Const { dst, value } => b.literal(dst, value)
+        .LoadConstDef { dst, def_hash } => {
+            let value = baked_const_literal(m, def_hash, f.reg_types[dst.to_u64()]) ?? fail BodyGap { reason: "non-scalar constant $def_hash" }
+            b.literal(dst, value)
+        }
+        .Unary { dst, ty, op: unary, src } => b.unary(thumb_number(m, ty)?, unary, dst, src)
+        .Binary { dst, operand_ty, op: bin, lhs, rhs } => {
+            if m.types[operand_ty.to_u64()] is .Unit {
+                let r = b.ir.constant(if bin is .Eq { 1 } else { 0 })
+                b.put(dst, r, .None)
+            } else { b.binary(thumb_number(m, operand_ty)?, bin, dst, lhs, rhs)? }
+        }
+        .Cast { dst, src_ty, dst_ty, kind, src } => b.cast(thumb_number(m, src_ty)?, thumb_number(m, dst_ty)?, kind, dst, src)?
+        .MathUnary { dst, scalar: .F32, op: math, src } => {
+            let kind: ThumbOp = match math {
+                .Sqrt => .FSqrt
+                .Abs => .FAbs
+                .Floor | .Ceil | .Trunc | .RoundTiesEven => fail BodyGap { reason: "unsupported Thumb f32 rounding" }
+            }
+            let x = b.word(src, 0)
+            let r = b.imm(kind, x, 0)
+            b.put(dst, r, .None)
+        }
+        _ => return false
+    }
+    true
+}
+
+/// BIR block `i` keeps its ID. Switch chains and copy loops append blocks.
+pub fn ThumbBuild.finish_block(mut b: ThumbBuild, m: BirModule, mut memo: AbiMemo, f: BirFunction, term: BirTerminator) fails { BodyGap } {
+    let exit = match term {
+        .Jump { target } => thumb_jump(target)
+        .Branch { cond, then_bb, else_bb, .. } => {
+            if then_bb == else_bb { thumb_jump(then_bb) }
+            else {
+                let x = b.word(cond, 0)
+                ThumbExit { kind: .Branch, cc: 1, a: x, imm: 0, yes: then_bb, no: else_bb }
+            }
+        }
+        .Switch { discr, discr_ty, cases, default_bb } => {
+            if bit_width(discr_ty) > 32 { fail BodyGap { reason: "64-bit switch" } }
+            let x = b.word(discr, 0)
+            for arm in cases {
+                let next = b.ir.block()
+                b.ir.blocks[b.cur.to_u64()].exit = ThumbExit {
+                    kind: .Branch, cc: 0, a: x, imm: canonical_scalar_bits(discr_ty, arm.case).to_u32(), yes: arm.block, no: next,
+                }
+                b.cur = next
+            }
+            thumb_jump(default_bb)
+        }
+        .Return { value, .. } => b.finish_return(m, mut memo, f, value)?
+        .Trap => ThumbExit { kind: .Trap }
+        .Interrupt => fail BodyGap { reason: "host interrupt continuation" }
+    }
+    b.ir.blocks[b.cur.to_u64()].exit = exit
+}
+
+priv fn thumb_build(m: BirModule, mut memo: AbiMemo, f: BirFunction) -> ThumbIr fails { BodyGap } {
+    if f.fails is .Some || f.uses_arena { fail BodyGap { reason: "fallible or arena function" } }
+    // Heap and copy limits hold trivially: nothing here allocates.
+    if f.budget is .Some(limit) && limit.max_steps is .Some { fail BodyGap { reason: "step budget" } }
+    let b = ThumbBuild {}
+    b.ir.def = f.def
+    // Block 0 holds the incoming words and never becomes a loop header.
+    let n = f.blocks.len().to_u32()
+    for i in 0..n.to_u64() {
+        if f.blocks[i].id.to_u64() != i { fail BodyGap { reason: "noncanonical Thumb block IDs" } }
+        let _ = b.ir.block()
+    }
+    b.cur = b.ir.block()
+    for ty in f.reg_types {
+        let l = thumb_layout(m, mut memo, ty)?
+        let word = thumb_is_word(m, ty)
+        let obj = b.ir.object(if word { std.num.max(4u32, l.size.to_u32()) } else { l.size.to_u32() }, std.num.max(4u32, l.align.to_u32()))
+        b.regs.push(ThumbPlace { obj, word })
+    }
+    b.enter(m, mut memo, f)?
+    b.ir.blocks[b.cur.to_u64()].exit = thumb_jump(0)
+    let entry = b.cur
+    for block in f.blocks {
+        b.cur = block.id
+        for inst in block.insts {
+            if inst.op is .ContractBegin | .ContractEnd { continue }
+            if b.scalar(m, f, inst.op)? { continue }
+            if b.memory(m, mut memo, f, inst.op)? { continue }
+            if b.runtime(m, mut memo, f, inst.op)? { continue }
+            if b.call(m, mut memo, f, inst.op)? { continue }
+            fail BodyGap { reason: "unsupported operation ${bir_op_name(inst.op)}" }
+        }
+        b.finish_block(m, mut memo, f, block.term)?
+    }
+    if b.ir.error != "" { fail BodyGap { reason: b.ir.error.clone() } }
+    thumb_swap_blocks(mut b.ir, 0, entry)
+    thumb_prune(mut b.ir)
+    move b.ir
+}
+
+/// Exchange two block IDs before any phi exists.
+priv fn thumb_swap_blocks(mut f: ThumbIr, x: u32, y: u32) {
+    if x == y { return }
+    for i in 0..f.blocks.len() {
+        let yes = f.blocks[i].exit.yes
+        let no = f.blocks[i].exit.no
+        f.blocks[i].exit.yes = if yes == x { y } else if yes == y { x } else { yes }
+        f.blocks[i].exit.no = if no == x { y } else if no == y { x } else { no }
+    }
+    let one = std.mem.replace(mut f.blocks[x.to_u64()], ThumbBlock {})
+    let two = std.mem.replace(mut f.blocks[y.to_u64()], move one)
+    f.blocks[x.to_u64()] = move two
+}
