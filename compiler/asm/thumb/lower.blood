@@ -35,15 +35,11 @@ priv fn thumb_inst(mut a: ThumbAsm, m: BirModule, mut memo: AbiMemo, f: BirFunct
 
 priv fn thumb_term(mut a: ThumbAsm, m: BirModule, mut memo: AbiMemo, f: BirFunction, fr: ThumbFrame, term: BirTerminator, labels: Vec<u32>, next: u32) fails { BodyGap } {
     match term {
-        .Jump { target } => if target != next { a.branch(14, labels[target.to_u64()]) }
+        .Jump { target } => if labels[target.to_u64()] != next { a.branch(14, labels[target.to_u64()]) }
         .Branch { cond, then_bb, else_bb, .. } => {
             a.mem(true, 0, 13, fr.regs[cond.to_u64()], 1)
             a.h(0x2800)
-            if then_bb == next { a.branch(0, labels[else_bb.to_u64()]) }
-            else {
-                a.branch(1, labels[then_bb.to_u64()])
-                if else_bb != next { a.branch(14, labels[else_bb.to_u64()]) }
-            }
+            thumb_choose(mut a, 1, labels[then_bb.to_u64()], labels[else_bb.to_u64()], next)
         }
         .Switch { discr, discr_ty, cases, default_bb } => {
             let width = bit_width(discr_ty).to_u32() / 8
@@ -54,12 +50,11 @@ priv fn thumb_term(mut a: ThumbAsm, m: BirModule, mut memo: AbiMemo, f: BirFunct
                 a.h(0x4288)
                 a.branch(0, labels[arm.block.to_u64()])
             }
-            if default_bb != next { a.branch(14, labels[default_bb.to_u64()]) }
+            if labels[default_bb.to_u64()] != next { a.branch(14, labels[default_bb.to_u64()]) }
         }
         .Return { value, .. } => {
             thumb_result(mut a, m, mut memo, f, fr, value)?
-            thumb_adjust(mut a, fr.size + 4, false)
-            a.h(0xbdf0)
+            thumb_marker(mut a, .Leave)
         }
         .Trap => a.h(0xde00)
         .Interrupt => fail BodyGap { reason: "host interrupt continuation" }
@@ -68,24 +63,48 @@ priv fn thumb_term(mut a: ThumbAsm, m: BirModule, mut memo: AbiMemo, f: BirFunct
 
 priv fn thumb_function(m: BirModule, mut memo: AbiMemo, f: BirFunction) -> ThumbSection fails { BodyGap } {
     if f.fails is .Some || f.uses_arena { fail BodyGap { reason: "fallible or arena function" } }
+    for i in 0..f.blocks.len() {
+        if f.blocks[i].id.to_u64() != i { fail BodyGap { reason: "noncanonical Thumb block IDs" } }
+    }
     let fr = thumb_frame(m, mut memo, f)?
     let a = ThumbAsm {}
-    let labels: Vec<u32> = []
-    for _ in 0..f.blocks.len() { labels.push(a.label()) }
-    // PUSH r4-r7,lr plus a word of padding preserves AAPCS public SP alignment.
-    a.h(0xb5f0)
-    thumb_adjust(mut a, fr.size + 4, true)
+    let targets = thumb_targets(f)
+    let order = thumb_order(f, targets)
+    let uses = thumb_uses(f)
+    let immediates = thumb_immediates(m, f, uses)
+    let offsets: Vec<u64> = []
+    let pos = 0u64
+    for b in f.blocks {
+        let _ = a.label()
+        offsets.push(pos)
+        pos += b.insts.len()
+    }
+    // Reserve markers until the allocator knows which homes and saves remain.
+    thumb_marker(mut a, .Enter)
     thumb_params(mut a, m, mut memo, f, fr)?
     let dsp = thumb_dsp_plan(m, f, fr)
-    let flat = 0u64
-    for b in f.blocks {
-        a.bind(labels[b.id.to_u64()])
-        for inst in b.insts {
-            if !thumb_dsp(mut a, dsp, flat) { thumb_inst(mut a, m, mut memo, f, fr, inst.op)? }
-            flat += 1
+    for i in 0..order.len() {
+        let b = f.blocks[order[i].to_u64()]
+        a.bind(b.id)
+        let next = if i + 1 < order.len() { order[i + 1] } else { f.blocks.len().to_u32() }
+        let cmp = thumb_cmp(m, b, uses)
+        let count = b.insts.len() - (if cmp is .Some { 1u64 } else { 0u64 })
+        for j in 0..count {
+            if !thumb_dsp(mut a, dsp, offsets[b.id.to_u64()] + j) && !thumb_immediate(mut a, m, fr, b.insts[j].op, immediates)? {
+                thumb_inst(mut a, m, mut memo, f, fr, b.insts[j].op)?
+            }
         }
-        thumb_term(mut a, m, mut memo, f, fr, b.term, labels, b.id + 1)?
+        if cmp is .Some(c) {
+            thumb_operand(mut a, fr.regs[c.lhs.to_u64()], 0, c.scalar)
+            if immediates[c.rhs.to_u64()] is .Some(v) { thumb_cmp_imm(mut a, v) }
+            else {
+                thumb_operand(mut a, fr.regs[c.rhs.to_u64()], 1, c.scalar)
+                a.h(0x4288)
+            }
+            thumb_choose(mut a, thumb_condition(c.scalar, c.op)?, targets[c.then_bb.to_u64()], targets[c.else_bb.to_u64()], next)
+        } else { thumb_term(mut a, m, mut memo, f, fr, b.term, targets, next)? }
     }
+    thumb_trim(mut a, fr)
     a.relax()
     a.finish()
     if a.error != "" { fail BodyGap { reason: a.error.clone() } }
@@ -115,7 +134,7 @@ pub fn thumb_object(m: BirModule, roots: Vec<u32>) -> Vec<u8> fails { BodyGap } 
 
 /// The closed bundle includes the hosted runtime catalog. Only lower bodies
 /// reachable from the program or C roots, including address-taken functions.
-priv fn thumb_live(m: BirModule, index: FnIndex, roots: Vec<u32>) -> Set<u32> fails { BodyGap } {
+pub fn thumb_live(m: BirModule, index: FnIndex, roots: Vec<u32>) -> Set<u32> fails { BodyGap } {
     let live = Set.new<u32>()
     let work = roots.clone()
     work.push(m.entry)

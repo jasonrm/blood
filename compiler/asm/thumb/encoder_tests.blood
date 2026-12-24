@@ -135,3 +135,20 @@ test "Thumb forward conditional accounts for self shrink at signed imm8 boundary
         }
     }
 }
+
+test "Thumb shifted masks round trip and scaled addressing matches llvm-mc" {
+    let a = ThumbAsm {}
+    a.imm(0, 65536)
+    a.imm(1, 0x80000000)
+    a.imm(2, 0x00ff0000)
+    assert thumb_mask(mut a, .BitAnd, 65536)
+    thumb_scale(mut a, 4)
+    thumb_expect(a, [0xf44f, 0x3080, 0xf04f, 0x4100, 0xf44f, 0x027f, 0xf400, 0x3080, 0xeb04, 0x0485])
+    for shift in 1u32..25u32 {
+        for byte in 128u32..256u32 {
+            let v = byte << shift
+            assert thumb_shifted_byte(v) == .Some(((32 - shift) << 7) | (byte & 127))
+            assert thumb_shifted_byte(v | 1) is .None
+        }
+    }
+}

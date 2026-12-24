@@ -1,0 +1,53 @@
+namespace compiler
+
+/// Fuse a register definition with its next consumer when the original
+/// register dies there. A label on any intervening (even deleted) instruction
+/// means control can bypass the definition.
+priv fn thumb_coalesce(mut ops: Vec<ThumbEffect>, heads: Vec<u64>, count: u64, i: u64, live: u32) {
+    let use_op = ops[i]
+    if use_op.kind is .Compare {
+        thumb_compare_source(mut ops, heads, count, i, live)
+        return
+    }
+    if !(use_op.kind is .Move | .Load | .Store) || use_op.rn >= 13 { return }
+    if (live & ~use_op.writes & (1u32 << use_op.rn)) != 0 { return }
+    let j = i
+    while j > 0 {
+        if heads[ops[j].at / 2] < count { return }
+        j -= 1
+        let def = ops[j]
+        if def.size == 0 { continue }
+        if def.rt != use_op.rn { return }
+        if use_op.kind is .Move {
+            if !(def.kind is .Load | .Address | .Move) || use_op.rt >= 13 { return }
+            ops[j].rt = use_op.rt
+            ops[j].writes = use_op.writes
+            ops[i].size = 0
+        } else if def.kind is .Address && def.rn < 13 && def.off + use_op.off <= 4095 {
+            if use_op.kind is .Store && use_op.rt == def.rt { return }
+            ops[i].rn = def.rn
+            ops[i].off += def.off
+            ops[i].reads = def.reads
+            if use_op.kind is .Store { ops[i].reads |= 1u32 << use_op.rt }
+            ops[j].size = 0
+        }
+        return
+    }
+}
+
+/// Peel copies feeding CMP without changing the operand order or flags.
+priv fn thumb_compare_source(mut ops: Vec<ThumbEffect>, heads: Vec<u64>, count: u64, i: u64, live: u32) {
+    let j = i
+    while j > 0 {
+        if heads[ops[j].at / 2] < count { return }
+        j -= 1
+        let def = ops[j]
+        if def.size == 0 { continue }
+        if !(def.kind is .Move) || def.rn >= 8 || (def.writes & live) != 0 { return }
+        if (def.writes & ops[i].reads) == 0 { return }
+        if ops[i].rn == def.rt { ops[i].rn = def.rn }
+        if ops[i].width == 0 && ops[i].rt == def.rt { ops[i].rt = def.rn }
+        ops[i].reads = (ops[i].reads & ~def.writes) | def.reads
+        ops[j].size = 0
+    }
+}

@@ -1,0 +1,46 @@
+namespace compiler
+
+test "Thumb immediate shifts preserve zero and check or wrap counts at word width" {
+    for n in 0u32..65u32 {
+        let a = ThumbAsm {}
+        thumb_binary_imm(mut a, .I32, .ShrWrap, n)?
+        let k = n & 31
+        if k == 0 { assert a.code.len() == 0 }
+        else { thumb_expect(a, [(0x1000 | (k << 6)).to_u16()]) }
+        let b = ThumbAsm {}
+        thumb_binary_imm(mut b, .U32, .ShlChecked, n)?
+        if n >= 32 { thumb_expect(b, [0xde00]) }
+        else if n == 0 { assert b.code.len() == 0 }
+        else { thumb_expect(b, [(n << 6).to_u16()]) }
+    }
+}
+
+test "Thumb checked word immediates trap on overflow and large comparisons materialize" {
+    let a = ThumbAsm {}
+    thumb_binary_imm(mut a, .U32, .IntAddChecked, 255)?
+    thumb_binary_imm(mut a, .I32, .IntSubChecked, 255)?
+    thumb_binary_imm(mut a, .U32, .IntSubChecked, 1)?
+    thumb_binary_imm(mut a, .U32, .IntAddChecked, 0)?
+    thumb_cmp_imm(mut a, 255)
+    thumb_cmp_imm(mut a, 256)
+    thumb_expect(a, [0x30ff, 0xd300, 0xde00, 0x38ff, 0xd700, 0xde00, 0x3801, 0xd200, 0xde00, 0x28ff, 0xf240, 0x1100, 0x4288])
+}
+
+test "Thumb folds only a word literal with one definition and one RHS use" {
+    let m = xt_base()
+    m.types.push(.Scalar { scalar: .U32 })
+    let entry = xt_block(0, [xt_const(0, .U32, 7), xt_const(1, .U32, 5), xt_bin(2, 3, .IntAddWrap, 0, 1)], .Return { value: 2, origin: .None })
+    let f = xt_fn(0, .None, [], 3, [], [3, 3, 3], [entry])
+    let values = thumb_immediates(m, f, thumb_uses(f))
+    assert values[0] is .None && values[1] is .Some(5) && values[2] is .None
+    let a = ThumbAsm {}
+    let fr = ThumbFrame { regs: [0, 4, 8], size: 16 }
+    assert thumb_immediate(mut a, m, fr, f.blocks[0].insts[1].op, values)?
+    assert thumb_immediate(mut a, m, fr, f.blocks[0].insts[2].op, values)?
+    thumb_expect(a, [0x9800, 0x3005, 0x9002])
+    f.blocks[0].term = .Return { value: 1, origin: .None }
+    assert thumb_immediates(m, f, thumb_uses(f))[1] is .None
+    f.blocks[0].term = .Return { value: 2, origin: .None }
+    f.blocks[0].insts.push(xt_const(1, .U32, 9))
+    assert thumb_immediates(m, f, thumb_uses(f))[1] is .None
+}

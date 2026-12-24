@@ -9,6 +9,7 @@ pub struct ThumbFrame {
     pub indirect: Vec<bool> = []
     pub size: u32 = 0
     pub sret: u32 = 0
+    pub extents: Vec<u32> = []
 }
 
 pub fn thumb_layout(m: BirModule, mut memo: AbiMemo, ty: u32) -> TypeLayout fails { BodyGap } {
@@ -53,8 +54,11 @@ priv fn thumb_frame(m: BirModule, mut memo: AbiMemo, f: BirFunction) -> ThumbFra
     let size = (off + homes.used + 7) & ~7u64
     if size > 4096 { fail BodyGap { reason: "Thumb frame exceeds 4096 bytes ($size)" } }
     fr.size = size.to_u32()
+    fr.extents = Vec.filled(size / 4, 0u32)
     for i in 0..homes.cells.len() {
         let at = (size - homes.cells[i].depth).to_u32()
+        let word = (at / 4).to_u64()
+        fr.extents[word] = std.num.max(fr.extents[word], homes.cells[i].size.to_u32() / 4)
         if i < f.reg_types.len() { fr.regs.push(at) } else { fr.slots.push(at) }
     }
     fr

@@ -15,9 +15,11 @@ priv fn thumb_extend(mut a: ThumbAsm, rd: u32, bits: u32, signed: bool) {
 }
 
 priv fn thumb_operand(mut a: ThumbAsm, off: u32, rd: u32, s: BirScalar) {
-    a.mem(true, rd, 13, off, 4)
-    thumb_extend(mut a, rd, bit_width(s).to_u32(), is_signed_int(s))
-    if bit_width(s) == 64 { a.mem(true, rd + 2, 13, off + 4, 4) }
+    let bits = bit_width(s).to_u32()
+    let width: u32 = if bits <= 8 { 1 } else if bits == 16 { 2 } else { 4 }
+    a.mem(true, rd, 13, off, width)
+    if is_signed_int(s) { thumb_extend(mut a, rd, bits, true) }
+    if bits == 64 { a.mem(true, rd + 2, 13, off + 4, 4) }
 }
 
 /// Branch over one UDF when the operation is valid. The branch PC is
@@ -34,17 +36,11 @@ priv fn thumb_fits(mut a: ThumbAsm, bits: u32, signed: bool) {
     thumb_require(mut a, 0)
 }
 
-priv fn thumb_truth(mut a: ThumbAsm, cond: u32) {
-    // ITE cond, MOVcond r0,#1, MOV!cond r0,#0.
-    a.h(0xbf00 | (cond << 4) | (if (cond & 1) == 0 { 12 } else { 4 }))
-    a.h(0x2001)
-    a.h(0x2000)
-}
 
-priv fn thumb_relation(mut a: ThumbAsm, s: BirScalar, op: BirBinOp) fails { BodyGap } {
+priv fn thumb_condition(s: BirScalar, op: BirBinOp) -> u32 fails { BodyGap } {
     let signed = is_signed_int(s)
     let fp = is_float(s)
-    let cond: u32 = match op {
+    match op {
         .Eq => 0
         .Ne => 1
         .Lt => if signed { 11 } else { 3 }
@@ -53,7 +49,11 @@ priv fn thumb_relation(mut a: ThumbAsm, s: BirScalar, op: BirBinOp) fails { Body
         .Le => if signed { 13 } else { 9 }
         _ => fail BodyGap { reason: "Thumb invalid comparison" }
     }
-    if fp {
+}
+
+priv fn thumb_relation(mut a: ThumbAsm, s: BirScalar, op: BirBinOp) fails { BodyGap } {
+    let cond = thumb_condition(s, op)?
+    if is_float(s) {
         a.w(0xeeb4, 0x0a60) // vcmp.f32 s0,s1
         a.w(0xeef1, 0xfa10) // vmrs APSR_nzcv,FPSCR
     } else if bit_width(s) == 64 {

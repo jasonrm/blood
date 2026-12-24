@@ -1,0 +1,93 @@
+namespace compiler
+
+/// Resolve chains of empty jumps before layout. A temporary self link
+/// terminates cycles and leaves exactly one back edge for an empty loop.
+priv fn thumb_targets(f: BirFunction) -> Vec<u32> {
+    let n = f.blocks.len().to_u32()
+    let targets = Vec.filled(f.blocks.len(), n)
+    let path: Vec<u32> = []
+    for root in 0..f.blocks.len() {
+        let id = root.to_u32()
+        while targets[id.to_u64()] == n {
+            targets[id.to_u64()] = id
+            let b = f.blocks[id.to_u64()]
+            if b.insts.len() != 0 { break }
+            let .Jump { target } = b.term else { break }
+            path.push(id)
+            id = target
+        }
+        let dest = targets[id.to_u64()]
+        for from in path { targets[from.to_u64()] = dest }
+        path.clear()
+    }
+    targets
+}
+
+/// Schedule the preferred successor immediately after a branch. A switch
+/// can fall through to its default. Never fall through into a visited block.
+priv fn thumb_order(f: BirFunction, targets: Vec<u32>) -> Vec<u32> {
+    let seen = Vec.filled(f.blocks.len(), false)
+    let work: Vec<u32> = [0]
+    let order: Vec<u32> = []
+    loop {
+        let b = work.pop() ?? break
+        let id = targets[b.to_u64()]
+        if seen[id.to_u64()] { continue }
+        seen[id.to_u64()] = true
+        order.push(id)
+        let term = f.blocks[id.to_u64()].term
+        if term is .Branch { then_bb, else_bb, weights, .. } {
+            let cold = if weights is .Some(w) { w.then_ppm < w.else_ppm }
+                else { f.blocks[targets[then_bb.to_u64()].to_u64()].term is .Trap }
+            work.push(if cold { then_bb } else { else_bb })
+            work.push(if cold { else_bb } else { then_bb })
+        } else { term_push_succs(term, mut work) }
+    }
+    order
+}
+
+/// Only the sole use of a comparison may consume its flags directly.
+/// Count uses in the entire function, including successor terminators.
+priv fn thumb_uses(f: BirFunction) -> Vec<u8> {
+    let uses = Vec.filled(f.reg_types.len(), 0u8)
+    let reads: Vec<u32> = []
+    for b in f.blocks {
+        for inst in b.insts {
+            reads.clear()
+            op_push_reads(inst.op, mut reads)
+            if inst.ownership is .Some(row) { BirIds.push_reads(row, mut reads) }
+            for r in reads { native_bump_sat(mut uses, r) }
+        }
+        match b.term {
+            .Branch { cond: r, .. } | .Return { value: r, .. } | .Switch { discr: r, .. } => native_bump_sat(mut uses, r)
+            _ => ()
+        }
+    }
+    uses
+}
+
+priv fn thumb_cmp(m: BirModule, b: BirBlock, uses: Vec<u8>) -> Option<NativeCmp> {
+    let .Branch { cond, then_bb, else_bb, .. } = b.term else { return .None }
+    if b.insts.len() == 0 || uses[cond.to_u64()] != 1 { return .None }
+    let last = b.insts[b.insts.len() - 1]
+    if last.ownership is .Some { return .None }
+    let .Binary { dst, operand_ty, op, lhs, rhs } = last.op else { return .None }
+    if dst != cond || !(op is .Eq | .Ne | .Lt | .Le | .Gt | .Ge) { return .None }
+    let scalar = match m.types[operand_ty.to_u64()] {
+        .Bool => BirScalar.U8
+        .Scalar { scalar: s } => s
+        _ => return .None
+    }
+    if is_float(scalar) || bit_width(scalar) > 32 { return .None }
+    .Some(NativeCmp { scalar, op, lhs, rhs, then_bb, else_bb })
+}
+
+priv fn thumb_choose(mut a: ThumbAsm, cc: u32, yes: u32, no: u32, next: u32) {
+    if yes == no {
+        if yes != next { a.branch(14, yes) }
+    } else if yes == next { a.branch(cc ^ 1, no) }
+    else {
+        a.branch(cc, yes)
+        if no != next { a.branch(14, no) }
+    }
+}

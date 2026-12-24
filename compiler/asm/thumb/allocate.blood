@@ -1,0 +1,335 @@
+/// Recover register values across the scratch-register sequences selected for
+/// each BIR instruction. Only private stack homes are candidates. Aliased and
+/// outgoing argument bytes must stay observable even without a direct load.
+namespace compiler
+
+priv fn thumb_pinned(fr: ThumbFrame, ops: Vec<ThumbEffect>) -> Vec<bool> {
+    let used = Vec.filled((fr.size / 4).to_u64(), false)
+    for i in 0..(fr.sret / 4).to_u64() { used[i] = true }
+    for e in ops {
+        if e.rn != 13 { continue }
+        let i = (e.off / 4).to_u64()
+        if i >= used.len() { continue }
+        if e.kind is .Address {
+            // Colors may overlap across disjoint lifetimes. Protect the
+            // entire largest home that can have this starting address.
+            for j in i..(i + fr.extents[i].to_u64()) { used[j] = true }
+        } else if e.off % 4 + e.width > 4 {
+            used[i] = true
+            if i + 1 < used.len() { used[i + 1] = true }
+        }
+    }
+    used
+}
+
+priv fn thumb_private(e: ThumbEffect, pinned: Vec<bool>) -> bool {
+    let w = (e.off / 4).to_u64()
+    e.rn == 13 && w < pinned.len() && !pinned[w] && e.kind is .Load | .Store
+}
+
+priv fn thumb_move_effect(at: u64, dst: u32, src: u32) -> ThumbEffect {
+    ThumbEffect { at, size: if dst == src { 0 } else { 2 }, kind: .Move, rt: dst, rn: src,
+        reads: 1u32 << src, writes: 1u32 << dst }
+}
+
+@derive(Copy)
+priv struct ThumbValue {
+    priv id: u64 = 0
+    priv width: u32 = 4
+}
+
+/// At a join, all incoming register bindings are unknown. Within each straight
+/// line identical values may have several names after moves. A narrow load must
+/// still zero-extend unless we know the source fits.
+priv fn thumb_forward(mut ops: Vec<ThumbEffect>, pinned: Vec<bool>, labels: Vec<bool>) {
+    let regs = Vec.filled(16, ThumbValue {})
+    let stack = Vec.filled(pinned.len(), ThumbValue {})
+    let known = Vec.filled(pinned.len(), 0u32)
+    let epoch = 0u64
+    for i in 0..ops.len() {
+        let e = ops[i]
+        let id = (i + 1) * 32
+        if labels[e.at / 2] || i == 0 {
+            epoch = id
+            for r in 0..16 { regs[r] = ThumbValue { id: id + r } }
+        }
+        if e.size == 0 { continue }
+        let t = e.rt.to_u64()
+        let w = (e.off / 4).to_u64()
+        if thumb_private(e, pinned) {
+            if e.kind is .Store {
+                let value = regs[t]
+                if e.off % 4 == 0 && value.width <= e.width {
+                    if known[w] >= e.width && stack[w].id == value.id && value.id >= epoch { ops[i].size = 0; continue }
+                    stack[w] = value
+                    known[w] = e.width
+                } else { stack[w] = ThumbValue {} }
+                for r in 0..t {
+                    if regs[r].id == value.id {
+                        ops[i].rt = r.to_u32()
+                        ops[i].reads = 0x2000 | (1u32 << r.to_u32())
+                        break
+                    }
+                }
+                continue
+            }
+            if e.off % 4 == 0 && known[w] >= e.width && stack[w].id >= epoch && stack[w].width <= e.width {
+                let src = if regs[t].id == stack[w].id { t } else {
+                    for r in 0..13 { if regs[r].id == stack[w].id { break r } } else { 16u64 }
+                }
+                if src < 13 {
+                    ops[i] = thumb_move_effect(e.at, e.rt, src.to_u32())
+                    regs[t] = stack[w]
+                    continue
+                }
+            }
+        }
+        if e.kind is .Extend {
+            let src = regs[e.rn.to_u64()]
+            if src.width <= e.width {
+                ops[i] = thumb_move_effect(e.at, e.rt, e.rn)
+                if src.id == regs[t].id { ops[i].size = 0 }
+                regs[t] = src
+                continue
+            }
+        }
+        if e.kind is .Store && e.rn < 13 {
+            for r in 0..t {
+                if regs[r].id != regs[t].id { continue }
+                ops[i].rt = r.to_u32()
+                ops[i].reads = (1u32 << e.rn) | (1u32 << r.to_u32())
+                break
+            }
+        }
+        if (e.kind is .Move | .Load | .Store | .Address) && e.rn < 13 {
+            // Prefer the lowest available alias so the intermediate copy can die.
+            for r in 0..e.rn.to_u64() {
+                if regs[r].id != regs[e.rn.to_u64()].id { continue }
+                ops[i].rn = r.to_u32()
+                ops[i].reads = 1u32 << r.to_u32()
+                if e.kind is .Store { ops[i].reads |= 1u32 << ops[i].rt }
+                break
+            }
+        }
+        if e.kind is .Move {
+            if regs[t].id == regs[e.rn.to_u64()].id { ops[i].size = 0 }
+            regs[t] = regs[e.rn.to_u64()]
+            continue
+        }
+        for r in 0..16 {
+            if (e.writes & (1u32 << r.to_u32())) != 0 {
+                regs[r] = ThumbValue { id: id + 16 + r }
+            }
+        }
+        if e.kind is .Load {
+            regs[t].width = e.width
+            if thumb_private(e, pinned) && e.off % 4 == 0 { stack[w] = regs[t]; known[w] = e.width }
+        }
+        if (e.kind is .Other | .Extend) && e.width != 0 { regs[t].width = e.width }
+        if e.kind is .Immediate {
+            regs[t].width = if e.off <= 255 { 1 } else if e.off <= 65535 { 2 } else { 4 }
+        }
+    }
+}
+
+/// Compute live stack bytes backwards over the actual branch edges. Packed
+/// fields share words, so a byte store only kills that single byte.
+priv fn thumb_dead_stores(mut ops: Vec<ThumbEffect>, pinned: Vec<bool>, heads: Vec<u64>, targets: Vec<u64>, count: u64) {
+    let chunks = (pinned.len() + 15) / 16
+    let incoming = Vec.filled(chunks * count, 0u64)
+    let done = false
+    loop {
+        let live = Vec.filled(chunks, 0u64)
+        let changed = false
+        let i = ops.len()
+        while i > 0 {
+            i -= 1
+            let e = ops[i]
+            if e.kind is .Branch {
+                let base = heads[targets[e.off.to_u64()] / 2] * chunks
+                for j in 0..chunks {
+                    let bits = incoming[base + j]
+                    live[j] = if e.rt == 14 { bits } else { live[j] | bits }
+                }
+            } else if e.size != 0 && thumb_private(e, pinned) {
+                let word = (e.off / 64).to_u64()
+                let mask = ((1u64 << e.width) - 1) << (e.off % 64)
+                if e.kind is .Load { live[word] |= mask }
+                else {
+                    if done && (live[word] & mask) == 0 { ops[i].size = 0 }
+                    live[word] &= ~mask
+                }
+            }
+            let head = heads[e.at / 2]
+            if head < count && !done {
+                for j in 0..chunks {
+                    let k = head * chunks + j
+                    if incoming[k] != live[j] {
+                        incoming[k] = live[j]
+                        changed = true
+                    }
+                }
+            }
+        }
+        if done { return }
+        done = !changed
+    }
+}
+
+/// SP reloads and register moves have no flag side effects. Never remove
+/// loads through other pointers, including volatile or interrupt-visible data.
+priv fn thumb_dead_regs(mut ops: Vec<ThumbEffect>, heads: Vec<u64>, targets: Vec<u64>, count: u64) {
+    let incoming = Vec.filled(count, 0u32)
+    let done = false
+    loop {
+        let changed = false
+        let live = 65535u32
+        let flags = true
+        let i = ops.len()
+        while i > 0 {
+            i -= 1
+            if done && ops[i].size != 0 { thumb_coalesce(mut ops, heads, count, i, live) }
+            let e = ops[i]
+            if e.kind is .Branch {
+                let taken = incoming[heads[targets[e.off.to_u64()] / 2]]
+                live = if e.rt == 14 { taken } else { live | taken }
+            } else if e.kind is .Opaque { live = 65535 }
+            else if e.size != 0 {
+                if e.kind is .Leave { live = 0 }
+                let unused_constant = e.kind is .Immediate && (!flags || e.size == 4)
+                if (e.writes & live) == 0 && (unused_constant || e.kind is .Move | .Address | .Extend || (e.kind is .Load && e.rn == 13)) {
+                    if done { ops[i].size = 0 }
+                } else { live = (live & ~e.writes) | e.reads }
+            }
+            // MOVS affects NZ. Only a full flag definition or an ABI boundary
+            // kills the dependency. Treat unknown ALU operations as readers.
+            if e.size != 0 {
+                if e.kind is .Compare | .Leave | .Call { flags = false }
+                if e.kind is .Other | .Branch | .Opaque { flags = true }
+            }
+            if heads[e.at / 2] < count { flags = true }
+            let head = heads[e.at / 2]
+            if head < count && !done && incoming[head] != live {
+                incoming[head] = live
+                changed = true
+            }
+        }
+        if done { return }
+        done = !changed
+    }
+}
+
+
+/// Reserve unused low registers, preferring caller-saved registers in leaves.
+/// Only promote aligned homes when every store covers every possible load.
+priv fn thumb_promote(mut ops: Vec<ThumbEffect>, pinned: Vec<bool>) {
+    let available = 0xfcu32
+    let written = Vec.filled(pinned.len(), 4u32)
+    let read = Vec.filled(pinned.len(), 0u32)
+    let weight = Vec.filled(pinned.len(), 0u64)
+    let blocked = pinned.clone()
+    for e in ops {
+        if e.size == 0 { continue }
+        available &= ~(e.reads | e.writes)
+        if !thumb_private(e, pinned) { continue }
+        let w = (e.off / 4).to_u64()
+        if e.off % 4 != 0 || e.rt >= 8 { blocked[w] = true }
+        if e.kind is .Store { written[w] = std.num.min(written[w], e.width) }
+        else { read[w] = std.num.max(read[w], e.width) }
+        weight[w] += 1
+    }
+    let assigned = Vec.filled(pinned.len(), 0u32)
+    for r in 2u32..8u32 {
+        if (available & (1u32 << r)) == 0 { continue }
+        let best = 0u64
+        let score = 0u64
+        for i in 0..weight.len() {
+            if !blocked[i] && written[i] >= read[i] && weight[i] > score { best = i; score = weight[i] }
+        }
+        if score == 0 { break }
+        assigned[best] = r
+        blocked[best] = true
+    }
+    for e in mut ops {
+        if e.size == 0 || !thumb_private(e, pinned) { continue }
+        let r = assigned[(e.off / 4).to_u64()]
+        if r == 0 { continue }
+        if e.kind is .Load && e.width < 4 {
+            e = ThumbEffect { at: e.at, kind: .Extend, width: e.width, rt: e.rt, rn: r,
+                reads: 1u32 << r, writes: 1u32 << e.rt }
+        } else if e.kind is .Load { e = thumb_move_effect(e.at, e.rt, r) }
+        else { e = thumb_move_effect(e.at, r, e.rt) }
+    }
+}
+
+priv fn thumb_trim(mut a: ThumbAsm, fr: ThumbFrame) {
+    if a.error != "" || a.effects.len() == 0 { return }
+    let pinned = thumb_pinned(fr, a.effects)
+    let labels = Vec.filled(a.code.len() / 2 + 1, false)
+    let targets = Vec.filled(a.labels.len(), 0u64)
+    let heads = Vec.filled(labels.len(), std.u64.MAX)
+    let count = 0u64
+    for fix in a.fixups {
+        let at = a.labels[fix.id.to_u64()] ?? return
+        targets[fix.id.to_u64()] = at
+        if !labels[at / 2] {
+            labels[at / 2] = true
+            heads[at / 2] = count
+            count += 1
+        }
+    }
+    thumb_simplify(mut a.effects, pinned, labels, heads, targets, count)
+    thumb_promote(mut a.effects, pinned)
+    thumb_simplify(mut a.effects, pinned, labels, heads, targets, count)
+    let layout = thumb_compact(a.effects, fr, pinned)
+    let out = ThumbAsm {}
+    let mapped = Vec.filled(labels.len(), 0u64)
+    for e in a.effects {
+        mapped[e.at / 2] = out.code.len()
+        if e.size == 0 { continue }
+        match e.kind {
+            .Move => out.mov(e.rt, e.rn)
+            .Compare => {
+                if e.width == 0 { out.h(0x4280 | (e.rt << 3) | e.rn) }
+                else { out.h(0x2800 | (e.rn << 8) | e.off) }
+            }
+            .Extend => out.h((if e.width == 1 { 0xb2c0u32 } else { 0xb280u32 }) | (e.rn << 3) | e.rt)
+            .Enter => {
+                if layout.saved != 0 { out.h(0xb400 | layout.saved) }
+                thumb_adjust(mut out, layout.locals, true)
+            }
+            .Leave => {
+                thumb_adjust(mut out, layout.locals, false)
+                if layout.saved == 0 { out.h(0x4770) }
+                else { out.h(0xbc00 | layout.saved) }
+            }
+            .Load | .Store => out.mem(e.kind is .Load, e.rt, e.rn, thumb_offset(layout, fr, e), e.width)
+            .Address => out.addr(e.rt, e.rn, thumb_offset(layout, fr, e))
+            _ => for j in 0..e.size.to_u64() { out.code.push(a.code[e.at + j]) }
+        }
+    }
+    mapped[a.code.len() / 2] = out.code.len()
+    for label in mut a.labels {
+        if label is .Some(at) { label = .Some(mapped[at / 2]) }
+    }
+    for r in mut a.relocs { r.at = mapped[r.at.to_u64() / 2].to_u32() }
+    for f in mut a.fixups { f.at = mapped[f.at / 2] }
+    a.code = std.mem.take(mut out.code)
+    a.error = move out.error
+    a.effects.clear()
+}
+
+/// Removing a dead store can expose another copy or reload. Continue only
+/// while at least one instruction disappears. No pass resurrects a deletion.
+priv fn thumb_simplify(mut ops: Vec<ThumbEffect>, pinned: Vec<bool>, labels: Vec<bool>, heads: Vec<u64>, targets: Vec<u64>, count: u64) {
+    let previous = ops.len()
+    loop {
+        thumb_forward(mut ops, pinned, labels)
+        thumb_dead_stores(mut ops, pinned, heads, targets, count)
+        thumb_dead_regs(mut ops, heads, targets, count)
+        let retained = 0u64
+        for e in ops { if e.size != 0 { retained += 1 } }
+        if retained >= previous { return }
+        previous = retained
+    }
+}

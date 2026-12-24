@@ -1,0 +1,93 @@
+namespace compiler
+
+/// A single literal definition consumed only on the right of a word
+/// operation needs no home access, even across a branch or call.
+priv fn thumb_immediates(m: BirModule, f: BirFunction, uses: Vec<u8>) -> Vec<Option<u32>> {
+    let defs = Vec.filled(uses.len(), 0u8)
+    let rhs = Vec.filled(uses.len(), false)
+    let values = Vec.filled(uses.len(), Option<u32>.None)
+    for b in f.blocks {
+        for inst in b.insts {
+            let (first, second) = op_defs(inst.op)
+            if first is .Some(r) { native_bump_sat(mut defs, r) }
+            if second is .Some(r) { native_bump_sat(mut defs, r) }
+            if inst.op is .Binary { rhs: r, operand_ty, .. } {
+                if m.types[operand_ty.to_u64()] is .Scalar { scalar: .U32 | .I32 } {
+                    rhs[r.to_u64()] = true
+                }
+            }
+            if inst.ownership is .Some { continue }
+            let .Some(dst) = first else { continue }
+            let i = dst.to_u64()
+            if uses[i] != 1 { continue }
+            let literal = match inst.op {
+                .Const { value, .. } => value
+                .LoadConstDef { def_hash, .. } => baked_const_literal(m, def_hash, f.reg_types[i]) ?? continue
+                _ => continue
+            }
+            if literal is .Scalar { scalar: .U32 | .I32, bits } { values[i] = .Some(bits.to_u32()) }
+        }
+    }
+    for i in 0..uses.len() {
+        if !rhs[i] || defs[i] != 1 { values[i] = .None }
+    }
+    values
+}
+
+priv fn thumb_cmp_imm(mut a: ThumbAsm, value: u32) {
+    if value < 256 { a.h(0x2800 | value) }
+    else { a.imm(1, value); a.h(0x4288) }
+}
+
+/// r0 holds the left operand and receives the result. Check the same
+/// carry/borrow and overflow flags as the register forms.
+priv fn thumb_binary_imm(mut a: ThumbAsm, s: BirScalar, op: BirBinOp, value: u32) fails { BodyGap } {
+    let signed = is_signed_int(s)
+    match op {
+        .Eq | .Ne | .Lt | .Le | .Gt | .Ge => {
+            thumb_cmp_imm(mut a, value)
+            thumb_truth(mut a, thumb_condition(s, op)?)
+            return
+        }
+        .IntAddChecked | .IntAddWrap | .IntAddNoWrap | .IntSubChecked | .IntSubWrap | .IntSubNoWrap if value < 256 => {
+            if value == 0 { return }
+            let add = op is .IntAddChecked | .IntAddWrap | .IntAddNoWrap
+            a.h((if add { 0x3000u32 } else { 0x3800u32 }) | value)
+            if op is .IntAddChecked | .IntSubChecked {
+                thumb_require(mut a, if signed { 7 } else if add { 3 } else { 2 })
+            }
+            return
+        }
+        .ShlChecked | .ShlInRange | .ShlWrap | .ShrChecked | .ShrInRange | .ShrWrap => {
+            if value >= 32 && !(op is .ShlWrap | .ShrWrap) { a.h(0xde00); return }
+            let n = value & 31
+            // LSR and ASR encode a shift of 32 as zero.
+            if n == 0 { return }
+            let base: u32 = if op is .ShlChecked | .ShlInRange | .ShlWrap { 0 }
+                else if signed { 0x1000 } else { 0x0800 }
+            a.h(base | (n << 6))
+            return
+        }
+        .BitOr | .BitXor if value == 0 => return
+        .BitAnd if value == 0xffffffff => return
+        _ => ()
+    }
+    if thumb_mask(mut a, op, value) { return }
+    a.imm(1, value)
+    thumb_binary(mut a, s, op)?
+}
+
+priv fn thumb_immediate(mut a: ThumbAsm, m: BirModule, fr: ThumbFrame, op: BirOp, values: Vec<Option<u32>>) -> bool fails { BodyGap } {
+    match op {
+        .Const { dst, .. } | .LoadConstDef { dst, .. } => values[dst.to_u64()] is .Some
+        .Binary { dst, operand_ty, op: bin, lhs, rhs } => {
+            let .Some(v) = values[rhs.to_u64()] else { return false }
+            let s = thumb_number(m, operand_ty)?
+            thumb_operand(mut a, fr.regs[lhs.to_u64()], 0, s)
+            thumb_binary_imm(mut a, s, bin, v)?
+            a.mem(false, 0, 13, fr.regs[dst.to_u64()], 4)
+            true
+        }
+        _ => false
+    }
+}

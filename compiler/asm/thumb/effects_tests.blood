@@ -1,0 +1,64 @@
+namespace compiler
+
+test "Thumb memory effects retain operands across short and wide encodings" {
+    for rt in 0u32..13u32 {
+        for rn in 0u32..14u32 {
+            for width in [1u32, 2u32, 4u32] {
+                let a = ThumbAsm {}
+                for off in [0u32, 31u32 * width, 32u32 * width, 1020u32, 4095u32] {
+                    let at = a.code.len()
+                    a.mem(true, rt, rn, off, width)
+                    a.mem(false, rt, rn, off, width)
+                    let load = a.effects[a.effects.len() - 2]
+                    let store = a.effects[a.effects.len() - 1]
+                    assert load.kind is .Load && store.kind is .Store
+                    assert load.reads == 1u32 << rn && load.writes == 1u32 << rt
+                    assert store.reads == (load.reads | load.writes) && store.writes == 0
+                    assert load.at == at && store.at == at + load.size.to_u64()
+                    assert store.at + store.size.to_u64() == a.code.len()
+                    assert store.rt == rt && load.rt == rt && store.rn == rn && load.rn == rn
+                    assert store.off == off && load.off == off && store.width == width && load.width == width
+                }
+                assert a.error == "" && a.effects.len() == 10
+            }
+        }
+    }
+}
+
+test "Thumb IT predicates instructions rather than halfwords" {
+    let a = ThumbAsm {}
+    a.h(0xbf0c)
+    a.imm(4, 512)
+    a.h(0x2000)
+    a.addr(2, 13, 0)
+    a.mov(1, 1)
+    a.w(0xffff, 0xffff)
+    assert a.effects.len() == 6
+    assert a.effects[0].kind is .Opaque
+    assert a.effects[1].kind is .Opaque && a.effects[1].writes == 16
+    assert a.effects[2].kind is .Opaque && a.effects[2].writes == 1
+    assert a.effects[3].kind is .Address && a.effects[3].at == 8
+    assert a.effects[4].kind is .Move
+    assert a.effects[5].kind is .Opaque && a.effects[5].writes == 65535
+}
+
+test "Thumb relocations, constants and calls preserve their register dependencies" {
+    let a = ThumbAsm {}
+    a.imm(1, 255)
+    a.imm(2, 256)
+    a.imm(3, 65537)
+    a.symbol(4, "object")
+    a.call("callee")
+    a.h(0x47a0)
+    a.branch(1, 0)
+    assert a.effects.len() == 8
+    assert a.effects[0].kind is .Immediate && a.effects[0].off == 255
+    assert a.effects[1].kind is .Immediate && a.effects[1].size == 4
+    assert a.effects[2].kind is .Other && a.effects[2].writes == 8
+    assert a.effects[3].reads == 8 && a.effects[3].writes == 8
+    assert a.effects[4].at == a.relocs[0].at.to_u64() && a.effects[4].writes == 16
+    assert a.effects[5].at == a.relocs[1].at.to_u64() && a.effects[5].reads == 16
+    assert a.effects[6].kind is .Call && a.effects[6].writes == 0x500f
+    assert a.effects[7].kind is .Call && a.effects[7].reads == 0x301f
+    assert a.error != ""
+}

@@ -1,0 +1,33 @@
+namespace blood.emit;
+
+test "Thumb linked direct calls inline through a wrapper and respect inline_never" {
+    for blocked in [false, true] {
+        let m = il_t_module()
+        let leaf = il_t_n_inst_fn(2, 1, false)
+        leaf.inline_never = blocked
+        m.functions.push(compiler.BirFunctionEntry { def: 0, function: il_t_call0_caller(0, 1, 1) })
+        m.functions.push(compiler.BirFunctionEntry { def: 1, function: il_t_call0_caller(1, 2, 1) })
+        m.functions.push(compiler.BirFunctionEntry { def: 2, function: leaf })
+        thumb_optimize(mut m, [])?
+        let live = compiler.thumb_live(m, compiler.fn_index(m), [])?
+        assert !live.contains(1)
+        assert live.contains(2) == blocked
+    }
+}
+
+test "Thumb inlining proves heap-only budgets redundant and keeps counted deadlines" {
+    for steps in [false, true] {
+        let m = il_t_module()
+        let leaf = il_t_n_inst_fn(1, 1, false)
+        leaf.budget = .Some(compiler.BirBudget {
+            max_buffer_copies: .None, max_heap_allocs: .Some(0),
+            max_steps: if steps { .Some(20) } else { .None },
+        })
+        m.functions.push(compiler.BirFunctionEntry { def: 0, function: il_t_call0_caller(0, 1, 1) })
+        m.functions.push(compiler.BirFunctionEntry { def: 1, function: leaf })
+        thumb_optimize(mut m, [])?
+        let live = compiler.thumb_live(m, compiler.fn_index(m), [])?
+        assert live.contains(1) == steps
+        assert m.functions[1].function.budget is .Some
+    }
+}

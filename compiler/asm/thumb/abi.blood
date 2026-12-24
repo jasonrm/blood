@@ -242,7 +242,9 @@ priv fn thumb_invoke(mut a: ThumbAsm, m: BirModule, mut memo: AbiMemo, f: BirFun
         if arg.shape.size == 0 { continue }
         let (rn, start, ty) = match args[i] {
             .ByValue { reg, .. } => (13u32, fr.regs[reg.to_u64()], f.reg_types[reg.to_u64()])
-            .ByPlace { place, .. } => thumb_location(mut a, m, mut memo, f, fr, place)?
+            .ByPlace { place, .. } => if arg.shape.address {
+                (4u32, 0u32, thumb_place(mut a, m, mut memo, f, fr, place)?)
+            } else { thumb_location(mut a, m, mut memo, f, fr, place)? }
         }
         while thin_depth(m, ty) > arg.shape.depth {
             let .View { elem } = m.types[ty.to_u64()] else { fail BodyGap { reason: "Thumb invalid view argument" } }

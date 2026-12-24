@@ -1,0 +1,47 @@
+namespace compiler
+
+test "Thumb jump chains preserve their final destination or one loop back edge" {
+    for n in 1u32..24u32 {
+        let blocks: Vec<BirBlock> = []
+        for id in 0u32..n { blocks.push(xt_block(id, [], .Jump { target: id + 1 })) }
+        blocks.push(xt_block(n, [], .Trap { kind: .IntegerOverflow, origin: .None }))
+        let f = xt_fn(0, .None, [], 0, [], [], blocks)
+        let targets = thumb_targets(f)
+        for target in targets { assert target == n }
+        f.blocks[n.to_u64()].term = .Jump { target: n / 2 }
+        let cycle = thumb_targets(f)
+        let order = thumb_order(f, cycle)
+        assert order.len() == 1 && order[0] == n / 2
+        for target in cycle { assert target == order[0] }
+    }
+}
+
+test "Thumb comparison folds only when the branch is its sole user" {
+    let m = xt_base()
+    m.types.push(.Scalar { scalar: .I32 })
+    let branch = xt_block(0, [xt_bin(2, 3, .Lt, 0, 1)], .Branch { cond: 2, then_bb: 1, else_bb: 2, weights: .None })
+    let yes = xt_block(1, [], .Trap { kind: .IntegerOverflow, origin: .None })
+    let no = xt_block(2, [], .Return { value: 3, origin: .None })
+    let f = xt_fn(0, .None, [], 2, [], [3, 3, 2, 2], [branch, yes, no])
+    let targets = thumb_targets(f)
+    let order = thumb_order(f, targets)
+    assert order[0] == 0 && order[1] == 2 && order[2] == 1
+    assert thumb_cmp(m, f.blocks[0], thumb_uses(f)) is .Some
+    f.blocks[2].term = .Return { value: 2, origin: .None }
+    assert thumb_cmp(m, f.blocks[0], thumb_uses(f)) is .None
+}
+
+test "Thumb conditional fallthrough inverts every integer comparison" {
+    for cc in 0u32..14u32 {
+        let a = ThumbAsm {}
+        let yes = a.label()
+        let no = a.label()
+        a.bind(no)
+        thumb_choose(mut a, cc, yes, no, yes)
+        a.bind(yes)
+        a.relax()
+        a.finish()
+        assert a.error == "" && a.code.len() == 2
+        assert std.bytes.load_u16_le(a.code, 0) == (0xd0fe | ((cc ^ 1) << 8)).to_u16()
+    }
+}

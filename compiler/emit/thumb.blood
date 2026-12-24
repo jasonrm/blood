@@ -1,0 +1,42 @@
+namespace blood.emit;
+
+/// The linker already put all bodies in one def and type space. Present only
+/// reachable bodies to the direct backend's validated inliner. A frozen leaf
+/// table keeps its growth budget independent of module row order.
+pub fn thumb_optimize(mut m: compiler.BirModule, roots: Vec<u32>) fails { compiler.BodyGap } {
+    let live = compiler.thumb_live(m, compiler.fn_index(m), roots)?
+    let .Some(vm) = cbr_open_vm(m) else { return }
+    // Reuse the BIR heap analysis. A heap-only budget on a proven clean
+    // body cannot change a deadline. Keep the original definition intact.
+    let memo = compiler.emit_memo_at(m, .B32)
+    memo.heap_clean = compiler.heap_clean_bodies(m, mut memo, [row.function.clone() for row in m.functions if live.contains(row.def)])
+    let callees: Vec<compiler.UnitCallee> = []
+    let leaves: Vec<compiler.UnitLeaf> = []
+    for row in m.functions {
+        if !live.contains(row.def) { continue }
+        let f = row.function
+        if f.fails is .Some || f.link_section is .Some || f.blocks.len() > INLINE_ALWAYS_MAX_BLOCKS { continue }
+        let .Callee { sym } = m.refs[row.def.to_u64()] else { continue }
+        let syms = compiler.symbol_fn_syms(sym, .Infallible)?
+        let leaf = f.clone()
+        if !compiler.budget_saves_deadline(m, mut memo, f) { leaf.budget = .None }
+        leaves.push(compiler.UnitLeaf { sym: compiler.unit_sym_text(syms.fn_sym), function: move leaf })
+        callees.push(compiler.UnitCallee {
+            def: row.def, syms, return_type: f.return_type, fails: .None,
+            params: [compiler.BirFnParam { ty: p.ty, convention: p.convention } for p in f.params],
+            caller_site: compiler.checks_requires(f), cold: f.cold,
+        })
+    }
+    let replacements: Vec<(u64, compiler.BirFunction)> = []
+    for i in 0..m.functions.len() {
+        if !live.contains(m.functions[i].def) { continue }
+        let f = m.functions[i].function.clone()
+        let inl = quick_opt_inline_vm(m, mut vm, mut f, callees, leaves)
+        // Omit byte-load merging. Thumb lacks LoadLe and may require aligned loads.
+        let sroa = quick_opt_sroa_vm(m, mut vm, mut f)
+        let jump = quick_opt_jump_to_match_vm(m, mut vm, mut f)
+        if inl.changed { let _ = qo_reprove_after_inline(mut vm, mut f) }
+        if inl.changed || sroa.changed || jump.changed { replacements.push((i, move f)) }
+    }
+    for (i, f) in move replacements { m.functions[i].function = move f }
+}

@@ -1,0 +1,182 @@
+namespace compiler
+
+test "Thumb elimination respects escaping addresses and byte stores inside live words" {
+    let fr = ThumbFrame { size: 16, extents: [2, 1, 1, 1] }
+    let a = ThumbAsm {}
+    a.mem(false, 1, 13, 4, 4)
+    a.addr(0, 13, 0)
+    a.mem(false, 2, 13, 8, 4)
+    a.mem(false, 3, 13, 9, 1)
+    a.mem(false, 1, 13, 12, 4)
+    a.call("observer")
+    a.mem(true, 0, 13, 8, 4)
+    thumb_trim(mut a, fr)
+    let expected = ThumbAsm {}
+    expected.mem(false, 1, 13, 4, 4)
+    expected.addr(0, 13, 0)
+    expected.mem(false, 2, 13, 8, 4)
+    expected.mem(false, 3, 13, 9, 1)
+    expected.call("observer")
+    expected.mem(true, 0, 13, 8, 4)
+    assert a.code == expected.code && a.relocs[0].at == expected.relocs[0].at
+}
+
+test "Thumb stores needed only by the loop back edge survive dead store elimination" {
+    let a = ThumbAsm {}
+    let top = a.label()
+    a.bind(top)
+    a.mem(true, 0, 13, 0, 4)
+    a.mem(false, 1, 13, 0, 4)
+    a.mem(false, 2, 13, 4, 4)
+    a.branch(1, top)
+    thumb_dead_stores(mut a.effects, [false, false], [0, 1, 1, 1, 1, 1], [0], 1)
+    assert a.effects[1].size == 2 && a.effects[2].size == 0
+}
+
+test "Thumb private values stay in registers through copies without truncating narrow loads" {
+    for r in 0u32..8u32 {
+        let a = ThumbAsm {}
+        a.mem(false, r, 13, 0, 4)
+        a.mem(true, 7, 13, 0, 4)
+        a.mem(false, 7, 13, 4, 4)
+        a.mem(true, r, 13, 4, 4)
+        a.mem(true, 1, 13, 4, 1)
+        thumb_forward(mut a.effects, [false, false], Vec.filled(8, false))
+        assert a.effects[3].size == 0
+        assert a.effects[4].kind is .Load && a.effects[4].width == 1
+    }
+}
+
+test "Thumb frame compaction retains incoming arguments and alignment" {
+    for mask in 0u32..16u32 {
+        let fr = ThumbFrame { size: 64 }
+        let ops: Vec<ThumbEffect> = [
+            ThumbEffect { kind: .Call, writes: 0x500f },
+            ThumbEffect { writes: mask << 4 },
+            ThumbEffect { kind: .Store, rn: 13, off: 36, width: 4 }
+        ]
+        let layout = thumb_compact(ops, fr, Vec.filled(16, false))
+        assert layout.incoming % 8 == 0
+        assert layout.incoming == layout.locals + layout.saved.popcount() * 4
+        assert layout.saved & (mask << 4) == mask << 4
+        assert thumb_offset(layout, fr, ops[2]) == 4
+        assert thumb_offset(layout, fr, ThumbEffect { rn: 13, off: 92 }) == layout.incoming + 4
+    }
+}
+
+test "Thumb identity leaf returns without a frame" {
+    let fr = ThumbFrame { size: 8 }
+    let a = ThumbAsm {}
+    thumb_marker(mut a, .Enter)
+    a.mem(false, 0, 13, 0, 4)
+    a.mem(true, 0, 13, 0, 4)
+    thumb_marker(mut a, .Leave)
+    thumb_trim(mut a, fr)
+    assert a.code.len() == 2 && std.bytes.load_u16_le(a.code, 0) == 0x4770
+}
+
+test "Thumb branch liveness keeps loop dependencies and discards unused copies" {
+    let a = ThumbAsm {}
+    let top = a.label()
+    a.bind(top)
+    a.mov(0, 4)
+    a.mov(4, 1)
+    a.mov(5, 2)
+    a.branch(1, top)
+    thumb_marker(mut a, .Leave)
+    thumb_dead_regs(mut a.effects, [0, 1, 1, 1, 1, 1], [0], 1)
+    assert a.effects[0].size == 2 && a.effects[1].size == 2
+    assert a.effects[2].size == 0
+}
+
+test "Thumb narrow forwarding preserves unknown adjacent bytes" {
+    for width in [1u32, 2u32] {
+        let a = ThumbAsm {}
+        a.imm(0, 42)
+        a.mem(false, 0, 13, 0, width)
+        a.mem(true, 0, 13, 0, width)
+        a.mem(true, 1, 13, 0, 4)
+        thumb_forward(mut a.effects, [false], Vec.filled(8, false))
+        assert a.effects[2].size == 0
+        assert a.effects[3].kind is .Load
+    }
+}
+
+test "Thumb complementary predicates define a byte and a guard preserves registers" {
+    for cond in 0u32..14u32 {
+        let a = ThumbAsm {}
+        a.mov(5, 2)
+        thumb_truth(mut a, cond)
+        assert a.predicated == 0 && a.effects[1].writes == 1 && a.effects[1].width == 1
+        a.mem(false, 0, 13, 0, 4)
+        a.mem(true, 0, 13, 0, 1)
+        thumb_require(mut a, cond)
+        thumb_marker(mut a, .Leave)
+        thumb_trim(mut a, ThumbFrame { size: 8 })
+        let mask: u32 = if cond % 2 == 0 { 12 } else { 4 }
+        thumb_expect(a, [(0xbf00 | cond << 4 | mask).to_u16(), 0x2001, 0x2000,
+            (0xd000 | cond << 8).to_u16(), 0xde00, 0x4770])
+    }
+}
+
+test "Thumb addressing fusion respects joins, store values and displacement limits" {
+    for off in [0u32, 4091u32, 4092u32] {
+        for join in [false, true] {
+            let a = ThumbAsm {}
+            a.addr(4, 2, off)
+            a.mem(true, 7, 4, 4, 4)
+            a.mov(0, 7)
+            thumb_marker(mut a, .Leave)
+            let heads = Vec.filled(a.code.len() / 2, 1u64)
+            if join { heads[a.effects[1].at / 2] = 0 }
+            thumb_dead_regs(mut a.effects, heads, [], 1)
+            assert a.effects[1].rt == 0 && a.effects[2].size == 0
+            assert (a.effects[0].size == 0) == (!join && off <= 4091)
+        }
+    }
+    let b = ThumbAsm {}
+    b.addr(4, 1, 8)
+    b.mem(false, 4, 4, 0, 4)
+    thumb_coalesce(mut b.effects, [0, 0, 0], 0, 1, 0)
+    assert b.effects[0].size != 0
+}
+
+test "Thumb promotes narrow homes only when every store covers the load" {
+    for store in [1u32, 2u32, 4u32] {
+        for load in [1u32, 2u32, 4u32] {
+            let a = ThumbAsm {}
+            a.mem(false, 0, 13, 0, store)
+            a.mem(true, 1, 13, 0, load)
+            thumb_promote(mut a.effects, [false])
+            if load > store {
+                assert a.effects[0].kind is .Store && a.effects[1].kind is .Load
+            } else {
+                assert a.effects[0].kind is .Move && a.effects[0].rt == 2
+                assert (a.effects[1].kind is .Extend) == (load < 4)
+            }
+        }
+    }
+}
+
+test "Thumb CMP consumes aliases directly and kills earlier MOVS flags" {
+    for src in 2u32..8u32 {
+        let a = ThumbAsm {}
+        a.imm(2, 0)
+        a.imm(2, 30)
+        a.mov(0, src)
+        a.h(0x2801)
+        thumb_marker(mut a, .Leave)
+        let heads = Vec.filled(a.code.len() / 2, 0u64)
+        thumb_dead_regs(mut a.effects, heads, [], 0)
+        assert a.effects[0].size == 0
+        assert a.effects[2].size == 2
+        assert a.effects[3].rn == 0
+        let b = ThumbAsm {}
+        b.mov(1, src)
+        b.h(0x4288)
+        b.imm(1, 1)
+        thumb_marker(mut b, .Leave)
+        thumb_trim(mut b, ThumbFrame {})
+        thumb_expect(b, [(0x4280 | src << 3).to_u16(), 0x2101, 0x4770])
+    }
+}

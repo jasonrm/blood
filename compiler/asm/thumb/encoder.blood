@@ -20,55 +20,81 @@ pub struct ThumbAsm {
     pub code: Vec<u8> = []
     pub relocs: Vec<ThumbReloc> = []
     pub error: str = ""
+    priv effects: Vec<ThumbEffect> = []
+    priv predicated: u32 = 0
     priv labels: Vec<Option<u64>> = []
     priv fixups: Vec<ThumbFixup> = []
 }
 
-pub fn ThumbAsm.h(mut a: ThumbAsm, bits: u32) {
+priv fn ThumbAsm.raw_half(mut a: ThumbAsm, bits: u32) {
     if bits > 65535 { a.error = "Thumb halfword out of range"; return }
     a.code.push(bits.to_u8())
     a.code.push((bits >> 8).to_u8())
 }
 
+priv fn ThumbAsm.short(mut a: ThumbAsm, bits: u32, effect: ThumbEffect) {
+    thumb_note(mut a, 2, bits, effect)
+    a.raw_half(bits)
+}
+
+priv fn ThumbAsm.wide(mut a: ThumbAsm, first: u32, second: u32, effect: ThumbEffect) {
+    thumb_note(mut a, 4, first, effect)
+    a.raw_half(first)
+    a.raw_half(second)
+}
+
+pub fn ThumbAsm.h(mut a: ThumbAsm, bits: u32) {
+    a.short(bits, thumb_narrow_effect(bits))
+}
+
 pub fn ThumbAsm.w(mut a: ThumbAsm, first: u32, second: u32) {
-    a.h(first)
-    a.h(second)
+    a.wide(first, second, thumb_wide_effect(first, second))
 }
 
 /// MOVW/MOVT split a halfword immediate into imm4:i:imm3:imm8.
-priv fn thumb_half(mut a: ThumbAsm, op: u32, rd: u32, v: u32) {
-    a.w(op | (v >> 12) | ((v >> 1) & 0x400), ((v & 0x700) << 4) | (rd << 8) | (v & 255))
+priv fn thumb_half(mut a: ThumbAsm, op: u32, rd: u32, v: u32, effect: ThumbEffect) {
+    a.wide(op | (v >> 12) | ((v >> 1) & 0x400), ((v & 0x700) << 4) | (rd << 8) | (v & 255), effect)
 }
 
 /// Load a constant without a literal pool. MOVS changes N and Z.
 pub fn ThumbAsm.imm(mut a: ThumbAsm, rd: u32, bits: u32) {
     if rd > 12 { a.error = "invalid Thumb immediate register"; return }
+    let e = ThumbEffect { kind: .Immediate, writes: 1u32 << rd, rt: rd, off: bits }
     if rd < 8 && bits < 256 {
-        a.h(0x2000 | (rd << 8) | bits)
+        a.short(0x2000 | (rd << 8) | bits, e)
         return
     }
-    thumb_half(mut a, 0xF240, rd, bits & 65535)
-    if bits > 65535 { thumb_half(mut a, 0xF2C0, rd, bits >> 16) }
+    if bits > 65535 && thumb_shifted_byte(bits) is .Some(v) {
+        a.wide(0xf04f | ((v >> 1) & 0x400), ((v & 0x700) << 4) | (rd << 8) | (v & 255), e)
+        return
+    }
+    if bits > 65535 { e.kind = .Other }
+    thumb_half(mut a, 0xF240, rd, bits & 65535, e)
+    if bits > 65535 {
+        e.reads = e.writes
+        thumb_half(mut a, 0xF2C0, rd, bits >> 16, e)
+    }
 }
 
 pub fn ThumbAsm.mov(mut a: ThumbAsm, rd: u32, rm: u32) {
     if rd > 14 || rm > 14 { a.error = "invalid Thumb move register"; return }
-    a.h(0x4600 | ((rd & 8) << 4) | (rm << 3) | (rd & 7))
+    let e = ThumbEffect { kind: .Move, reads: 1u32 << rm, writes: 1u32 << rd, rt: rd, rn: rm }
+    a.short(0x4600 | ((rd & 8) << 4) | (rm << 3) | (rd & 7), e)
 }
 
 /// R_ARM_THM_MOVW_ABS_NC and R_ARM_THM_MOVT_ABS, both with zero addend.
 pub fn ThumbAsm.symbol(mut a: ThumbAsm, rd: u32, name: str) {
     if rd > 12 { a.error = "invalid Thumb symbol register"; return }
     a.relocs.push(ThumbReloc { at: a.code.len().to_u32(), name: name.clone(), kind: 47 })
-    thumb_half(mut a, 0xF240, rd, 0)
+    thumb_half(mut a, 0xF240, rd, 0, ThumbEffect { writes: 1u32 << rd, rt: rd })
     a.relocs.push(ThumbReloc { at: a.code.len().to_u32(), name: name.clone(), kind: 48 })
-    thumb_half(mut a, 0xF2C0, rd, 0)
+    thumb_half(mut a, 0xF2C0, rd, 0, ThumbEffect { reads: 1u32 << rd, writes: 1u32 << rd, rt: rd })
 }
 
 /// R_ARM_THM_CALL. BL #-4 accounts for the architectural PC bias.
 pub fn ThumbAsm.call(mut a: ThumbAsm, name: str) {
     a.relocs.push(ThumbReloc { at: a.code.len().to_u32(), name: name.clone(), kind: 10 })
-    a.w(0xF7FF, 0xFFFE)
+    a.wide(0xF7FF, 0xFFFE, thumb_call_effect(0))
 }
 
 /// Unsigned byte offset, zero-extending loads. T1 scales the offset by width.
@@ -77,29 +103,36 @@ pub fn ThumbAsm.mem(mut a: ThumbAsm, load: bool, rt: u32, rn: u32, off: u32, wid
         a.error = "invalid Thumb load/store operands"
         return
     }
+    let e = ThumbEffect { kind: .Load, rt, rn, off, width, reads: 1u32 << rn, writes: 1u32 << rt }
+    if !load {
+        e.kind = .Store
+        e.reads |= e.writes
+        e.writes = 0
+    }
     if rt < 8 && rn < 8 && off % width == 0 && off / width < 32 {
         let op: u32 = match width { 1 => 0x7000, 2 => 0x8000, _ => 0x6000 }
         let flag: u32 = if load { 0x800 } else { 0 }
-        a.h(op | flag | ((off / width) << 6) | (rn << 3) | rt)
+        a.short(op | flag | ((off / width) << 6) | (rn << 3) | rt, e)
     } else if rt < 8 && rn == 13 && width == 4 && off % 4 == 0 && off < 1024 {
         let op: u32 = if load { 0x9800 } else { 0x9000 }
-        a.h(op | (rt << 8) | (off >> 2))
+        a.short(op | (rt << 8) | (off >> 2), e)
     } else {
         let op: u32 = match width { 1 => 0xF880, 2 => 0xF8A0, _ => 0xF8C0 }
         let flag: u32 = if load { 0x10 } else { 0 }
-        a.w(op | flag | rn, (rt << 12) | off)
+        a.wide(op | flag | rn, (rt << 12) | off, e)
     }
 }
 
 /// ADD Rd, SP, #imm or ADDW Rd, Rn, #imm. Preserve condition flags.
 pub fn ThumbAsm.addr(mut a: ThumbAsm, rd: u32, rn: u32, off: u32) {
     if rd > 12 || rn > 13 || off > 4095 { a.error = "invalid Thumb address"; return }
+    let e = ThumbEffect { kind: .Address, rt: rd, rn, off, reads: 1u32 << rn, writes: 1u32 << rd }
     if off == 0 {
-        a.mov(rd, rn)
+        a.short(0x4600 | ((rd & 8) << 4) | (rn << 3) | (rd & 7), e)
     } else if rd < 8 && rn == 13 && off % 4 == 0 && off < 1024 {
-        a.h(0xA800 | (rd << 8) | (off >> 2))
+        a.short(0xA800 | (rd << 8) | (off >> 2), e)
     } else {
-        a.w(0xF200 | ((off >> 1) & 0x400) | rn, ((off & 0x700) << 4) | (rd << 8) | (off & 255))
+        a.wide(0xF200 | ((off >> 1) & 0x400) | rn, ((off & 0x700) << 4) | (rd << 8) | (off & 255), e)
     }
 }
 
@@ -124,7 +157,7 @@ pub fn ThumbAsm.branch(mut a: ThumbAsm, cond: u32, id: u32) {
         return
     }
     a.fixups.push(ThumbFixup { at: a.code.len(), cond: cond, id: id })
-    a.w(0, 0)
+    a.wide(0, 0, ThumbEffect { kind: .Branch, rt: cond, off: id })
 }
 
 /// T3 conditional branches use S:J2:J1:imm6:imm11:0. T4 encodes I1 and I2
@@ -235,4 +268,56 @@ pub fn ThumbAsm.finish(mut a: ThumbAsm) {
             thumb_patch(mut a, at, cond, delta)
         }
     }
+}
+
+/// The allocator fills these two-byte placeholders after spill elimination.
+priv fn thumb_marker(mut a: ThumbAsm, kind: ThumbEffectKind) {
+    a.short(0, ThumbEffect { kind, reads: if kind is .Leave { 3 } else { 0 } })
+}
+
+/// Treat ITE and the two complementary assignments as one definition.
+/// Neither predicate can escape the sequence and r0 always holds a byte.
+priv fn thumb_truth(mut a: ThumbAsm, cond: u32) {
+    thumb_note(mut a, 6, 0, ThumbEffect { writes: 1, width: 1 })
+    a.raw_half(0xbf00 | (cond << 4) | (if (cond & 1) == 0 { 12 } else { 4 }))
+    a.raw_half(0x2001)
+    a.raw_half(0x2000)
+}
+
+/// Inverse of ThumbExpandImm for a byte or a normalized byte shifted left.
+/// Replicated bytes are left to MOVW/MOVT.
+priv fn thumb_shifted_byte(value: u32) -> Option<u32> {
+    if value < 256 { return .Some(value) }
+    let shift = 24u32 - value.leading_zeros()
+    let byte = value >> shift
+    if byte << shift != value { return .None }
+    .Some(((32 - shift) << 7) | (byte & 127))
+}
+
+/// AND, ORR or EOR r0, r0, #imm. Keep the S bit clear.
+priv fn thumb_mask(mut a: ThumbAsm, op: BirBinOp, bits: u32) -> bool {
+    let first: u32 = match op {
+        .BitAnd => 0xf000
+        .BitOr => 0xf040
+        .BitXor => 0xf080
+        _ => return false
+    }
+    let .Some(v) = thumb_shifted_byte(bits) else { return false }
+    a.wide(first | ((v >> 1) & 0x400), ((v & 0x700) << 4) | (v & 255), ThumbEffect { reads: 1, writes: 1 })
+    true
+}
+
+/// The address calculation wraps to 32 bits like MULS followed by ADDS.
+/// Bounds checks have already consumed their flags before this point.
+priv fn thumb_scale(mut a: ThumbAsm, stride: u32) {
+    if stride > 1 && stride.popcount() == 1 {
+        let n = stride.trailing_zeros()
+        a.wide(0xeb04, 0x0405 | ((n & 3) << 6) | ((n >> 2) << 12), ThumbEffect { reads: 48, writes: 16 })
+        return
+    }
+    if stride != 1 {
+        a.imm(6, stride)
+        a.h(0x4375)
+    }
+    a.h(0x1964)
 }

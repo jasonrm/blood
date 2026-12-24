@@ -71,12 +71,23 @@ priv fn thumb_index(mut a: ThumbAsm, at: u32, check: bool) {
     }
 }
 
-/// Keep unprojected locals SP-relative. Projected or indirect accesses
+/// Keep locals and their static fields SP-relative. Dynamic and indirect accesses
 /// still use the full place walker, including its dynamic bounds checks.
 priv fn thumb_location(mut a: ThumbAsm, m: BirModule, mut memo: AbiMemo, f: BirFunction, fr: ThumbFrame, place: BirPlace) -> (u32, u32, u32) fails { BodyGap } {
     let i = place.root.to_u64()
-    if place.projections.len() == 0 && !fr.indirect[i] {
-        return (13, fr.slots[i], f.slots[i].ty)
+    if !fr.indirect[i] {
+        let ty = f.slots[i].ty
+        let at = fr.slots[i]
+        for step in place.projections {
+            match step {
+                .Field { field_idx, .. } => at += thumb_field(m, mut memo, ty, .None, field_idx)?
+                .Variant { field_idx, variant_idx, .. } => at += thumb_field(m, mut memo, ty, .Some(variant_idx), field_idx)?
+                .UnionField => ()
+                _ => return (4, 0, thumb_place(mut a, m, mut memo, f, fr, place)?)
+            }
+            ty = proj_ty(step)
+        }
+        return (13, at, ty)
     }
     (4, 0, thumb_place(mut a, m, mut memo, f, fr, place)?)
 }
@@ -100,11 +111,7 @@ pub fn thumb_place(mut a: ThumbAsm, m: BirModule, mut memo: AbiMemo, f: BirFunct
                 thumb_sequence(mut a, m, ty)?
                 thumb_index(mut a, fr.regs[index.to_u64()], !(bounds is .Proved))
                 let stride = thumb_layout(m, mut memo, elem_ty)?.size.to_u32()
-                if stride != 1 {
-                    a.imm(6, stride)
-                    a.h(0x4375) // muls r5, r6
-                }
-                a.h(0x1964) // adds r4, r4, r5
+                thumb_scale(mut a, stride)
             }
         }
         ty = proj_ty(step)

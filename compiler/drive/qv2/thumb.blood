@@ -34,6 +34,7 @@ priv fn thumb_build(prog: blood.query.ClosedBundle, spec: blood.emit.NativeLinkS
                 compiler.prune_target_blocks(mut linked.wire.module.functions[i].function, types, .Thumbv7emNoneEabihf, prog.target)?
             }
         }
+        blood.emit.thumb_optimize(mut linked.wire.module, roots)?
         let bytes = compiler.thumb_object(linked.wire.module, roots)?
         let dir = blood.drive_core.scratch_work_dir("blood-thumb")?
         defer { std.os.remove_all(dir) ?? () }

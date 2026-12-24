@@ -1,0 +1,115 @@
+/// Core register effects for Thumb allocation before branch relaxation.
+/// Only typed accesses can be forwarded. Other instructions retain their
+/// effects on flags, FP state, exclusive monitors and system registers.
+namespace compiler
+
+@derive(Copy)
+priv enum ThumbEffectKind { Enter, Leave, Other, Load, Store, Address, Move, Extend, Compare, Immediate, Call, Branch, Opaque }
+
+@derive(Copy)
+priv struct ThumbEffect {
+    priv at: u64 = 0
+    priv size: u32 = 2
+    priv reads: u32 = 0
+    priv writes: u32 = 0
+    priv kind: ThumbEffectKind = .Other
+    priv rt: u32 = 0
+    priv rn: u32 = 0
+    priv off: u32 = 0
+    priv width: u32 = 0
+}
+
+priv fn thumb_opaque() -> ThumbEffect {
+    ThumbEffect { kind: .Opaque, reads: 65535, writes: 65535 }
+}
+
+/// Include the closure environment in r12 and the indirect branch target.
+priv fn thumb_call_effect(target: u32) -> ThumbEffect {
+    ThumbEffect { kind: .Call, reads: 0x300f | target, writes: 0x500f }
+}
+
+/// Raw halfwords used by scalar lowering. Inline jumps have no fixup to
+/// remap, so keep them opaque, including the guard preceding a trap.
+priv fn thumb_narrow_effect(h: u32) -> ThumbEffect {
+    let d = 1u32 << (h & 7)
+    let m = 1u32 << ((h >> 3) & 7)
+    let n = 1u32 << ((h >> 6) & 7)
+    let t = 1u32 << ((h >> 8) & 7)
+    if h < 0x1800 { return ThumbEffect { reads: m, writes: d } }
+    if h < 0x1c00 { return ThumbEffect { reads: m | n, writes: d } }
+    if h < 0x2000 { return ThumbEffect { reads: m, writes: d } }
+    if h < 0x2800 { return ThumbEffect { writes: t } }
+    if h < 0x3000 { return ThumbEffect { kind: .Compare, reads: t, rn: (h >> 8) & 7, off: h & 255, width: 1 } }
+    if h < 0x4000 { return ThumbEffect { reads: t, writes: t } }
+    if h < 0x4400 {
+        return match (h >> 6) & 15 {
+            10 => ThumbEffect { kind: .Compare, reads: d | m, rn: h & 7, rt: (h >> 3) & 7 }
+            8 | 11 => ThumbEffect { reads: d | m }
+            9 | 15 => ThumbEffect { reads: m, writes: d }
+            _ => ThumbEffect { reads: d | m, writes: d }
+        }
+    }
+    if h == 0x47a0 { return thumb_call_effect(16) }
+    if h >> 8 == 0xb0 { return ThumbEffect { reads: 0x2000, writes: 0x2000 } }
+    if (h & 0xff80) == 0xb280 {
+        return ThumbEffect { kind: .Extend, reads: m, writes: d, rt: h & 7, rn: (h >> 3) & 7,
+            width: if (h & 64) == 0 { 2 } else { 1 } }
+    }
+    if h >> 8 == 0xb2 || h >> 8 == 0xba && (h & 0xc0) != 0x80 {
+        return ThumbEffect { reads: m, writes: d }
+    }
+    if h == 0xbdf0 { return ThumbEffect { kind: .Opaque, reads: 0x2000, writes: 0xa0f0 } }
+    // The only raw conditional branches skip a single UDF. Neither
+    // instruction reads core registers. General branches use fixups.
+    if (h & 0xf0ff) == 0xd000 && h < 0xdf00 || (h & 0xff0f) == 0xbf00 { return ThumbEffect {} }
+    if h >> 12 == 0xd || h >> 11 == 0x1c || h >> 8 == 0xbf || h >> 8 == 0xbe { return ThumbEffect { kind: .Opaque } }
+    if h == 0xb5f0 { return ThumbEffect { reads: 0x60f0, writes: 0x2000 } }
+    if h == 0xb672 || h == 0xb662 || h == 0xbf00 { return ThumbEffect {} }
+    thumb_opaque()
+}
+
+/// Recognize individual wide encodings used by the lowerer. Everything
+/// outside this set is a barrier until its operand semantics are known.
+priv fn thumb_wide_effect(first: u32, second: u32) -> ThumbEffect {
+    if (first & 0xffe0) == 0xee00 && (second & 0x0f7f) == 0x0a10 && second >> 12 < 13 {
+        let core = 1u32 << (second >> 12)
+        if (first & 16) != 0 { return ThumbEffect { writes: core } }
+        return ThumbEffect { reads: core }
+    }
+    match (first << 16) | second {
+        0xf3ef8010 => ThumbEffect { writes: 1 }
+        0xf3808810 => ThumbEffect { reads: 1 }
+        0xf3bf8f2f | 0xf3bf8f4f | 0xf3bf8f5f | 0xf3bf8f6f => ThumbEffect {}
+        0xe8d40f4f | 0xe8d40f5f | 0xe8540f00 => ThumbEffect { reads: 16, writes: 1 }
+        0xe8c42f43 | 0xe8c42f53 | 0xe8442300 => ThumbEffect { reads: 20, writes: 8 }
+        0xeac04001 => ThumbEffect { reads: 3, writes: 1 }
+        0xeac24203 => ThumbEffect { reads: 12, writes: 4 }
+        0xfb40f102 => ThumbEffect { reads: 5, writes: 2 }
+        0xfb20f312 => ThumbEffect { reads: 5, writes: 8 }
+        0xfba04501 => ThumbEffect { reads: 3, writes: 48 }
+        0xfb802301 | 0xfba02301 => ThumbEffect { reads: 3, writes: 12 }
+        0xebb37fe2 => ThumbEffect { reads: 12 }
+        0xfb90f2f1 | 0xfbb0f2f1 => ThumbEffect { reads: 3, writes: 4 }
+        0xfb020011 => ThumbEffect { reads: 7, writes: 1 }
+        0xfa12f304 => ThumbEffect { reads: 20, writes: 8 }
+        0xfa30f304 => ThumbEffect { reads: 17, writes: 8 }
+        0xfa90f0a0 | 0xfab0f080 => ThumbEffect { reads: 1, writes: 1 }
+        0xee300a20 | 0xee300a60 | 0xee200a20 | 0xee800a20 | 0xeeb40a60 | 0xeef1fa10
+        | 0xeeb00ac0 | 0xeeb10ac0 | 0xeeb80ac0 | 0xeeb80a40 | 0xeebd0ac0 | 0xeebc0ac0 => ThumbEffect {}
+        _ => thumb_opaque()
+    }
+}
+
+priv fn thumb_note(mut a: ThumbAsm, size: u32, first: u32, effect: ThumbEffect) {
+    let e = effect
+    if a.predicated != 0 {
+        e.kind = .Opaque
+        a.predicated -= 1
+    } else if size == 2 && first >> 8 == 0xbf && (first & 15) != 0 {
+        a.predicated = 4 - first.trailing_zeros()
+        e.kind = .Opaque
+    }
+    e.at = a.code.len()
+    e.size = size
+    a.effects.push(e)
+}
