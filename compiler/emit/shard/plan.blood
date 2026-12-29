@@ -828,8 +828,12 @@ priv fn emit_prune_entry_nominals(mut prog: blood.query.ClosedBundle, cache: Map
 /// The plan carries `prog`'s real roots and reachable graph, so `emit_direct_plan_walks_all` can
 /// prove it covers every emitted unit and turn on shard-private `internal` linkage. Its `shards`
 /// are cut here by `emit_finish_prepare` and `emit_finish_complete`.
-pub fn emit_build_direct_input(move prog: blood.query.ClosedBundle, purpose: blood.drive_core.EmitPurpose, cc_path: str, cc: CcIdentity, objs_dir: str, emitter: compiler.UnitEmitterId, workers: u64, host_cache: Option<str>) -> (ShardPlan, DirectEmitInput, blood.Hash, Vec<CachedFnRow>) fails { EmitFault } {
-    emit_build_direct_input_labeled(move prog, purpose, cc_path, cc, objs_dir, emitter, workers, host_cache, Map.new<blood.link.LayoutId, str>())?
+pub fn emit_build_direct_input(
+    move prog: blood.query.ClosedBundle, purpose: blood.drive_core.EmitPurpose, cc_path: str,
+    cc: CcIdentity, objs_dir: str, emitter: compiler.UnitEmitterId, workers: u64,
+    host_cache: Option<str>, locate: compiler.LocateMode = .Off,
+) -> (ShardPlan, DirectEmitInput, blood.Hash, Vec<CachedFnRow>) fails { EmitFault } {
+    emit_build_direct_input_labeled(move prog, purpose, cc_path, cc, objs_dir, emitter, workers, host_cache, Map.new(), locate)?
 }
 
 /// Rewrites every trusted `std.dbg` unit in `prog` to return its moved value without calling
@@ -964,18 +968,26 @@ priv fn emit_repack_final_units(
 }
 
 /// `emit_build_direct_input` with optional canonical nominal labels for `t_<Label>_<32hex>` glue.
-pub fn emit_build_direct_input_labeled(move prog: blood.query.ClosedBundle, purpose: blood.drive_core.EmitPurpose, cc_path: str, cc: CcIdentity, objs_dir: str, emitter: compiler.UnitEmitterId, workers: u64, host_cache: Option<str>, nominal_labels: Map<blood.link.LayoutId, str>) -> (ShardPlan, DirectEmitInput, blood.Hash, Vec<CachedFnRow>) fails { EmitFault } {
+pub fn emit_build_direct_input_labeled(
+    move prog: blood.query.ClosedBundle, purpose: blood.drive_core.EmitPurpose, cc_path: str,
+    cc: CcIdentity, objs_dir: str, emitter: compiler.UnitEmitterId, workers: u64,
+    host_cache: Option<str>, nominal_labels: Map<blood.link.LayoutId, str>, locate: compiler.LocateMode = .Off,
+) -> (ShardPlan, DirectEmitInput, blood.Hash, Vec<CachedFnRow>) fails { EmitFault } {
     if prog.has_lazy_bodies() {
         fail EmitFault.BodyGap { item: "closed bundle", reason: "lazy unit bodies require emit_build_direct_input_scanned" }
     }
     if purpose is .Release { emit_prepare_release_bundle(mut prog)? }
     let orig_n = prog.units.len()
-    emit_build_direct_input_prepared(move prog, orig_n, purpose, cc_path, cc, objs_dir, emitter, workers, host_cache, nominal_labels)?
+    emit_build_direct_input_prepared(move prog, orig_n, purpose, cc_path, cc, objs_dir, emitter, workers, host_cache, nominal_labels, locate)?
 }
 
 /// Uncached scan and direct-input build for a bundle whose `std.dbg` stripping and optional
 /// `$$own` move specialization (appending twins at `orig_n..`) have already run.
-priv fn emit_build_direct_input_prepared(move prog: blood.query.ClosedBundle, orig_n: u64, purpose: blood.drive_core.EmitPurpose, cc_path: str, cc: CcIdentity, objs_dir: str, emitter: compiler.UnitEmitterId, workers: u64, host_cache: Option<str>, nominal_labels: Map<blood.link.LayoutId, str>) -> (ShardPlan, DirectEmitInput, blood.Hash, Vec<CachedFnRow>) fails { EmitFault } {
+priv fn emit_build_direct_input_prepared(
+    move prog: blood.query.ClosedBundle, orig_n: u64, purpose: blood.drive_core.EmitPurpose, cc_path: str,
+    cc: CcIdentity, objs_dir: str, emitter: compiler.UnitEmitterId, workers: u64,
+    host_cache: Option<str>, nominal_labels: Map<blood.link.LayoutId, str>, locate: compiler.LocateMode = .Off,
+) -> (ShardPlan, DirectEmitInput, blood.Hash, Vec<CachedFnRow>) fails { EmitFault } {
     if prog.has_lazy_bodies() {
         fail EmitFault.BodyGap { item: "closed bundle", reason: "lazy unit bodies require emit_build_direct_input_scanned" }
     }
@@ -987,12 +999,12 @@ priv fn emit_build_direct_input_prepared(move prog: blood.query.ClosedBundle, or
     emit_resolve_and_stamp_twin_fail_owners(prog, orig_n, const_by_hash, mut cache)?
     let all_refs: Vec<Vec<Option<blood.link.DefRef>>> = Vec.with_capacity(prog.units.len())
     for cu in prog.units { all_refs.push(emit_unit_refs_with(cu.unit, prog, const_by_hash)) }
-    let frame_pointer = compiler.resolve_frame_pointer(.None, target, .Off)
+    let frame_pointer = compiler.resolve_frame_pointer(.None, target, locate)
     let eff_emitter = compiler.unit_emitter_id_frame_pointer(emitter, frame_pointer)
     let (plan, inp, shared_rt, fn_rows, _, _) = emit_finish_direct_input_with(
         move prog, const_by_hash, move all_refs, flags, move leaf_cands, move rel_hints, target,
         purpose, cc_path, cc, objs_dir, eff_emitter, workers, host_cache, nominal_labels,
-        false, true, .None, .None, false, mut cache, false, .Drop, [],
+        false, true, .None, .None, false, mut cache, locate, .Drop, [],
         EmitUnitModes { frame_pointer },
     )?
     (plan, inp, shared_rt, fn_rows)
@@ -1047,7 +1059,7 @@ priv fn emit_build_direct_input_scanned_labeled_with(move prog: blood.query.Clos
         .None => .NonLeaf
     }
     let eff_emitter = compiler.unit_emitter_id_frame_pointer(emitter, frame_pointer)
-    emit_build_direct_input_scanned_labeled_for(move prog, purpose, cc_path, cc, objs_dir, eff_emitter, workers, host_cache, cached, nominal_labels, allow_create_key, false, .Drop, EmitUnitModes { frame_pointer })?
+    emit_build_direct_input_scanned_labeled_for(move prog, purpose, cc_path, cc, objs_dir, eff_emitter, workers, host_cache, cached, nominal_labels, allow_create_key, .Off, .Drop, EmitUnitModes { frame_pointer })?
 }
 
 /// Per-build lowering modes stamped onto both `RtInput` and `EmitFrozenTable`.
@@ -1069,7 +1081,7 @@ priv fn emit_build_direct_input_scanned_labeled_for(
     cached: bool,
     nominal_labels: Map<blood.link.LayoutId, str>,
     allow_create_key: bool,
-    omit_blames: bool,
+    locate: compiler.LocateMode,
     row_stamps: RowStampRetention = .Drop,
     modes: EmitUnitModes = EmitUnitModes {},
 ) -> (ShardPlan, DirectEmitInput, EmitScanStats) needs { std.os.Libc } fails { EmitFault } {
@@ -1137,7 +1149,7 @@ priv fn emit_build_direct_input_scanned_labeled_for(
     }
     emit_maybe_budget_audit(prog, all_refs, flags, collect, workers)
     let stats = EmitScanStats { ns: blood.drive_core.profile_since_ns(t0, std.rt.monotonic_ns()), hits, misses }
-    let epath = if use_cache { emit_plan_cache_path(objs_dir, if omit_blames { "entry-unit-strip" } else { "entry-unit" }, EMIT_ENTRY_CACHE_DOMAIN, prog.roots(), prog.entry_abi, purpose) } else { "" }
+    let epath = if use_cache { emit_plan_cache_path(objs_dir, if locate is .Strip { "entry-unit-strip" } else { "entry-unit" }, EMIT_ENTRY_CACHE_DOMAIN, prog.roots(), prog.entry_abi, purpose) } else { "" }
     let ce: Option<CachedEntryUnit> = if have_key { emit_plan_cache_load<CachedEntryUnit>(epath, EMIT_ENTRY_CACHE_MAGIC, EMIT_ENTRY_CACHE_DOMAIN, plan_key) } else { Option.None }
     if have_key && collect { cs = emit_plan_stamps_load(spath, plan_key) }
     let had_lazy = prog.has_body_store()
@@ -1146,7 +1158,7 @@ priv fn emit_build_direct_input_scanned_labeled_for(
     let staged = emit_finish_prepare(
         move prog, const_by_hash, move all_refs, flags, move leaves, move hints, target,
         purpose, cc_path, cc, objs_dir, emitter, workers, host_cache, nominal_labels,
-        true, false, move ce, move cs, want_save, mut cache, omit_blames, row_stamps,
+        true, false, move ce, move cs, want_save, mut cache, locate, row_stamps,
         all_refs_keys.view_of(), modes,
     )?
     let save_mode: PlanStampsSave = if !collect && sk_res.dirty && sk_res.table is .Some(_) { .Force } else { .OnChange }
@@ -1167,10 +1179,6 @@ priv fn emit_build_direct_input_scanned_labeled_for(
         let _ = emit_plan_cache_save<CachedPlanStamps>(objs_dir, spath, EMIT_PLAN_STAMPS_MAGIC, EMIT_PLAN_STAMPS_DOMAIN, plan_key, hint, move value)
     }
     (plan, inp, stats)
-}
-
-priv fn emit_finish_direct_input(move prog: blood.query.ClosedBundle, const_by_hash: Map<blood.Hash, blood.link.UnitId>, move all_refs: Vec<Vec<Option<blood.link.DefRef>>>, flags: EmitFlags, leaf_cands: Vec<LeafCandSummary>, rel_hints: ReleaseShardHints, target: compiler.LlvmTarget, purpose: blood.drive_core.EmitPurpose, cc_path: str, cc: CcIdentity, objs_dir: str, emitter: compiler.UnitEmitterId, workers: u64, host_cache: Option<str>, nominal_labels: Map<blood.link.LayoutId, str>, mut cache: Map<blood.link.UnitId, ResolvedCallee>) -> (ShardPlan, DirectEmitInput, blood.Hash, Vec<CachedFnRow>) fails { EmitFault } {
-    let (plan, inp, shared_rt, fn_rows, _, _) = emit_finish_direct_input_with(move prog, const_by_hash, move all_refs, flags, leaf_cands.clone(), rel_hints.clone(), target, purpose, cc_path, cc, objs_dir, emitter, workers, host_cache, nominal_labels, false, true, Option.None, Option.None, false, mut cache)?; (plan, inp, shared_rt, fn_rows)
 }
 
 /// Whether `units` carries any synthetic `$$own` move twin.
@@ -1384,7 +1392,7 @@ priv fn emit_finish_direct_input_with(
     move cached_stamps: Option<CachedPlanStamps>,
     want_save: bool,
     mut cache: Map<blood.link.UnitId, ResolvedCallee>,
-    omit_blames: bool = false,
+    locate: compiler.LocateMode = .Off,
     row_stamps: RowStampRetention = .Drop,
     all_refs_keys: [blood.Hash] = [],
     modes: EmitUnitModes = EmitUnitModes {},
@@ -1399,7 +1407,7 @@ priv fn emit_finish_direct_input_with(
         move prog, const_by_hash, move all_refs, flags, move leaf_cands, move rel_hints, target,
         purpose, cc_path, cc, objs_dir, emitter, workers, host_cache, nominal_labels,
         drain_cache, keep_rows, move cached_entry, move cached_stamps, want_save, mut cache,
-        omit_blames, row_stamps, all_refs_keys, modes,
+        locate, row_stamps, all_refs_keys, modes,
     )?
     emit_finish_complete(move staged, LazyUnitDeps {}, .OnChange)
 }
@@ -1426,7 +1434,7 @@ priv fn emit_finish_prepare(
     move cached_stamps: Option<CachedPlanStamps>,
     want_save: bool,
     mut cache: Map<blood.link.UnitId, ResolvedCallee>,
-    omit_blames: bool,
+    locate: compiler.LocateMode,
     row_stamps: RowStampRetention,
     all_refs_keys: [blood.Hash],
     modes: EmitUnitModes = EmitUnitModes {},
@@ -1466,7 +1474,7 @@ priv fn emit_finish_prepare(
     }
     let base_entry_key: Option<blood.Hash> = if want_save { emit_entry_cache_key(prog, const_by_hash, rt_table, flags, apple_objc, target_attrs, emitter, workers, mut cache, modes.frame_pointer)? } else { Option<blood.Hash>.None }
     let entry_key_opt: Option<blood.Hash> = match base_entry_key {
-        Option.Some(k) if omit_blames => {
+        Option.Some(k) if locate is .Strip => {
             let buf: Vec<u8> = []; bind.Pack.pack(k, mut buf.items)
             Option.Some(blood.digest("k2.emit.entry-unit-key.strip.v1", buf.view_of()))
         }
@@ -1482,7 +1490,7 @@ priv fn emit_finish_prepare(
                 step_impure: Set.new(), arena_cone: Set.new(), frame_cone: Set.new(),
             }
             let entry_inp = EntryEmitInput {
-                omit_blames,
+                omit_blames: locate is .Strip,
                 flags: entry_flags,
                 rt_table: move rt_table,
                 cfg: entry_cfg,
@@ -1544,7 +1552,7 @@ priv fn emit_finish_prepare(
     let rt_unit = EmittedUnit { name: "rt", ir: "", key: rt_key, bytes_hex: "", shared: [] }
     let inp = DirectEmitInput {
         purpose, cc_path: cc_path.clone(), cc: cc.clone(), objs_dir: objs_dir.clone(),
-        table, fn_units: Map.new(), const_units, rt_unit, entry_unit, workers,
+        table, fn_units: Map.new(), const_units, rt_unit, entry_unit, workers, locate,
         host_cache: host_cache.clone(),
         pending: Option.Some(PendingShards { rt: rt_in, consts: const_rows, process: flags.process is .Used, arena_pre_adopt: flags.arena_pre_adopt }),
         dep_index: Option.None,

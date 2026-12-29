@@ -1738,7 +1738,7 @@ test "cli_parse: build --lto, --pgo, and --opt parse, validate, reject missing/f
     }
 
     // --opt levels 0..=3, s, z (separate and inline, release and --dev).
-    let opt_cases: [(Vec<str>, blood.drive_core.OptLevel, bool); 9] = [
+    let opt_cases: [(Vec<str>, blood.drive_core.OptLevel, bool); 11] = [
         (["build", "app.main", "-o", "out", "--opt", "0"], blood.drive_core.OptLevel.O0, false),
         (["build", "app.main", "-o", "out", "--opt=1"], blood.drive_core.OptLevel.O1, false),
         (["build", "--release", "app.main", "-o", "out", "--opt", "2"], blood.drive_core.OptLevel.O2, false),
@@ -1748,6 +1748,8 @@ test "cli_parse: build --lto, --pgo, and --opt parse, validate, reject missing/f
         (["build", "app.main", "-o", "out", "--opt", "z"], blood.drive_core.OptLevel.Oz, false),
         (["build", "--dev", "app.main", "-o", "out", "--opt", "2"], blood.drive_core.OptLevel.O2, true),
         (["build", "--dev", "app.main", "-o", "out", "--opt=z"], blood.drive_core.OptLevel.Oz, true),
+        (["build", "--emit-ir", "app.main", "-o", "ir", "--opt", "2"], .O2, false),
+        (["build", "--emit", "ir", "--trap=brief", "--opt=s", "-o", "ir"], .Os, false),
     ]
     for (argv, want, want_dev) in opt_cases {
         match pa(argv)?.cmd {
@@ -1838,7 +1840,6 @@ test "cli_parse: build --lto, --pgo, and --opt parse, validate, reject missing/f
         ["build", "--emit=staticlib", "app", "-o", "libapp.a", "--pgo=use=a", "--pgo=cs-generate"],
         ["build", "--emit-ir", "app.main", "-o", "ir", "--lto", "off"],
         ["build", "--emit-ir", "app.main", "-o", "ir", "--pgo", "off"],
-        ["build", "--emit-ir", "app.main", "-o", "ir", "--opt", "2"],
         ["build", "--std-store", "/tmp/ss", "--lto", "thin"],
         ["build", "--std-store", "/tmp/ss", "--pgo", "off"],
         ["build", "--std-store", "/tmp/ss", "--opt", "1"],
@@ -2718,6 +2719,14 @@ test "cli_parse: blood build --trap parses blame/brief/abort and enforces mode m
         CliError.BadOperand { verb: "build", arg: "panic", want, refusal: false } => want == "blame, brief or abort"
         _ => ?
     }
+    let exports: Vec<Vec<str>> = [
+        ["build", "--emit", "ir", "--trap=brief", "app.main", "-o", "ir"],
+        ["build", "--trap=brief", "--emit=ir", "app.main", "-o", "ir"],
+        ["build", "--release", "--emit-ir", "--trap=brief", "app.main", "-o", "ir"],
+    ]
+    for argv in exports {
+        assert pa(argv)?.cmd is Command.Build { trap: .Brief, emit_ir: true, dev: false, out: "ir", .. }
+    }
     let refused: Vec<(str, Vec<str>)> = [
         ("--symbols", ["build", "--trap", "brief", "--symbols", "app.main"]),
         ("--symbols", ["build", "--trap", "brief", "--symbols=lines", "app.main"]),
@@ -2725,7 +2734,6 @@ test "cli_parse: blood build --trap parses blame/brief/abort and enforces mode m
         ("--dev", ["build", "--dev", "--trap", "brief", "app.main"]),
         ("--dev", ["build", "--dev", "--trap", "abort", "app.main"]),
         ("--dev", ["build", "--dev", "--emit", "cdylib", "--trap", "abort", "app.main"]),
-        ("--emit-ir", ["build", "--emit-ir", "--trap", "brief", "app.main", "-o", "/tmp/ir"]),
         ("WebAssembly library", ["build", "--cdylib", "--emit-ir", "--target", "wasm32-unknown-unknown", "--trap", "abort", "app.main", "-o", "/tmp/ir"]),
         ("--emit dylib", ["build", "--emit", "dylib", "--trap", "abort", "app.main"]),
         ("WebAssembly library", ["build", "--cdylib", "--target", "wasm32-unknown-unknown", "--trap", "abort", "app.main"]),
@@ -2839,7 +2847,7 @@ test "cli_parse: build --emit selects output kind, conflicts with legacy flags, 
         Command.Build { kind, emit_ir, out, .. } => assert kind is blood.drive_core.LinkKind.Executable && emit_ir && out == "ir-out"
         _ => assert false
     }
-    let bad_emit_ir: Vec<Vec<str>> = [["build", "app.main", "--emit=ir"], ["build", "--emit", "ir"]]
+    let bad_emit_ir: Vec<Vec<str>> = [["build", "app.main", "--emit=ir"], ["build", "--emit", "ir"], ["build", "--trap=brief", "--emit=ir", "app.main"]]
     for argv in bad_emit_ir {
         assert try { let _ = pa(argv)?; false } catch {
             CliError.BadOperand { verb: "build", arg: "--emit-ir", want, refusal: true } => want == CLI_BUILD_EMIT_IR_NEEDS_OUT

@@ -754,7 +754,7 @@ pub fn emit_with_sources_for_build_archived(
         move prog, purpose, cc_path, cc.clone(), objs_dir, eff_emitter, emit_width(),
         host_cache, !emit_receipt_oracle(cold_oracle), nominal_labels,
         !(host_cache_access is HostCacheAccess.ReadOnly),
-        locate is compiler.LocateMode.Strip, row_stamps,
+        locate, row_stamps,
         EmitUnitModes { trap, frame_pointer },
     )?
     let t_plan_end = std.rt.monotonic_ns()
@@ -772,7 +772,6 @@ pub fn emit_with_sources_for_build_archived(
     }
     inp.backing_objs = move backing_objs
     inp.cold_oracle = cold_oracle
-    inp.locate = locate
     inp.sanitizer = sanitizer
     inp.clang_range_attr = clang_range
     let std_archive_path: Option<str> = match std_archive {
@@ -815,13 +814,12 @@ pub fn emit_receipt_profiled_labeled(
     } else { emit_cc_digest(cc_path, prog.target, purpose)? }
     let (base_cc, clang_range) = cc_identity_for_compile(cc_info)
     let cc = if remarks || profiling { emit_cc_profile_identity(base_cc) } else { base_cc }
-    let (plan, inp, _, fn_rows) = emit_build_direct_input_labeled(move prog, purpose, cc_path, cc.clone(), objs_dir, eff_emitter, emit_width(), Option<str>.None, nominal_labels)?
+    let (plan, inp, _, fn_rows) = emit_build_direct_input_labeled(move prog, purpose, cc_path, cc.clone(), objs_dir, eff_emitter, emit_width(), .None, nominal_labels, locate)?
     emit_attach_fn_sources(mut inp, sources)
     inp.remarks = remarks
     inp.clang_range_attr = clang_range
     let objs_fd: std.os.DirFd = emit_ensure_real_dir(objs_dir)?
     defer std.os.DirFd.close_quiet(move objs_fd)
-    inp.locate = locate
     inp.leaf_plan = Option.Some { value: emit_direct_plan_release_leaves_cached(plan, mut inp)? }
     emit_fold_shard_sources(mut plan.shards, inp.fn_units, inp.leaf_plan, EmitSources.Attached, inp.workers)?
     let rt_by_name: Vec<(str, blood.link.UnitId)> = [(e.name.clone(), e.id) for e in inp.table.rt_by_name]

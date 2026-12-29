@@ -78,10 +78,10 @@ test "cc_validate_build_knobs, libLLVM bypass, and EmitUnitModes isolate frame_p
         let p0 = blood.query.ClosedBundle { units: [], ..efc_label_prog() }
         let p1 = blood.query.ClosedBundle { units: [], ..efc_label_prog() }
         let (_, inp0, _) = emit_build_direct_input_scanned_labeled_for(
-            move p0, .Release, "clang", cc, "", em, 1u64, .None, false, Map.new(), false, false,
+            move p0, .Release, "clang", cc, "", em, 1u64, .None, false, Map.new(), false, .Off,
         )?
         let (_, inp1, _) = emit_build_direct_input_scanned_labeled_for(
-            move p1, .Release, "clang", cc, "", em_om, 1u64, .None, false, Map.new(), false, false,
+            move p1, .Release, "clang", cc, "", em_om, 1u64, .None, false, Map.new(), false, .Off,
             .Drop, EmitUnitModes { frame_pointer: .Omit },
         )?
         assert inp0.table.frame_pointer is .NonLeaf && inp1.table.frame_pointer is .Omit
@@ -170,10 +170,10 @@ test "entry unit, entry cache key, stage_ids, and std_archive honor frame_pointe
         let (p_nl, _, _, _) = spt_synth_bundle(1u64, 0u64, 0u64, 999u64, .Program, .Program, false)?
         let (p_om, _, _, _) = spt_synth_bundle(1u64, 0u64, 0u64, 999u64, .Program, .Program, false)?
         let (_, i_nl, _) = emit_build_direct_input_scanned_labeled_for(
-            move p_nl, .Release, "clang", cc0, "", em, 1u64, .None, false, Map.new(), false, false,
+            move p_nl, .Release, "clang", cc0, "", em, 1u64, .None, false, Map.new(), false, .Off,
         )?
         let (pl_om, i_om, _) = emit_build_direct_input_scanned_labeled_for(
-            move p_om, .Release, "clang", cc0, "", em_om, 1u64, .None, false, Map.new(), false, false,
+            move p_om, .Release, "clang", cc0, "", em_om, 1u64, .None, false, Map.new(), false, .Off,
             .Drop, EmitUnitModes { frame_pointer: .Omit },
         )?
         assert i_nl.entry_unit.ir.contains("\"frame-pointer\"=\"non-leaf\"")
@@ -235,11 +235,11 @@ test "bare-metal emit distinguishes default frame-pointer omit from explicit non
         let p_exp = blood.query.ClosedBundle { target: thumb.clone(), ..base_exp }
 
         let (pl_def, i_def, _) = emit_build_direct_input_scanned_labeled_for(
-            move p_def, .Release, "clang", cc, "", em_def, 1u64, .None, false, Map.new(), false, false,
+            move p_def, .Release, "clang", cc, "", em_def, 1u64, .None, false, Map.new(), false, .Off,
             .Drop, EmitUnitModes { frame_pointer: fp_default },
         )?
         let (pl_exp, i_exp, _) = emit_build_direct_input_scanned_labeled_for(
-            move p_exp, .Release, "clang", cc, "", em_exp, 1u64, .None, false, Map.new(), false, false,
+            move p_exp, .Release, "clang", cc, "", em_exp, 1u64, .None, false, Map.new(), false, .Off,
             .Drop, EmitUnitModes { frame_pointer: fp_explicit },
         )?
 

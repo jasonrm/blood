@@ -65,3 +65,33 @@ current draw, pin routing or oscillator accuracy.
 Use `--opt s` for flash size. BSS excludes the stack, which holds the executor.
 In this toolchain `--opt z` failed to link `__aeabi_llsl`, and thin and full
 LTO failed to link `__aeabi_memclr4`.
+
+## Export LLVM IR
+
+From `examples/stm32f405`, export the release IR into a fresh directory.
+Compile with the recorded Clang flags and link with the board's memory map.
+
+```sh
+ir_dir="$(mktemp -d)"
+blood build --target thumbv7em-none-eabihf --emit ir --opt s --trap brief -o "$ir_dir"
+(
+  set -e
+  script="$PWD/memory.x"
+  cd "$ir_dir"
+  clang -c $(sed -n 's/^cflags: //p' MANIFEST.txt) *.ll
+  ld.lld -T "$script" --gc-sections -o /tmp/f405.elf *.o
+)
+llvm-size /tmp/f405.elf
+```
+
+`--opt s` adds LLVM's `optsize` attribute and records `-Os` in `MANIFEST.txt`.
+`--opt z` also adds `minsize` and records `-Oz`. Omit `--opt` to keep `-O3`.
+An explicit `-O` level in a package's `c_flags` still wins for its C sources.
+
+If `-Oz` needs `__aeabi_llsl`, pass the Cortex-M4F hard-float `libgcc.a` after
+`*.o`. The extra runtime code can make the image larger. Compare flash bytes
+and rerun the trace above for timing-sensitive paths.
+
+`--trap brief` replaces function names and expression IDs in trap and caller
+records with shared anonymous values. Checks and trap kinds stay intact.
+Measure flash on the linked image. The linker may already discard these records.

@@ -217,7 +217,7 @@ Running `blood build --release --emit-ir ENTRY -o OUT_DIR` writes sorted textual
 (`0000-<name>.ll`), `MANIFEST.txt` (entry, target, compiler version, compiler path, flags, and
 per-shard byte lengths and digests), and `bootstrap.sh` (plus `bootstrap.ps1` for Windows targets),
 implemented in `compiler/emit/emit_ir.blood`. Per `compiler/drive/cli_parse.blood`, `--emit-ir`
-exports plain release IR and rejects `--lto`, `--pgo`, `--opt`, `--rt-prefix`, and sanitizers
+honors `--opt` and rejects `--lto`, `--pgo`, `--rt-prefix`, and sanitizers
 (`--asan`, `--tsan`, `--ubsan`); those flags apply to the linked binary build.
 
 In LLVM IR, internal Blood symbols follow `blood$$<qualified.name>$$<hash>` or `blood_<name>`, while

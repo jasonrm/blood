@@ -351,16 +351,16 @@ test "ref_keys: warm lazy scan keeps unchanged units unloaded and re-keys stale 
         let objs_lazy = "$dir/objs-lazy"
         let objs_eager = "$dir/objs-eager"
         let (_, _, st0) = emit_build_direct_input_scanned_labeled_for(
-            eager0, .Dev, "clang", cc, objs_lazy, em, 1u64, .None, true, Map.new(), true, false,
+            eager0, .Dev, "clang", cc, objs_lazy, em, 1u64, .None, true, Map.new(), true, .Off,
         )?
         assert st0.misses == 3u64
         let lazy_plan_in = eager1.clone()
         assert blood.query.test_make_lazy_bundle("$dir/cc3", "k3", mut lazy_plan_in)?
         let (plan_l, inp_l, st1) = emit_build_direct_input_scanned_labeled_for(
-            move lazy_plan_in, .Dev, "clang", cc, objs_lazy, em, 1u64, .None, true, Map.new(), true, false,
+            move lazy_plan_in, .Dev, "clang", cc, objs_lazy, em, 1u64, .None, true, Map.new(), true, .Off,
         )?
         let (plan_e, _, _) = emit_build_direct_input_scanned_labeled_for(
-            eager1, .Dev, "clang", cc, objs_eager, em, 1u64, .None, true, Map.new(), true, false,
+            eager1, .Dev, "clang", cc, objs_eager, em, 1u64, .None, true, Map.new(), true, .Off,
         )?
         assert st1.hits == 2u64 && st1.misses == 1u64
         let saw_u1_eager = false

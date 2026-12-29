@@ -1,5 +1,22 @@
 namespace blood.emit
 
+/// Cold planner for tests supplying synthetic scan results and checking cache parity.
+priv fn emit_finish_direct_input(
+    move prog: blood.query.ClosedBundle, const_by_hash: Map<blood.Hash, blood.link.UnitId>,
+    move all_refs: Vec<Vec<Option<blood.link.DefRef>>>, flags: EmitFlags, leaf_cands: Vec<LeafCandSummary>,
+    rel_hints: ReleaseShardHints, target: compiler.LlvmTarget, purpose: blood.drive_core.EmitPurpose,
+    cc_path: str, cc: CcIdentity, objs_dir: str, emitter: compiler.UnitEmitterId, workers: u64,
+    host_cache: Option<str>, nominal_labels: Map<blood.link.LayoutId, str>,
+    mut cache: Map<blood.link.UnitId, ResolvedCallee>,
+) -> (ShardPlan, DirectEmitInput, blood.Hash, Vec<CachedFnRow>) fails { EmitFault } {
+    let (plan, inp, shared_rt, fn_rows, _, _) = emit_finish_direct_input_with(
+        move prog, const_by_hash, move all_refs, flags, leaf_cands.clone(), rel_hints.clone(), target,
+        purpose, cc_path, cc, objs_dir, emitter, workers, host_cache, nominal_labels,
+        false, true, .None, .None, false, mut cache,
+    )?
+    (plan, inp, shared_rt, fn_rows)
+}
+
 test "emit_build_direct_input_scanned skips scan-table caching when objs_dir is empty" {
     if std.os.target() is .Wasm { return }
     provide { std.os.Libc } {

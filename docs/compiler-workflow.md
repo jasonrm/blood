@@ -73,7 +73,7 @@ blood load --stage-only .
 | Flag | Use |
 |---|---|
 | `--dev`, `--release` | Unoptimized build, or release (default) |
-| `--opt` | Optimization level |
+| `--opt` | 0–3 or s/z (size) |
 | `--lto`, `--pgo` | Tune release; merge `.profraw` with matching host `llvm-profdata` (not shipped) |
 | `--asan`, `--tsan`, `--ubsan` | One at a time; `--ubsan` covers only C/ObjC (Blood checks its own math and bounds) |
 | `--symbols[=lines\|full]` | Keep symbols; ELF/Mach-O/wasm32 add DWARF (`full`, default: lines, args, locals, struct fields; `lines`: lines and inlines only), ELF build ID, macOS `OUT.dSYM` for Apple binaries/dylibs if `dsymutil` works |
@@ -83,7 +83,7 @@ blood load --stage-only .
 | `--target-features=LIST` | Release-only, no `--emit ir`: once, comma-separated `+feat`/`-feat` tokens; use `=` when starting with `-` |
 | `--emit cdylib`, `--emit staticlib` | C library. `--emit-header PATH` writes its header; non-`blood` `--rt-prefix NAME` (native-only) renames hooks, hides `staticlib` internals |
 | `--emit dylib` | An image to hot-reload. `--state-type TYPE` records the layout of the state it keeps |
-| `--emit ir` | LLVM IR and a script that builds it with Clang alone |
+| `--emit ir` | LLVM IR and Clang script (`--opt`, `--trap brief`) |
 | `--target TRIPLE` | Build for another platform ([supported targets](targets.md)) |
 
 On Linux and macOS, ASan skips the freed-block cache so use-after-free is reported; `BLOOD_RT_NOCACHE=1` is

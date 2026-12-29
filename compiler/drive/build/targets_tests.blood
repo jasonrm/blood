@@ -485,6 +485,70 @@ test "K2 --emit-ir answers Windows cross targets with a manifest, every shard an
     }
 }
 
+test "K2 --emit ir --trap brief anonymizes the entry and function shards but keeps Cortex-M traps" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "blood-ir-blame")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        tgt_app(root, [("main.blood", "namespace app\npriv fn reload(ticks: u8) -> u8 requires ticks > 0 { ticks - 1 }\npub fn main() -> u8 { reload(16) }\n")])?
+        let out = "$dir/ir"
+        for strip_blame in [false, true] {
+            let cmd = Command.Build {
+                entry: "app.main", out: out.clone(), target: "thumbv7em-none-eabihf",
+                emit_ir: true, trap: if strip_blame { .Brief } else { .Blame },
+            }
+            let run = tgt_run(tgt_inv("$dir/db", cmd), root)?
+            assert run.code == 0
+            let ir = ""
+            for shard in tgt_manifest_shards(tgt_read("$out/MANIFEST.txt")?) {
+                ir.push(tgt_read("$out/$shard")?)
+            }
+            assert ir.contains("call void @__blood_trap_requires_violation(")
+            assert ir.contains(compiler.ANON_SITE_SYM) == strip_blame
+            assert ir.contains(compiler.ANON_FN_SYM) == strip_blame
+            if strip_blame {
+                assert std.text.count(ir, "@.fn_") == std.text.count(ir, compiler.ANON_FN_SYM)
+                assert std.text.count(ir, "@.site_") == std.text.count(ir, compiler.ANON_SITE_SYM)
+            } else {
+                assert ir.contains("@.fn_")
+                assert ir.contains("@.site_")
+            }
+        }
+    }
+}
+
+test "K2 --emit ir --opt selects the Clang level for LLVM shards and unpinned native sources" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "blood-ir-opt")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        let out = "$dir/ir"
+        tgt_write("$root/package.blood", """
+Package {
+    name: "app"
+    ffi: Ffi { common: Link { c_sources: ["timer.c"] } }
+}
+""")?
+        tgt_write("$root/main.blood", "namespace app\npub fn main() -> u8 { 0 }\n")?
+        tgt_write("$root/timer.c", "unsigned timer_reload(unsigned ticks) { return ticks - 1; }\n")?
+        let cases: Vec<(Option<blood.drive_core.OptLevel>, str)> = [
+            (.Some(.Os), "-Os"), (.Some(.Oz), "-Oz"), (.None, "-O3"),
+        ]
+        for (opt, flag) in cases {
+            let cmd = Command.Build {
+                entry: "app.main", out: out.clone(), target: "thumbv7em-none-eabihf",
+                emit_ir: true, trap: .Brief, opt,
+            }
+            let run = tgt_run(tgt_inv("$dir/db", cmd), root)?
+            assert run.code == 0
+            let manifest = tgt_read("$out/MANIFEST.txt")?
+            assert manifest.contains("\ncflags: $flag ")
+            assert manifest.contains("\nnative-cflags: $flag ")
+            assert std.text.count(manifest, " -O") == 2u64
+        }
+    }
+}
+
 test "K2 --dev --emit-ir prints the seed JSON and ignores link-only flags" {
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = std.os.temp_dir(sse_tmp(), "b2-ir-json")?

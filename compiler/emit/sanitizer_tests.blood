@@ -704,10 +704,10 @@ test "TrapMode.Abort isolates object receipt scopes, glue prefixes, and pending 
         let p_bl = blood.query.ClosedBundle { units: [], ..efc_label_prog() }
         let p_ab = blood.query.ClosedBundle { units: [], ..efc_label_prog() }
         let (_, inp_bl, _) = emit_build_direct_input_scanned_labeled_for(
-            move p_bl, rel, "clang", cc, "", em, 1u64, .None, false, Map.new(), false, false,
+            move p_bl, rel, "clang", cc, "", em, 1u64, .None, false, Map.new(), false, .Off,
         )?
         let (plan_ab, inp_ab, _) = emit_build_direct_input_scanned_labeled_for(
-            move p_ab, rel, "clang", cc, "", em_ab, 1u64, .None, false, Map.new(), false, true,
+            move p_ab, rel, "clang", cc, "", em_ab, 1u64, .None, false, Map.new(), false, .Strip,
             .Drop, EmitUnitModes { trap: .Abort },
         )?
         assert inp_bl.table.trap is .Blame && inp_ab.table.trap is .Abort

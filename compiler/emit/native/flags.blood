@@ -50,17 +50,14 @@ priv fn native_has_opt_flag(flags: Vec<str>) -> bool {
     false
 }
 
-/// Effective package `c_flags` for `purpose`: prepends `-O3` for `Release` and `-O0` for
-/// `Dev`/`Test` unless `c_flags` already names an explicit `-O...` flag, so a manifest's
-/// `-O0` or `-O2` always wins.
-priv fn native_opt_flags(purpose: blood.drive_core.EmitPurpose, c_flags: Vec<str>) -> Vec<str> {
+/// A package's explicit `-O` flag wins. Otherwise use the requested level, defaulting to
+/// `-O3` for `Release` and `-O0` for `Dev` and `Test`.
+priv fn native_opt_flags(
+    purpose: blood.drive_core.EmitPurpose, c_flags: Vec<str>, opt: Option<blood.drive_core.OptLevel> = .None,
+) -> Vec<str> {
     if native_has_opt_flag(c_flags) { return c_flags.clone() }
-    let opt = match purpose {
-        blood.drive_core.EmitPurpose.Release => "-O3"
-        blood.drive_core.EmitPurpose.Dev => "-O0"
-        blood.drive_core.EmitPurpose.Test => "-O0"
-    }
-    let out: Vec<str> = [opt]
+    let fallback: blood.drive_core.OptLevel = if purpose is .Release { .O3 } else { .O0 }
+    let out: Vec<str> = [blood.drive_core.opt_level_clang_flag(opt ?? fallback)]
     for f in c_flags { out.push(f.clone()) }
     out
 }
@@ -297,7 +294,10 @@ priv fn native_plan_flags(purpose: blood.drive_core.EmitPurpose, cc: CcIdentity,
     native_plan_flags_with(purpose, cc, c_flags, NativeSearchPaths.Absolute)
 }
 
-priv fn native_plan_flags_with(purpose: blood.drive_core.EmitPurpose, cc: CcIdentity, c_flags: Vec<str>, search: NativeSearchPaths) -> Vec<str> {
+priv fn native_plan_flags_with(
+    purpose: blood.drive_core.EmitPurpose, cc: CcIdentity, c_flags: Vec<str>, search: NativeSearchPaths,
+    opt: Option<blood.drive_core.OptLevel> = .None,
+) -> Vec<str> {
     // Keep an `@file` or trailing two-arg flag last and verbatim so `native_flags_hazard`
     // rejects it before it swallows a flag appended here.
     if native_flags_hazard(c_flags) is .Some(_) { return c_flags.clone() }
@@ -317,9 +317,9 @@ priv fn native_plan_flags_with(purpose: blood.drive_core.EmitPurpose, cc: CcIden
             wi += 1u64
         }
         for f in c_flags { seeded.push(f.clone()) }
-        native_opt_flags(purpose, seeded)
+        native_opt_flags(purpose, seeded, opt)
     } else {
-        native_opt_flags(purpose, c_flags)
+        native_opt_flags(purpose, c_flags, opt)
     }
     let out: Vec<str> = match search {
         NativeSearchPaths.Absolute => native_normalize_search_flags(planned),

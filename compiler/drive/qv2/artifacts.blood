@@ -1746,7 +1746,7 @@ fn qv2_artifacts(
             }
         }
         if prefetched.len() == 0 { prefetched = Map.new() }
-        let .Build { out, dev, emit_ir, emit_header, rt_prefix, trap, .. } = env.cmd else { fail HostRefusal { text: "expected a build request" } }
+        let .Build { out, dev, emit_ir, trap, opt, emit_header, rt_prefix, .. } = env.cmd else { fail HostRefusal { text: "expected a build request" } }
         product.warnings = []
         if native_simulation_warning(link, env.request) is .Some(warning) { product.warnings.push(warning) }
         // Bankless IR export and direct Thumb emission need only the closed bundle.
@@ -1768,7 +1768,10 @@ fn qv2_artifacts(
                 return .Built { text: "ok: built ${root.name} -> $out\n" }
             }
             let report = try {
-                blood.emit.emit_ir_export(mut disk, library_prog, env.identity.emitter, root.name, triple, out, root.native, trap)?
+                blood.emit.emit_ir_export(
+                    mut disk, library_prog, env.identity.emitter, root.name, triple, out, root.native,
+                    trap, opt,
+                )?
             } catch {
                 ef => fail HostRefusal { text: blood.diag.render_fault(blood.emit.emit_fault_to_fault(ef, root.name), .Compact) }
             }

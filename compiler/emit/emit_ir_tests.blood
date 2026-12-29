@@ -357,6 +357,32 @@ priv fn emit_ir_expect_export_refused(target: str, cc: CcIdentity, c_flags: Vec<
     assert !man.contains("native-cflags:")
 }
 
+test "emit_ir: --opt writes size attributes and records the exact exported bytes" {
+    provide { std.os.Libc } {
+        let disk = blood.drive_core.mem_files()
+        let ir = "define void @f() #0 {\n  ret void\n}\nattributes #0 = { nounwind }\n"
+        let unit = EmittedUnit {
+            name: "main", key: blood.Hash.def(blood.zero_hash()), bytes_hex: emit_bytes_hex(ir), ir, shared: [],
+        }
+        for (flag, attrs) in [("-Os", "optsize "), ("-Oz", "minsize optsize "), ("-O3", "")] {
+            let cc = CcIdentity { version: "clang", target: "thumbv7em-unknown-none-eabihf", flags: [flag.clone()] }
+            let man = ""
+            let _ = emit_ir_files(mut disk, "out", cc.target, cc, NativeLinkSpec {}, mut man, [unit.clone()])?
+            let bytes = blood.drive_core.disk_read(mut disk, "out/0000-main.ll")?
+            let written = std.bytes.to_str(bytes.view_of())?
+            assert written == std.text.replace(unit.ir, "nounwind", "${attrs}nounwind")
+            assert man == "0000-main.ll ${written.len} ${emit_bytes_hex(written)}\n"
+        }
+    }
+}
+
+test "emit_ir: --opt leaves explicit package optimization flags intact" {
+    let cc = CcIdentity { version: "clang", target: "x86_64-unknown-linux-gnu", flags: ["-Os"] }
+    let flags = emit_ir_native_cflags(cc.target, cc, ["-O2", "-DNDEBUG"], [])?
+    assert flags.contains("-O2") && flags.contains("-DNDEBUG")
+    assert !flags.contains("-Os") && !flags.contains("-O3")
+}
+
 test "emit_ir: emit_ir_native_cflags rejects response files and trailing two-arg flags" {
     let win_cc = CcIdentity {
         version: "clang 21",
@@ -460,10 +486,18 @@ test "emit_cc_digest_portable ignores a missing BLOOD_PGO_USE profile and BLOOD_
         let cc = blood.drive_core.cc_program()
         let host = blood.drive_core.host_target_triple()
         let rel = blood.drive_core.EmitPurpose.Release
+        let levels: Vec<blood.drive_core.OptLevel> = [.O0, .O1, .O2, .O3, .Os, .Oz]
         for backend in ["", "clang"] {
             blood.drive_core.host_setenv("BLOOD_RELEASE_CC", backend)
             let info = emit_cc_digest_portable(cc, host, rel)?
+            assert info.flags.contains("-O3")
             for f in info.flags { assert !f.starts_with("-flto") && !f.starts_with("-fprofile") }
+            for level in levels {
+                let tuned = emit_cc_digest_portable(cc, host, rel, .Some(level))?
+                let flag = blood.drive_core.opt_level_clang_flag(level)
+                assert tuned.flags == [if f == "-O3" { flag.clone() } else { f.clone() } for f in info.flags]
+                assert tuned.digest.eq(info.digest) == (level is .O3)
+            }
         }
         if blood.drive_core.link_cc_is_clang(cc) {
             let refused: bool = try {

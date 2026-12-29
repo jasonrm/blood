@@ -266,7 +266,7 @@ priv fn emit_charge_obj_counts(mut bd: blood.drive_core.EmitProfile, run: Compil
 /// Cold, bankless shard assembly: the same verified workers, glue pool and unit
 /// materialization `emit_closed_shards_v1_legacy` uses, without a bank, a seal or a shared object cache.
 /// `skip_empty_glue` keeps a bankless build from invoking clang for an empty glue bucket.
-/// A located build (`--symbols`, profile) renders each function shard under `inp.locate`.
+/// Each function shard uses the entry's location mode, including `--trap brief`.
 pub fn emit_direct_cold_shards(plan: ShardPlan, mut inp: DirectEmitInput, skip_empty_glue: bool) -> EmitPlan fails { EmitFault } {
     emit_direct_cold_plan(plan, mut inp, skip_empty_glue)?.0
 }
